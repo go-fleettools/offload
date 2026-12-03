@@ -66,7 +66,13 @@ func RootCmd() *cobra.Command {
 }
 
 func buildVersion() string {
-	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" {
+	bi, ok := debug.ReadBuildInfo()
+	return versionOf(bi, ok)
+}
+
+// versionOf is the module version recorded in bi, or "(devel)".
+func versionOf(bi *debug.BuildInfo, ok bool) string {
+	if ok && bi.Main.Version != "" {
 		return bi.Main.Version
 	}
 	return "(devel)"
