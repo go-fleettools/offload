@@ -229,7 +229,14 @@ func TestRunOutputLimit(t *testing.T) {
 	r.MaxOutput = 64 << 10
 	r.Binary = &Extra{Name: "spam", Abs: bin}
 	start := time.Now()
-	res, err := Run(context.Background(), tr, r)
+	// A bound: without the agent's limit the script never ends, and a test
+	// that waits for it would hang instead of failing.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := Run(ctx, tr, r)
+	if ctx.Err() != nil {
+		t.Fatalf("the run was not stopped by the output limit: %v", err)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
