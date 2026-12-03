@@ -16,7 +16,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/go-fleettools/offload/internal/wire"
 )
@@ -242,7 +241,7 @@ func SafeCreate(dest, rel string, mode fs.FileMode) (*os.File, error) {
 	if fi, err := os.Lstat(full); err == nil && !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: %s exists and is not a regular file", ErrPath, full)
 	}
-	f, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, mode)
+	f, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|noFollow, mode)
 	if err != nil {
 		return nil, err
 	}

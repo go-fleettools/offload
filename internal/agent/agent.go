@@ -22,7 +22,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/go-fleettools/offload/internal/tree"
@@ -325,8 +324,8 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 	cmd.Env = runEnv(cfg, &h, goRoot, runDir, len(cpus))
 	cmd.Stdout = &streamWriter{o, wire.TStdout, lim}
 	cmd.Stderr = &streamWriter{o, wire.TStderr, lim}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+	cmd.SysProcAttr = groupAttr()
+	cmd.Cancel = func() error { return terminateGroup(cmd.Process.Pid) }
 	cmd.WaitDelay = 5 * time.Second
 
 	start := time.Now()
@@ -335,7 +334,7 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 		res.Code, res.Msg = 127, err.Error()
 	} else {
 		werr := cmd.Wait()
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // stragglers of the group
+		_ = killGroup(cmd.Process.Pid) // stragglers of the group
 		res.Code, res.Signal = exitStatus(cmd.ProcessState, werr)
 	}
 	res.RunMs = time.Since(start).Milliseconds()
@@ -482,8 +481,8 @@ func exitStatus(ps *os.ProcessState, werr error) (int, string) {
 	if ps == nil {
 		return 127, ""
 	}
-	if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-		return 128 + int(ws.Signal()), ws.Signal().String()
+	if n, name, ok := killedBy(ps); ok {
+		return 128 + n, name
 	}
 	if c := ps.ExitCode(); c >= 0 {
 		return c, ""
