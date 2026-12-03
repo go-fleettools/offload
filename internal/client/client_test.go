@@ -44,6 +44,16 @@ func localGoRoot(t *testing.T) (root, version string) {
 	return f[0], strings.TrimPrefix(f[1], "go")
 }
 
+// inprocSlow is inproc for the tests that run a real go toolchain or sleep:
+// `go test -short` skips them, so a mutation sweep runs the guard tests only.
+func inprocSlow(t *testing.T) (InProc, string) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("slow integration test")
+	}
+	return inproc(t)
+}
+
 func inproc(t *testing.T) (InProc, string) {
 	t.Helper()
 	root, ver := localGoRoot(t)
@@ -94,7 +104,7 @@ func req(op, dir, ver string, args ...string) (Request, *bytes.Buffer, *bytes.Bu
 const goMod = "module example.com/m\n\ngo 1.21\n"
 
 func TestRunTestPassAndFail(t *testing.T) {
-	tr, ver := inproc(t)
+	tr, ver := inprocSlow(t)
 	dir := module(t, map[string]string{
 		"go.mod":         goMod,
 		"a.go":           "package m\nfunc One() int { return 1 }\n",
@@ -124,7 +134,7 @@ func TestRunTestPassAndFail(t *testing.T) {
 }
 
 func TestRunFromSubdirectory(t *testing.T) {
-	tr, ver := inproc(t)
+	tr, ver := inprocSlow(t)
 	dir := module(t, map[string]string{
 		"go.mod":          goMod,
 		"sub/s.go":        "package sub\n",
@@ -139,7 +149,7 @@ func TestRunFromSubdirectory(t *testing.T) {
 }
 
 func TestRunBuildOut(t *testing.T) {
-	tr, ver := inproc(t)
+	tr, ver := inprocSlow(t)
 	dir := module(t, map[string]string{
 		"go.mod":  goMod,
 		"main.go": "package main\nfunc main() { println(\"hi\") }\n",
@@ -170,7 +180,7 @@ func TestRunBuildOut(t *testing.T) {
 }
 
 func TestRunFuzzReturnsCorpus(t *testing.T) {
-	tr, ver := inproc(t)
+	tr, ver := inprocSlow(t)
 	dir := module(t, map[string]string{
 		"go.mod":    goMod,
 		"f.go":      "package m\nfunc Boom(s string) { if s == \"\\x00boom\" { panic(\"x\") } }\n",
@@ -191,7 +201,7 @@ func TestRunFuzzReturnsCorpus(t *testing.T) {
 }
 
 func TestRunExec(t *testing.T) {
-	tr, ver := inproc(t)
+	tr, ver := inprocSlow(t)
 	dir := module(t, map[string]string{"go.mod": goMod})
 	bin := filepath.Join(t.TempDir(), "x.test")
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho \"args: $*\"\nexit 3\n"), 0o755); err != nil {
@@ -209,7 +219,7 @@ func TestRunExec(t *testing.T) {
 }
 
 func TestRunOutputLimit(t *testing.T) {
-	tr, ver := inproc(t)
+	tr, ver := inprocSlow(t)
 	dir := module(t, map[string]string{"go.mod": goMod})
 	bin := filepath.Join(t.TempDir(), "spam")
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\nwhile :; do echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; done\n"), 0o755); err != nil {
@@ -235,7 +245,7 @@ func TestRunOutputLimit(t *testing.T) {
 }
 
 func TestRunCancelStopsTheRun(t *testing.T) {
-	tr, ver := inproc(t)
+	tr, ver := inprocSlow(t)
 	dir := module(t, map[string]string{"go.mod": goMod})
 	bin := filepath.Join(t.TempDir(), "sleeper")
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\nsleep 300\n"), 0o755); err != nil {
@@ -285,7 +295,7 @@ func TestStatus(t *testing.T) {
 }
 
 func TestRunBusyIsRefusedNotQueuedForever(t *testing.T) {
-	tr, ver := inproc(t)
+	tr, ver := inprocSlow(t)
 	dir := module(t, map[string]string{"go.mod": goMod, "a_test.go": "package m\n"})
 	r, _, _ := req("test", dir, ver, ".")
 	r.Cores = 4

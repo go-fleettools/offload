@@ -21,6 +21,10 @@ var (
 	goVerRE   = regexp.MustCompile(`^[0-9]{1,2}\.[0-9]{1,3}(\.[0-9]{1,3})?$`)
 )
 
+// commandContext is exec.CommandContext; tests replace it to reach the failures
+// of a Cmd that cannot get its pipes.
+var commandContext = exec.CommandContext
+
 // SSH runs the agent over ssh(1). The remote command is built only from
 // validated version strings: ssh joins its remote argv into ONE string for the
 // remote shell, so no user data (arguments, paths, environment) is ever put in
@@ -88,7 +92,7 @@ func (s *SSH) Start(ctx context.Context) (io.WriteCloser, io.Reader, func() erro
 		return nil, nil, nil, err
 	}
 	args := append(s.base(), "--", s.Host, s.RemoteCommand())
-	cmd := exec.CommandContext(ctx, s.prog(), args...)
+	cmd := commandContext(ctx, s.prog(), args...)
 	var errBuf boundedBuf
 	cmd.Stderr = &errBuf
 	in, err := cmd.StdinPipe()
@@ -97,6 +101,7 @@ func (s *SSH) Start(ctx context.Context) (io.WriteCloser, io.Reader, func() erro
 	}
 	outp, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = in.Close()
 		return nil, nil, nil, err
 	}
 	if err := cmd.Start(); err != nil {
@@ -179,7 +184,7 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 			`"$HOME/sdk/go` + goVersion + `/bin/go" install github.com/go-fleettools/offload/cmd/offload@` + s.Agent
 	}
 	args := append(s.base(), "--", s.Host, script)
-	cmd := exec.CommandContext(ctx, s.prog(), args...)
+	cmd := commandContext(ctx, s.prog(), args...)
 	var errBuf boundedBuf
 	cmd.Stderr, cmd.Stdout = &errBuf, &errBuf
 	cmd.Stdin = stdin

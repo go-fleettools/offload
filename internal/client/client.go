@@ -4,7 +4,6 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -61,23 +60,24 @@ type Result struct {
 	Exit wire.Exit
 }
 
+// absPath is filepath.Abs; tests replace it to reach its failure.
+var absPath = filepath.Abs
+
 // Run executes req and returns the remote exit status.
 func Run(ctx context.Context, tr Transport, req Request) (*Result, error) {
 	var root, cwd string
 	var srcs []tree.Source
 	var warns []string
 	if req.Op != "status" { // status needs no tree
-		dir, err := filepath.Abs(req.Dir)
+		dir, err := absPath(req.Dir)
 		if err != nil {
 			return nil, err
 		}
 		if root, err = tree.FindModuleRoot(dir); err != nil {
 			return nil, &Error{wire.CodeUsage, err.Error()}
 		}
-		rel, err := filepath.Rel(root, dir)
-		if err != nil {
-			return nil, err
-		}
+		// root is an ancestor of dir, so Rel cannot fail.
+		rel, _ := filepath.Rel(root, dir)
 		if cwd = filepath.ToSlash(rel); cwd == "." {
 			cwd = ""
 		}
@@ -104,10 +104,8 @@ func Run(ctx context.Context, tr Transport, req Request) (*Result, error) {
 		if err != nil {
 			return nil, &Error{wire.CodeUsage, err.Error()}
 		}
+		// ValidateManifest below refuses a Name that makes a bad path.
 		p := ".offload-bin/" + req.Binary.Name
-		if _, err := tree.CleanRel(p); err != nil {
-			return nil, &Error{wire.CodeRefused, err.Error()}
-		}
 		manifest = append(manifest, wire.Entry{Path: p, Mode: 0o755, Size: size, Hash: hash})
 		byHash[hash] = req.Binary.Abs
 		h.Args = append([]string{p}, req.Args...)
@@ -123,23 +121,25 @@ func Run(ctx context.Context, tr Transport, req Request) (*Result, error) {
 	}
 	res, runErr := converse(ctx, stdin, stdout, &h, byHash, root, &req)
 	_ = stdin.Close()
-	if werr := waitBounded(wait, 15*time.Second); runErr == nil && res == nil && werr != nil {
-		runErr = werr
-	}
+	// converse returns a result or an error, never neither, so the process's own
+	// exit status adds nothing: it is only reaped.
+	waitBounded(wait, 15*time.Second)
 	if runErr != nil {
 		return nil, runErr
 	}
 	return res, nil
 }
 
-func waitBounded(wait func() error, d time.Duration) error {
-	done := make(chan error, 1)
-	go func() { done <- wait() }()
+// waitBounded reaps the transport's process, giving up after d.
+func waitBounded(wait func() error, d time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		_ = wait()
+		close(done)
+	}()
 	select {
-	case err := <-done:
-		return err
+	case <-done:
 	case <-time.After(d):
-		return nil
 	}
 }
 
@@ -206,18 +206,17 @@ func converse(ctx context.Context, stdin io.Writer, stdout io.Reader, h *wire.He
 		if !ok {
 			return nil, proto("agent asked for a blob we never listed")
 		}
-		raw, err := hex.DecodeString(hash)
-		if err != nil || len(raw) != 32 {
-			return nil, proto("agent asked for a malformed hash")
-		}
 		data, err := os.ReadFile(abs)
 		if err != nil {
 			return nil, &Error{wire.CodeRefused, err.Error()}
 		}
-		if sum := sha256.Sum256(data); !bytes.Equal(sum[:], raw) {
+		// byHash keys are the lower-case hex sha256 the tree computed, so the
+		// digest of the bytes read now is the raw hash to send.
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != hash {
 			return nil, &Error{wire.CodeRefused, fmt.Sprintf("%s changed while it was being sent; rerun", abs)}
 		}
-		if err := wire.WriteFrame(stdin, wire.TBlob, append(raw, data...)); err != nil {
+		if err := wire.WriteFrame(stdin, wire.TBlob, append(sum[:], data...)); err != nil {
 			return nil, proto("uploading: %v", err)
 		}
 	}

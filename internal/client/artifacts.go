@@ -76,13 +76,19 @@ func (a *artifactSink) allow(rel string) bool {
 
 func (a *artifactSink) start() {
 	a.started = true
-	if err := a.setup(); err != nil {
-		a.err = err
-		return
-	}
 	pr, pw := io.Pipe()
 	a.pw = pw
 	a.done = make(chan struct{})
+	if err := a.setup(); err != nil {
+		// Keep the stream flowing into nothing, so write and end need no
+		// special case for a sink that cannot extract.
+		a.err = err
+		go func() {
+			defer close(a.done)
+			_, _ = io.Copy(io.Discard, pr)
+		}()
+		return
+	}
 	go func() {
 		defer close(a.done)
 		names, err := tree.ExtractTar(pr, a.dest, maxArtifactFiles, maxArtifactBytes, a.allow)
@@ -98,24 +104,23 @@ func (a *artifactSink) write(p []byte) {
 	if !a.started {
 		a.start()
 	}
-	if a.err != nil || a.pw == nil {
-		return
-	}
-	if _, err := a.pw.Write(p); err != nil && a.err == nil {
-		a.err = err
-	}
+	// A failed write means the extractor stopped, and it recorded why in a.err.
+	_, _ = a.pw.Write(p)
 }
 
+// end closes the stream and waits for the extraction. An end with no chunk
+// before it is an empty tar.
 func (a *artifactSink) end() {
-	a.ended = true
-	if a.pw != nil {
-		a.pw.Close()
-		<-a.done
+	if !a.started {
+		a.start()
 	}
+	a.ended = true
+	a.pw.Close()
+	<-a.done
 }
 
 func (a *artifactSink) abort() {
-	if a.pw != nil && !a.ended {
+	if a.started && !a.ended {
 		a.pw.CloseWithError(errors.New("aborted"))
 		<-a.done
 	}
