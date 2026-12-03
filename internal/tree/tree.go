@@ -47,10 +47,13 @@ var ErrLimit = errors.New("refused: over a size limit")
 // "." or ".." component, no empty component, no backslash, no NUL and no
 // control character; otherwise it returns an error wrapping ErrPath.
 func CleanRel(p string) (string, error) {
-	if p == "" || len(p) > MaxPath {
-		return "", fmt.Errorf("%w: empty or longer than %d bytes", ErrPath, MaxPath)
+	if p == "" {
+		return "", fmt.Errorf("%w: empty path", ErrPath)
 	}
-	if p[0] == '/' {
+	if len(p) > MaxPath {
+		return "", fmt.Errorf("%w: longer than %d bytes", ErrPath, MaxPath)
+	}
+	if strings.HasPrefix(p, "/") {
 		return "", fmt.Errorf("%w: %q is absolute", ErrPath, p)
 	}
 	for i := 0; i < len(p); i++ {
@@ -121,9 +124,11 @@ func ParseHash(h string) ([32]byte, error) {
 	if len(h) != 64 {
 		return out, errors.New("hash is not 64 hex digits")
 	}
-	if _, err := hex.Decode(out[:], []byte(h)); err != nil {
+	b, err := hex.DecodeString(h)
+	if err != nil {
 		return out, errors.New("hash is not hex")
 	}
+	copy(out[:], b)
 	if strings.ToLower(h) != h {
 		return out, errors.New("hash is not lower-case hex")
 	}
@@ -296,15 +301,11 @@ func ExtractTar(r io.Reader, dest string, maxFiles int, maxBytes int64, allow fu
 
 // FindModuleRoot returns the nearest directory at or above dir holding go.mod.
 func FindModuleRoot(dir string) (string, error) {
-	d := dir
-	for {
+	// The loop ends when Dir stops changing the path, at the root.
+	for d, prev := dir, ""; d != prev; d, prev = filepath.Dir(d), d {
 		if fi, err := os.Stat(filepath.Join(d, "go.mod")); err == nil && fi.Mode().IsRegular() {
 			return d, nil
 		}
-		parent := filepath.Dir(d)
-		if parent == d {
-			return "", fmt.Errorf("no go.mod in %s or above", dir)
-		}
-		d = parent
 	}
+	return "", fmt.Errorf("no go.mod in %s or above", dir)
 }
