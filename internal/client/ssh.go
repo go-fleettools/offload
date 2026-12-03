@@ -197,8 +197,6 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 // DevAgentName names an uploaded development binary by content.
 func DevAgentName(binary string) (string, error) {
 	h, _, err := tree.HashFile(binary)
-	if err != nil {
-		return "", err
-	}
-	return "dev-" + h[:12], nil
+	// On failure h is empty and the name is only "dev-"; callers read err first.
+	return "dev-" + h[:min(len(h), 12)], err
 }

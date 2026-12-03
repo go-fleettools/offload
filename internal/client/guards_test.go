@@ -48,8 +48,14 @@ func (s scripted) Start(context.Context) (io.WriteCloser, io.Reader, func() erro
 
 type failStart struct{ err error }
 
+// Start fails, yet hands back dead pipes: a caller that ignored the error would
+// fail differently instead of crashing on nil.
 func (f failStart) Start(context.Context) (io.WriteCloser, io.Reader, func() error, error) {
-	return nil, nil, nil, f.err
+	inR, inW := io.Pipe()
+	_ = inR.Close()
+	outR, outW := io.Pipe()
+	_ = outW.Close()
+	return inW, outR, func() error { return nil }, f.err
 }
 
 func greet(out io.Writer) {
@@ -151,13 +157,13 @@ func TestConverseRefusals(t *testing.T) {
 			c.hello()
 			_ = os.Remove(filepath.Join(c.dir, "a.go"))
 			c.need(c.hashOf("a.go"))
-		}, wire.CodeRefused, "a.go"},
+		}, wire.CodeRefused, "a.go"}, // also asserted below not to be the "changed" refusal
 		{"file changed", func(c *conv) {
 			c.hello()
 			_ = os.WriteFile(filepath.Join(c.dir, "a.go"), []byte("package changed\n"), 0o644)
 			c.need(c.hashOf("a.go"))
 		}, wire.CodeRefused, "changed while it was being sent"},
-		{"blob cannot be written", func(c *conv) { c.hello(); c.need(c.allHashes()...); _ = c.in.Close() }, wire.CodeProtocol, "uploading"},
+		{"blob cannot be written", func(c *conv) { c.hello(); c.need(c.allHashes()...); _ = c.in.Close() }, wire.CodeProtocol, "uploading /"},
 		{"end cannot be written", func(c *conv) { c.hello(); c.need(); _ = c.in.Close() }, wire.CodeProtocol, "uploading"},
 		{"stream breaks", func(c *conv) { c.uploaded() }, wire.CodeProtocol, "the agent stream broke"},
 		{"bad exit", func(c *conv) { c.uploaded(); _ = wire.WriteFrame(c.out, wire.TExit, []byte("{")) }, wire.CodeProtocol, "bad exit frame"},
@@ -927,7 +933,43 @@ func TestSSHInstall(t *testing.T) {
 }
 
 func TestDevAgentNameMissing(t *testing.T) {
-	if n, err := DevAgentName(filepath.Join(t.TempDir(), "missing")); err == nil || n != "" {
+	if n, err := DevAgentName(filepath.Join(t.TempDir(), "missing")); err == nil || n != "dev-" {
 		t.Errorf("%q %v", n, err)
 	}
+}
+
+// A file that is gone is the operating system's refusal, not the "changed"
+// one: the two guards read the same bytes' worth of state differently.
+func TestRunVanishedFileIsNotReportedAsChanged(t *testing.T) {
+	_, err, _, _, _ := play(t, nil, simple, func(c *conv) {
+		c.hello()
+		_ = os.Remove(filepath.Join(c.dir, "a.go"))
+		c.need(c.hashOf("a.go"))
+	})
+	wantErr(t, err, wire.CodeRefused, "a.go")
+	if err != nil && strings.Contains(err.Error(), "changed while it was being sent") {
+		t.Errorf("a missing file was called changed: %v", err)
+	}
+}
+
+// A -o whose parent cannot be a directory makes the file-mode sink fail.
+func TestBuildSinkParentIsAFile(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "f")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := newArtifactSink(&wire.Hello{Op: "build"}, dir, &Request{BuildOut: filepath.Join(blocker, "out")})
+	if err := a.setup(); err == nil {
+		t.Fatal("setup succeeded under a regular file")
+	}
+	if a.tmp != "" || a.fileOut != "" {
+		t.Errorf("a failed setup left state: %q %q", a.tmp, a.fileOut)
+	}
+	// And the nearest input that works.
+	b := newArtifactSink(&wire.Hello{Op: "build"}, dir, &Request{BuildOut: filepath.Join(dir, "new", "out")})
+	if err := b.setup(); err != nil || b.tmp == "" {
+		t.Fatalf("setup: %v tmp=%q", err, b.tmp)
+	}
+	b.abort()
 }

@@ -53,9 +53,8 @@ func (a *artifactSink) setup() error {
 			return fmt.Errorf("%s exists and is not a regular file", t)
 		}
 		parent := filepath.Dir(t)
-		if err := os.MkdirAll(parent, 0o755); err != nil {
-			return err
-		}
+		// A parent that cannot be made makes MkdirTemp fail, which reports it.
+		_ = os.MkdirAll(parent, 0o755)
 		tmp, err := os.MkdirTemp(parent, ".offload-out-")
 		if err != nil {
 			return err

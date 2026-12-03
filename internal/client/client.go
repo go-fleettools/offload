@@ -217,7 +217,7 @@ func converse(ctx context.Context, stdin io.Writer, stdout io.Reader, h *wire.He
 			return nil, &Error{wire.CodeRefused, fmt.Sprintf("%s changed while it was being sent; rerun", abs)}
 		}
 		if err := wire.WriteFrame(stdin, wire.TBlob, append(sum[:], data...)); err != nil {
-			return nil, proto("uploading: %v", err)
+			return nil, proto("uploading %s: %v", abs, err)
 		}
 	}
 	if err := wire.WriteFrame(stdin, wire.TEnd, nil); err != nil {
