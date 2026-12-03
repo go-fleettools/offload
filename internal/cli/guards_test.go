@@ -29,6 +29,27 @@ func noCrash(t *testing.T, what string, f func()) {
 	f()
 }
 
+// crashAsFailure is deferred first in a test: a crash becomes a failed assertion.
+func crashAsFailure(t *testing.T) {
+	t.Helper()
+	if r := recover(); r != nil {
+		t.Fatalf("the code went on past a refusal and crashed: %v", r)
+	}
+}
+
+func TestSetupTransportFailure(t *testing.T) {
+	d := Deps{Getenv: noenv, Version: "(devel)"}
+	root := NewRoot(d)
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	root.SetArgs([]string{"setup"})
+	err := root.Execute()
+	wantExit(t, err, wire.CodeUsage, "this is a development build ((devel))")
+	d.Transport = func(*Options) (client.Transport, error) { return nil, &ExitError{Code: 99, Msg: "no transport"} }
+	_, _, err = runT(t, d, nil, "setup")
+	wantExit(t, err, 99, "no transport")
+}
+
 // installable is a transport that is not installed until Install has run.
 type installable struct {
 	scripted

@@ -23,6 +23,7 @@ var _ = elf.EM_X86_64
 func noenv(string) string { return "" }
 
 func TestParseOptions(t *testing.T) {
+	defer crashAsFailure(t)
 	env := func(k string) string {
 		return map[string]string{"OFFLOAD_HOST": "boxy", "FOO": "bar"}[k]
 	}
@@ -57,6 +58,7 @@ func TestParseOptions(t *testing.T) {
 }
 
 func TestSplitOutput(t *testing.T) {
+	defer crashAsFailure(t)
 	cases := []struct {
 		in   []string
 		rest []string
@@ -112,6 +114,7 @@ func fakeELF(t *testing.T, machine uint16, class byte, typ uint16) string {
 }
 
 func TestCheckLinuxAMD64(t *testing.T) {
+	defer crashAsFailure(t)
 	if err := checkLinuxAMD64(fakeELF(t, uint16(elf.EM_X86_64), 2, 2)); err != nil {
 		t.Errorf("amd64 refused: %v", err)
 	}
@@ -169,6 +172,7 @@ func (s *scripted) Start(ctx context.Context) (io.WriteCloser, io.Reader, func()
 
 func runCLI(t *testing.T, dir string, tr *scripted, args ...string) (string, string, error) {
 	t.Helper()
+	defer crashAsFailure(t)
 	root := NewRoot(Deps{
 		Transport: func(*Options) (client.Transport, error) { return tr, nil },
 		Getwd:     func() (string, error) { return dir, nil },
@@ -286,6 +290,7 @@ func TestDevelopmentBuildNeedsAgentBinary(t *testing.T) {
 	root.SetOut(io.Discard)
 	root.SetErr(io.Discard)
 	root.SetArgs([]string{"status"})
+	defer crashAsFailure(t)
 	if err := root.Execute(); exitCode(err) != wire.CodeUsage {
 		t.Errorf("%v", err)
 	}
