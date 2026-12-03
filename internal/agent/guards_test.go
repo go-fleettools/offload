@@ -23,6 +23,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/go-fleettools/offload/internal/tree"
 	"github.com/go-fleettools/offload/internal/wire"
 )
 
@@ -301,8 +302,8 @@ func TestMaterializeErrors(t *testing.T) {
 		dest := t.TempDir()
 		write(t, filepath.Join(dest, "a"), []byte("file"), time.Time{})
 		err := s.materialize([]wire.Entry{{Path: "a/b", Mode: 0o644, Size: 3, Hash: h}}, dest)
-		if err == nil {
-			t.Fatal("no error")
+		if !errors.Is(err, tree.ErrPath) {
+			t.Fatalf("want the SafeCreate refusal, got %v", err)
 		}
 	})
 	t.Run("object is a directory", func(t *testing.T) {
@@ -1376,6 +1377,73 @@ func TestSendArtifactsErrors(t *testing.T) {
 				t.Fatalf("%v", err)
 			}
 		})
+	}
+}
+
+// onceWriter fails exactly one write, the (n+1)th, then recovers: a guard
+// that swallows the error cannot be rescued by a writer that keeps failing.
+type onceWriter struct{ n, calls int }
+
+func (w *onceWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls == w.n+1 {
+		return 0, errBoom
+	}
+	return len(p), nil
+}
+
+func TestSendArtifactsTransientFailure(t *testing.T) {
+	h := &wire.Hello{Op: "build", BuildOut: true}
+	dirWith := func(size int, lock bool) string {
+		d := t.TempDir()
+		write(t, filepath.Join(d, "a"), make([]byte, size), time.Time{})
+		if lock {
+			write(t, filepath.Join(d, "b"), make([]byte, 1), time.Time{})
+			chmod(t, filepath.Join(d, "b"), 0)
+		}
+		return d
+	}
+	// The failing frame is the first; the error must be the writer's, not
+	// that of a later, unreadable file the loop would otherwise reach.
+	t.Run("header", func(t *testing.T) {
+		notRoot(t)
+		err := sendArtifacts(&out{w: &onceWriter{}}, h, t.TempDir(), dirWith(chunk-1024, true))
+		if !errors.Is(err, errBoom) {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("copy", func(t *testing.T) {
+		notRoot(t)
+		err := sendArtifacts(&out{w: &onceWriter{}}, h, t.TempDir(), dirWith(chunk+10, true))
+		if !errors.Is(err, errBoom) {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("close", func(t *testing.T) {
+		err := sendArtifacts(&out{w: &onceWriter{}}, h, t.TempDir(), dirWith(chunk-1024, false))
+		if !errors.Is(err, errBoom) {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("flush", func(t *testing.T) {
+		err := sendArtifacts(&out{w: &onceWriter{}}, h, t.TempDir(), dirWith(3, false))
+		if !errors.Is(err, errBoom) {
+			t.Fatalf("%v", err)
+		}
+	})
+}
+
+func TestSendArtifactsReadFailure(t *testing.T) {
+	d := t.TempDir()
+	write(t, filepath.Join(d, "a"), make([]byte, 100), time.Time{})
+	orig := openArtifact
+	t.Cleanup(func() { openArtifact = orig })
+	openArtifact = func(string) (io.ReadCloser, error) {
+		return io.NopCloser(io.MultiReader(bytes.NewReader(make([]byte, 10)), iotest.ErrReader(errBoom))), nil
+	}
+	err := sendArtifacts(&out{w: io.Discard}, &wire.Hello{Op: "build", BuildOut: true}, t.TempDir(), d)
+	if !errors.Is(err, errBoom) {
+		t.Fatalf("a read error must surface as itself: %v", err)
 	}
 }
 

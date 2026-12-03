@@ -559,7 +559,7 @@ func sendArtifacts(o *out, h *wire.Hello, tr, outDir string) error {
 		if err := tw.WriteHeader(&tar.Header{Name: rel, Mode: mode, Size: fi.Size(), Typeflag: tar.TypeReg}); err != nil {
 			return err
 		}
-		f, err := os.Open(full)
+		f, err := openArtifact(full)
 		if err != nil {
 			return err
 		}
@@ -577,6 +577,9 @@ func sendArtifacts(o *out, h *wire.Hello, tr, outDir string) error {
 	}
 	return o.frame(wire.TArtifactEnd, nil)
 }
+
+// openArtifact opens a result file; a variable so a test can make reads fail.
+var openArtifact = func(p string) (io.ReadCloser, error) { return os.Open(p) }
 
 // chunker turns a byte stream into artifact frames of at most chunk bytes.
 type chunker struct {
