@@ -1,2 +1,87 @@
 # offload
-Run Go tests, fuzzing, benchmarks and builds on a shared remote x86 host, pinned to idle cores
+
+Run Go tests, fuzzing, benchmarks and builds on a shared remote x86 host
+(`fractal`, a Ryzen 9 7950X), pinned to idle cores, so the workstation stays
+free. The run happens there and so does the build: nothing falls back to
+running locally.
+
+```
+GOBIN=~/.local/bin go install github.com/go-fleettools/offload/cmd/offload@v0.1.0
+offload setup            # installs the matching agent and Go toolchain on the host
+offload status           # cores, load, what is running
+```
+
+## Use
+
+Flags of offload itself go before the Go arguments; everything after the first
+flag that is not offload's belongs to `go`.
+
+```
+offload test -count=1 ./...
+offload test --cores 8 --wait 10m -run TestX ./pkg
+offload fuzz -run '^$' -fuzz FuzzX -fuzztime 5m ./pkg   # failing inputs come back to testdata/fuzz
+offload bench --cores 1 -bench . -benchmem ./pkg         # one core, an idle physical core
+offload build -o ./out/prog ./cmd/prog                   # linux/amd64 binary comes back
+offload exec ./x.test -test.v                            # run a prebuilt linux/amd64 binary there
+```
+
+To keep the compile local and only run the test binary remotely, or to use the
+agent from `go test` directly:
+
+```
+GOOS=linux GOARCH=amd64 go test -p 4 -exec "offload exec --wait 30m" ./...
+```
+
+Use `-p 4` or fewer with `-exec`: every test binary queues for its own cores.
+
+Offload flags: `--host` (default `$OFFLOAD_HOST` or `fractal`), `--cores N`
+(default 4; 1 for bench and exec), `--wait` (queue time for idle cores, default
+2m), `--max-load X` (default 28), `--max-output-mb N` (default 64), `--avoid 9,13`,
+`--go VERSION`, `--env NAME=VALUE`, `--pass NAME`, `--agent-binary PATH`, `-v`.
+
+## How it chooses cores
+
+The agent reads `/proc/stat` twice and `/proc/loadavg`, groups logical CPUs by
+physical core (a core is idle only when both its hardware threads are), keeps
+4 physical cores free, skips `--avoid` cores, takes a
+non-blocking file lock per core so concurrent offload runs never share one,
+and starts `go` under `taskset` on exactly those CPUs. When the host is over
+`--max-load` or has no idle core it queues for `--wait`, then refuses.
+
+## Exit status
+
+`go`'s own status, or: 64 usage, 71 host unreachable, 72 host over its load
+threshold or without idle cores, 73 all slots taken, 74 request refused, 75
+protocol error, 76 output limit, 77 agent install failed.
+
+## Security model
+
+- The transport is `ssh` with `BatchMode`, no agent forwarding and no
+  tty. The remote command line is fixed: it carries no user data. The request
+  travels as length-prefixed frames on stdin, so nothing is ever interpolated
+  into a remote shell.
+- Only the files git lists (tracked, or untracked and not ignored) are sent,
+  hash-addressed; paths are refused when absolute, empty, holding `.`, `..`,
+  an empty component, a backslash or a control character, or when listed
+  twice or under a reserved `.offload-*` directory. Modes are 644 or 755.
+  Entry count, file size, total size and returned-result size are bounded;
+  every decoder is fuzzed.
+- Forwarded environment is an allow-list: `PATH`, `HOME`, `GOFLAGS`, `GOPROXY`,
+  `GOSUMDB`, `GONOSUMDB`, `GOINSECURE`, `GOPRIVATE`, `GOTOOLCHAIN`, `LD_*`,
+  `OFFLOAD_*` and names that look like secrets (`*TOKEN*`, `*KEY*`, `*PASSWORD*`,
+  `SSH_*`...) are refused. The host runs with `GOTOOLCHAIN=local`, its own
+  module cache, and the checksum database on.
+- Each run lives in its own directory under `~/.cache/offload`, removed at the
+  end; a garbage collector removes stale ones and unused blobs.
+
+## Limits of v0.1.0
+
+No `go.work`, no `replace` to a path outside the repository, no symlinks, no
+`-coverprofile` or absolute local paths in arguments, no ssh connection
+multiplexing, linux/amd64 hosts only.
+
+## Development
+
+`go test ./...` uses an in-process agent and a fake transport; the test against
+the real host runs when `ssh fractal true` works (set `OFFLOAD_TEST_HOST` to
+use another).

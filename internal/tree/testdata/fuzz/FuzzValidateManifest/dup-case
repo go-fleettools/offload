@@ -1,0 +1,5 @@
+go test fuzz v1
+string("a/b")
+string("A/B")
+uint32(420)
+int64(1)

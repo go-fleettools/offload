@@ -1,0 +1,160 @@
+package client
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/go-fleettools/offload/internal/tree"
+	"github.com/go-fleettools/offload/internal/wire"
+)
+
+const (
+	maxArtifactFiles = 5000
+	maxArtifactBytes = 1 << 30
+)
+
+// artifactSink unpacks the tar the agent streams back: new fuzz corpus files
+// into the module, or the binaries of a build into the -o target. It writes
+// only below its destination and only paths its allow rule accepts.
+type artifactSink struct {
+	h       *wire.Hello
+	root    string
+	req     *Request
+	pw      *io.PipeWriter
+	done    chan struct{}
+	err     error
+	names   []string
+	started bool
+	ended   bool
+	dest    string // extraction directory
+	tmp     string // file-mode build: temporary directory to clean
+	fileOut string // file-mode build: the final path
+}
+
+func newArtifactSink(h *wire.Hello, root string, req *Request) *artifactSink {
+	return &artifactSink{h: h, root: root, req: req}
+}
+
+func (a *artifactSink) setup() error {
+	switch {
+	case a.h.Op == "fuzz":
+		a.dest = a.root
+	case a.h.Op == "build" && a.req.BuildOut != "":
+		t := a.req.BuildOut
+		if st, err := os.Stat(t); strings.HasSuffix(t, "/") || (err == nil && st.IsDir()) {
+			a.dest = filepath.Clean(t)
+			return os.MkdirAll(a.dest, 0o755)
+		}
+		if fi, err := os.Lstat(t); err == nil && !fi.Mode().IsRegular() {
+			return fmt.Errorf("%s exists and is not a regular file", t)
+		}
+		parent := filepath.Dir(t)
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			return err
+		}
+		tmp, err := os.MkdirTemp(parent, ".offload-out-")
+		if err != nil {
+			return err
+		}
+		a.tmp, a.dest, a.fileOut = tmp, tmp, t
+	default:
+		return errors.New("the agent sent results this request did not ask for")
+	}
+	return nil
+}
+
+func (a *artifactSink) allow(rel string) bool {
+	if a.h.Op == "fuzz" {
+		return strings.HasPrefix(rel, "testdata/fuzz/") || strings.Contains(rel, "/testdata/fuzz/")
+	}
+	return !strings.Contains(rel, "/")
+}
+
+func (a *artifactSink) start() {
+	a.started = true
+	if err := a.setup(); err != nil {
+		a.err = err
+		return
+	}
+	pr, pw := io.Pipe()
+	a.pw = pw
+	a.done = make(chan struct{})
+	go func() {
+		defer close(a.done)
+		names, err := tree.ExtractTar(pr, a.dest, maxArtifactFiles, maxArtifactBytes, a.allow)
+		a.names = names
+		if err != nil {
+			a.err = err
+		}
+		pr.CloseWithError(errors.Join(err, errors.New("extraction stopped")))
+	}()
+}
+
+func (a *artifactSink) write(p []byte) {
+	if !a.started {
+		a.start()
+	}
+	if a.err != nil || a.pw == nil {
+		return
+	}
+	if _, err := a.pw.Write(p); err != nil && a.err == nil {
+		a.err = err
+	}
+}
+
+func (a *artifactSink) end() {
+	a.ended = true
+	if a.pw != nil {
+		a.pw.Close()
+		<-a.done
+	}
+}
+
+func (a *artifactSink) abort() {
+	if a.pw != nil && !a.ended {
+		a.pw.CloseWithError(errors.New("aborted"))
+		<-a.done
+	}
+	if a.tmp != "" {
+		os.RemoveAll(a.tmp)
+		a.tmp = ""
+	}
+}
+
+// finish reports the sink's outcome once the exit frame arrived.
+func (a *artifactSink) finish(code int) error {
+	if !a.started && code == 0 && a.h.Op == "build" && a.req.BuildOut != "" {
+		return errors.New("the build produced no binary (is the package a main package?)")
+	}
+	if a.started && !a.ended {
+		a.end()
+		if a.err == nil {
+			a.err = errors.New("the result stream was cut short")
+		}
+	}
+	err := a.err
+	if err == nil && a.fileOut != "" {
+		switch len(a.names) {
+		case 1:
+			err = os.Rename(filepath.Join(a.tmp, a.names[0]), a.fileOut)
+		case 0:
+			err = errors.New("the build produced no binary (is the package a main package?)")
+		default:
+			err = fmt.Errorf("the build produced %d binaries; give -o a directory (end it with /)", len(a.names))
+		}
+	}
+	if a.tmp != "" {
+		os.RemoveAll(a.tmp)
+		a.tmp = ""
+	}
+	if err == nil && a.h.Op == "fuzz" {
+		for _, n := range a.names {
+			fmt.Fprintf(a.req.Stderr, "offload: new corpus file %s\n", n)
+		}
+	}
+	return err
+}

@@ -1,0 +1,489 @@
+// Package cli is the offload command line.
+package cli
+
+import (
+	"context"
+	"debug/elf"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-fleettools/offload/internal/agent"
+	"github.com/go-fleettools/offload/internal/client"
+	"github.com/go-fleettools/offload/internal/wire"
+	"github.com/go-hamadryad/hamadryad/cobra"
+)
+
+// DefaultGo is the toolchain used on the host. The host's system Go is never
+// used: it is older than the fleet's.
+const DefaultGo = "1.27.4"
+
+// DefaultHost is the ssh host that runs the work.
+const DefaultHost = "fractal"
+
+// ExitError carries the process exit status.
+type ExitError struct {
+	Code int
+	Msg  string
+}
+
+func (e *ExitError) Error() string { return e.Msg }
+
+// Deps are the seams tests replace.
+type Deps struct {
+	Transport func(o *Options) (client.Transport, error) // nil = ssh
+	Getwd     func() (string, error)
+	Getenv    func(string) string
+	Version   string
+	Reserve   int // agent: physical cores never taken
+}
+
+// Options are offload's own flags, parsed from the front of the arguments.
+type Options struct {
+	Host        string
+	Cores       int
+	Wait        time.Duration
+	MaxLoad     float64
+	MaxOutputMB int64
+	Avoid       []int
+	Go          string
+	Env         map[string]string
+	AgentBinary string
+	Verbose     bool
+	Help        bool
+}
+
+// RootCmd builds the command with the real dependencies.
+func RootCmd() *cobra.Command {
+	return NewRoot(Deps{Getwd: os.Getwd, Getenv: os.Getenv, Version: buildVersion(), Reserve: 4})
+}
+
+func buildVersion() string {
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" {
+		return bi.Main.Version
+	}
+	return "(devel)"
+}
+
+const flagHelp = `Flags of offload itself go BEFORE the go arguments:
+  --host NAME           ssh host (default $OFFLOAD_HOST or "fractal")
+  --cores N             physical cores for the run (default 4; bench 1; exec 1)
+  --wait DURATION       how long to queue for idle cores (default 2m)
+  --max-load X          refuse when the host's 1-minute load is above X (default 28)
+  --max-output-mb N     stop the run after N MiB of output (default 64)
+  --avoid LIST          physical cores never to use, e.g. 9,13
+  --go VERSION          toolchain on the host (default ` + DefaultGo + `)
+  --env NAME=VALUE      forward a variable (repeatable; secret-looking names are refused)
+  --pass NAME           forward NAME from the local environment (repeatable)
+  --agent-binary PATH   install this linux/amd64 offload as the agent (development)
+  -v, --verbose         report the cores, queueing and run time
+Exit status: go's own, or 64 usage, 71 host unreachable, 72 host over its load
+threshold or without idle cores, 73 all slots taken, 74 request refused, 75
+protocol error, 76 output limit, 77 agent install failed. Never a local fallback.`
+
+// NewRoot builds the command tree.
+func NewRoot(d Deps) *cobra.Command {
+	if d.Getwd == nil {
+		d.Getwd = os.Getwd
+	}
+	if d.Getenv == nil {
+		d.Getenv = os.Getenv
+	}
+	root := &cobra.Command{
+		Use:           "offload",
+		Short:         "Run go test, fuzz, bench and build on a shared remote host, pinned to idle cores",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		Args:          cobra.NoArgs,
+		RunE:          func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
+	}
+	for _, op := range []struct{ name, short, usage string }{
+		{"test", "go test on the host", "offload test [flags of offload] [go test flags] ./pkg/..."},
+		{"fuzz", "go test -fuzz on the host; new corpus files come back", "offload fuzz [flags of offload] -fuzz FuzzX [-fuzztime 30s] ./pkg"},
+		{"bench", "benchmarks on one exclusive core of the host", "offload bench [flags of offload] [go test flags] ./pkg"},
+		{"build", "go build on the host (-o brings the binaries back)", "offload build [flags of offload] [-o out] [go build flags] ./cmd/x"},
+		{"exec", "run a linux/amd64 binary on the host (for go test -exec)", `offload exec [flags of offload] BINARY [args]   (go test -exec "offload exec")`},
+	} {
+		op := op
+		root.AddCommand(&cobra.Command{
+			Use:                op.name,
+			Short:              op.short,
+			Long:               op.short + "\n\nUsage: " + op.usage + "\n\n" + flagHelp,
+			DisableFlagParsing: true,
+			SilenceUsage:       true,
+			SilenceErrors:      true,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return runOp(cmd, d, op.name, args)
+			},
+		})
+	}
+	root.AddCommand(&cobra.Command{
+		Use:                "status",
+		Short:              "Show the host's load and which cores offload holds",
+		DisableFlagParsing: true,
+		SilenceUsage:       true,
+		SilenceErrors:      true,
+		RunE:               func(cmd *cobra.Command, args []string) error { return runOp(cmd, d, "status", args) },
+	})
+	root.AddCommand(&cobra.Command{
+		Use:                "setup",
+		Short:              "Install the agent on the host",
+		DisableFlagParsing: true,
+		SilenceUsage:       true,
+		SilenceErrors:      true,
+		RunE:               func(cmd *cobra.Command, args []string) error { return runSetup(cmd, d, args) },
+	})
+	root.AddCommand(&cobra.Command{
+		Use:   "version",
+		Short: "Print the version",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			fmt.Fprintln(cmd.OutOrStdout(), "offload", d.Version)
+			return nil
+		},
+	})
+	root.AddCommand(&cobra.Command{
+		Use:    "agent",
+		Short:  "The remote half; speaks the framed protocol on stdin/stdout (not for humans)",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return err
+			}
+			cfg := agent.Config{
+				Base: filepath.Join(home, ".cache", "offload"), Home: home,
+				Pin: agent.TasksetPin, Build: d.Version, Reserve: d.Reserve,
+			}
+			return agent.Serve(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout(), cfg)
+		},
+	})
+	return root
+}
+
+// ParseOptions splits the arguments into offload's own flags (only at the
+// front) and the rest, which belongs to go or to the program. A flag that is
+// not offload's starts the rest, so go flags need no "--".
+func ParseOptions(args []string, getenv func(string) string) (*Options, []string, error) {
+	o := &Options{
+		Host: DefaultHost, Cores: 0, Wait: 2 * time.Minute, MaxLoad: 28, MaxOutputMB: 64,
+		Go: DefaultGo, Env: map[string]string{},
+	}
+	if h := getenv("OFFLOAD_HOST"); h != "" {
+		o.Host = h
+	}
+	valued := map[string]bool{"host": true, "cores": true, "wait": true, "max-load": true, "max-output-mb": true,
+		"avoid": true, "go": true, "env": true, "pass": true, "agent-binary": true}
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if a == "-h" || a == "--help" {
+			o.Help = true
+			i++
+			continue
+		}
+		if a == "-v" || a == "--verbose" {
+			o.Verbose = true
+			i++
+			continue
+		}
+		if !strings.HasPrefix(a, "--") {
+			break
+		}
+		name, val, hasVal := strings.Cut(a[2:], "=")
+		if !valued[name] {
+			break
+		}
+		if !hasVal {
+			if i+1 >= len(args) {
+				return nil, nil, fmt.Errorf("--%s needs a value", name)
+			}
+			i++
+			val = args[i]
+		}
+		i++
+		var err error
+		switch name {
+		case "host":
+			o.Host = val
+		case "cores":
+			o.Cores, err = strconv.Atoi(val)
+			if err == nil && (o.Cores < 1 || o.Cores > 64) {
+				err = errors.New("must be 1..64")
+			}
+		case "wait":
+			o.Wait, err = time.ParseDuration(val)
+			if err == nil && (o.Wait < 0 || o.Wait > 24*time.Hour) {
+				err = errors.New("must be within 0..24h")
+			}
+		case "max-load":
+			o.MaxLoad, err = strconv.ParseFloat(val, 64)
+		case "max-output-mb":
+			o.MaxOutputMB, err = strconv.ParseInt(val, 10, 64)
+			if err == nil && (o.MaxOutputMB < 1 || o.MaxOutputMB > 4096) {
+				err = errors.New("must be 1..4096")
+			}
+		case "avoid":
+			for _, s := range strings.Split(val, ",") {
+				n, e := strconv.Atoi(strings.TrimSpace(s))
+				if e != nil || n < 0 || n > 255 {
+					err = fmt.Errorf("bad core %q", s)
+					break
+				}
+				o.Avoid = append(o.Avoid, n)
+			}
+		case "go":
+			o.Go = val
+		case "agent-binary":
+			o.AgentBinary = val
+		case "env":
+			k, v, ok := strings.Cut(val, "=")
+			if !ok {
+				err = errors.New("want NAME=VALUE")
+				break
+			}
+			err = wire.CheckEnv(k, v)
+			o.Env[k] = v
+		case "pass":
+			v, ok := lookup(getenv, val)
+			if !ok {
+				err = fmt.Errorf("%s is not set locally", val)
+				break
+			}
+			err = wire.CheckEnv(val, v)
+			o.Env[val] = v
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("--%s: %w", name, err)
+		}
+	}
+	return o, args[i:], nil
+}
+
+func lookup(getenv func(string) string, k string) (string, bool) {
+	v := getenv(k)
+	return v, v != ""
+}
+
+func fail(code int, format string, a ...any) error {
+	return &ExitError{Code: code, Msg: fmt.Sprintf(format, a...)}
+}
+
+var versionOK = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]*)?$`)
+
+func (d Deps) transport(o *Options, stderr io.Writer) (client.Transport, error) {
+	if d.Transport != nil {
+		return d.Transport(o)
+	}
+	name := d.Version
+	if o.AgentBinary != "" {
+		n, err := client.DevAgentName(o.AgentBinary)
+		if err != nil {
+			return nil, fail(wire.CodeUsage, "%v", err)
+		}
+		name = n
+	} else if !versionOK.MatchString(name) || strings.Contains(name, "+dirty") {
+		return nil, fail(wire.CodeUsage, "this is a development build (%s): pass --agent-binary, or install a tagged release", name)
+	}
+	return &client.SSH{Host: o.Host, Agent: name, Stderr: stderr}, nil
+}
+
+func runSetup(cmd *cobra.Command, d Deps, args []string) error {
+	o, rest, err := ParseOptions(args, d.Getenv)
+	if err != nil {
+		return fail(wire.CodeUsage, "%v", err)
+	}
+	if o.Help {
+		return cmd.Help()
+	}
+	if len(rest) != 0 {
+		return fail(wire.CodeUsage, "setup takes only offload's own flags")
+	}
+	tr, err := d.transport(o, cmd.ErrOrStderr())
+	if err != nil {
+		return err
+	}
+	in, ok := tr.(installer)
+	if !ok {
+		return fail(wire.CodeUsage, "this transport needs no setup")
+	}
+	if err := in.Install(cmd.Context(), o.Go, o.AgentBinary); err != nil {
+		return asExit(err)
+	}
+	fmt.Fprintln(cmd.OutOrStdout(), "offload: agent installed on", o.Host)
+	return nil
+}
+
+type installer interface {
+	Install(ctx context.Context, goVersion, binary string) error
+}
+
+func asExit(err error) error {
+	var ce *client.Error
+	if errors.As(err, &ce) {
+		return &ExitError{Code: ce.Code, Msg: ce.Msg}
+	}
+	return &ExitError{Code: wire.CodeProtocol, Msg: err.Error()}
+}
+
+func runOp(cmd *cobra.Command, d Deps, op string, args []string) error {
+	o, rest, err := ParseOptions(args, d.Getenv)
+	if err != nil {
+		return fail(wire.CodeUsage, "%v", err)
+	}
+	if o.Help {
+		return cmd.Help()
+	}
+	req := client.Request{
+		Op: op, Env: o.Env, Go: o.Go, Cores: o.Cores, WaitSec: int(o.Wait.Seconds()),
+		MaxLoad: o.MaxLoad, MaxOutput: o.MaxOutputMB << 20, Avoid: o.Avoid,
+		Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr(), Verbose: o.Verbose,
+	}
+	if req.Dir, err = d.Getwd(); err != nil {
+		return fail(wire.CodeUsage, "%v", err)
+	}
+	if req.Cores == 0 {
+		switch op {
+		case "bench", "exec", "status":
+			req.Cores = 1
+		default:
+			req.Cores = 4
+		}
+	}
+	req.Args = rest
+	switch op {
+	case "fuzz":
+		if !hasFlag(rest, "fuzz") {
+			return fail(wire.CodeUsage, "offload fuzz needs -fuzz FuzzName (go test -fuzz)")
+		}
+	case "build":
+		req.Args, req.BuildOut, err = splitOutput(rest)
+		if err != nil {
+			return fail(wire.CodeUsage, "%v", err)
+		}
+	case "exec":
+		if len(rest) == 0 {
+			return fail(wire.CodeUsage, "offload exec needs the binary to run")
+		}
+		bin := rest[0]
+		if !filepath.IsAbs(bin) {
+			bin = filepath.Join(req.Dir, bin)
+		}
+		if err := checkLinuxAMD64(bin); err != nil {
+			return fail(wire.CodeUsage, "%v (build it with GOOS=linux GOARCH=amd64)", err)
+		}
+		req.Binary = &client.Extra{Name: safeName(filepath.Base(bin)), Abs: bin}
+		req.Args = rest[1:]
+	case "status":
+		if len(rest) != 0 {
+			return fail(wire.CodeUsage, "status takes only offload's own flags")
+		}
+	}
+
+	tr, err := d.transport(o, cmd.ErrOrStderr())
+	if err != nil {
+		return err
+	}
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res, err := client.Run(ctx, tr, req)
+	var te *client.TransportError
+	if errors.As(err, &te) && errors.Is(te.Kind, client.ErrNotInstalled) {
+		in, ok := tr.(installer)
+		if !ok {
+			return asExit(err)
+		}
+		fmt.Fprintln(cmd.ErrOrStderr(), "offload: installing the agent on", o.Host)
+		if ierr := in.Install(ctx, o.Go, o.AgentBinary); ierr != nil {
+			return asExit(ierr)
+		}
+		res, err = client.Run(ctx, tr, req)
+	}
+	if err != nil {
+		return asExit(err)
+	}
+	if res.Code != 0 {
+		return &ExitError{Code: res.Code}
+	}
+	return nil
+}
+
+// hasFlag reports whether args hold -name or --name, with or without =value,
+// before a "--".
+func hasFlag(args []string, name string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		a = strings.TrimLeft(a, "-")
+		if a == name || strings.HasPrefix(a, name+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+// splitOutput removes -o from go build's arguments; offload handles it, since
+// the binary has to come back from the host.
+func splitOutput(args []string) ([]string, string, error) {
+	var rest []string
+	var out string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			return append(rest, args[i:]...), out, nil
+		case a == "-o" || a == "--o":
+			if i+1 >= len(args) {
+				return nil, "", errors.New("-o needs a value")
+			}
+			i++
+			out = args[i]
+		case strings.HasPrefix(a, "-o="):
+			out = a[3:]
+		default:
+			rest = append(rest, a)
+		}
+	}
+	return rest, out, nil
+}
+
+var nameOK = regexp.MustCompile(`[^A-Za-z0-9._+-]`)
+
+func safeName(s string) string {
+	s = nameOK.ReplaceAllString(s, "_")
+	if s == "" || s == "." || s == ".." {
+		return "bin"
+	}
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}
+
+// checkLinuxAMD64 refuses a binary the host cannot run.
+func checkLinuxAMD64(path string) error {
+	f, err := elf.Open(path)
+	if err != nil {
+		return fmt.Errorf("%s is not an ELF executable: %w", path, err)
+	}
+	defer f.Close()
+	if f.Machine != elf.EM_X86_64 || f.Class != elf.ELFCLASS64 || f.Data != elf.ELFDATA2LSB {
+		return fmt.Errorf("%s is %s %s, the host runs linux/amd64", path, f.Class, f.Machine)
+	}
+	return nil
+}

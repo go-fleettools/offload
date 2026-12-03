@@ -1,0 +1,199 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"regexp"
+	"sync"
+
+	"github.com/go-fleettools/offload/internal/tree"
+	"github.com/go-fleettools/offload/internal/wire"
+)
+
+var (
+	hostRE    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._@:-]{0,254}$`)
+	versionRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`)
+	goVerRE   = regexp.MustCompile(`^[0-9]{1,2}\.[0-9]{1,3}(\.[0-9]{1,3})?$`)
+)
+
+// SSH runs the agent over ssh(1). The remote command is built only from
+// validated version strings: ssh joins its remote argv into ONE string for the
+// remote shell, so no user data (arguments, paths, environment) is ever put in
+// it. All of that travels in the wire protocol on stdin.
+type SSH struct {
+	Host    string
+	Agent   string // directory name under ~/.cache/offload/bin: a tag or dev-<hash>
+	Command string // the ssh program; default "ssh"
+	Stderr  io.Writer
+}
+
+func (s *SSH) check() error {
+	if !hostRE.MatchString(s.Host) {
+		return &Error{wire.CodeUsage, fmt.Sprintf("host %q is not a plain host name", s.Host)}
+	}
+	if !versionRE.MatchString(s.Agent) {
+		return &Error{wire.CodeUsage, fmt.Sprintf("agent version %q is not a plain version", s.Agent)}
+	}
+	return nil
+}
+
+func (s *SSH) base() []string {
+	return []string{
+		"-T", "-o", "BatchMode=yes", "-o", "ForwardX11=no", "-o", "ForwardAgent=no",
+		"-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
+		"-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR",
+	}
+}
+
+func (s *SSH) prog() string {
+	if s.Command != "" {
+		return s.Command
+	}
+	return "ssh"
+}
+
+// RemoteCommand is the fixed command run on the host.
+func (s *SSH) RemoteCommand() string {
+	return "exec \"$HOME/.cache/offload/bin/" + s.Agent + "/offload\" agent"
+}
+
+type boundedBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *boundedBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if room := 64<<10 - b.buf.Len(); room > 0 {
+		b.buf.Write(p[:min(len(p), room)])
+	}
+	return len(p), nil
+}
+
+func (b *boundedBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// Start implements Transport.
+func (s *SSH) Start(ctx context.Context) (io.WriteCloser, io.Reader, func() error, error) {
+	if err := s.check(); err != nil {
+		return nil, nil, nil, err
+	}
+	args := append(s.base(), "--", s.Host, s.RemoteCommand())
+	cmd := exec.CommandContext(ctx, s.prog(), args...)
+	var errBuf boundedBuf
+	cmd.Stderr = &errBuf
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	outp, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, nil, nil, &Error{wire.CodeUnreachable, "cannot run ssh: " + err.Error()}
+	}
+	var once sync.Once
+	var werr error
+	wait := func() error {
+		once.Do(func() { werr = cmd.Wait() })
+		return werr
+	}
+	return in, &sshOut{r: outp, wait: wait, errs: &errBuf}, wait, nil
+}
+
+// sshOut reads the agent's stdout; if ssh ends before sending a single byte it
+// classifies why.
+type sshOut struct {
+	r    io.Reader
+	wait func() error
+	errs *boundedBuf
+	got  bool
+}
+
+func (o *sshOut) Read(p []byte) (int, error) {
+	n, err := o.r.Read(p)
+	if n > 0 {
+		o.got = true
+	}
+	if err != nil && !o.got {
+		werr := o.wait()
+		var ee *exec.ExitError
+		msg := o.errs.String()
+		if errors.As(werr, &ee) {
+			switch ee.ExitCode() {
+			case 127:
+				return n, &TransportError{ErrNotInstalled, "the agent is not installed on the host: " + msg}
+			case 255:
+				return n, &Error{wire.CodeUnreachable, "host unreachable (ssh: " + trimMsg(msg) + ")"}
+			}
+		}
+		return n, &Error{wire.CodeUnreachable, "the agent exited before starting: " + trimMsg(msg)}
+	}
+	return n, err
+}
+
+func trimMsg(s string) string {
+	if len(s) > 400 {
+		s = s[:400]
+	}
+	return string(bytes.TrimSpace([]byte(s)))
+}
+
+// Install puts the agent on the host. A tagged agent is built there with the
+// host's own toolchain from the published module (through the default proxy
+// and checksum database); a local development binary is uploaded instead.
+func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
+	if err := s.check(); err != nil {
+		return err
+	}
+	if !goVerRE.MatchString(goVersion) {
+		return &Error{wire.CodeUsage, fmt.Sprintf("go version %q", goVersion)}
+	}
+	var script string
+	var stdin io.Reader
+	dir := `"$HOME/.cache/offload/bin/` + s.Agent + `"`
+	if binary != "" {
+		f, err := os.Open(binary)
+		if err != nil {
+			return &Error{wire.CodeSetup, err.Error()}
+		}
+		defer f.Close()
+		if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() || st.Size() > 512<<20 {
+			return &Error{wire.CodeSetup, "agent binary is not a regular file under 512 MiB"}
+		}
+		stdin = f
+		script = "set -e; mkdir -p " + dir + "; cat > " + dir + "/offload.part; chmod 755 " + dir + "/offload.part; mv " + dir + "/offload.part " + dir + "/offload"
+	} else {
+		script = "set -e; mkdir -p " + dir + `; B="$HOME/.cache/offload"; ` +
+			"GOBIN=" + dir + ` GOTOOLCHAIN=local GOENV=off GOMODCACHE="$B/gomod" GOCACHE="$B/gocache" GOPATH="$B/gopath" ` +
+			`"$HOME/sdk/go` + goVersion + `/bin/go" install github.com/go-fleettools/offload/cmd/offload@` + s.Agent
+	}
+	args := append(s.base(), "--", s.Host, script)
+	cmd := exec.CommandContext(ctx, s.prog(), args...)
+	var errBuf boundedBuf
+	cmd.Stderr, cmd.Stdout = &errBuf, &errBuf
+	cmd.Stdin = stdin
+	if err := cmd.Run(); err != nil {
+		return &Error{wire.CodeSetup, "installing the agent failed: " + err.Error() + ": " + trimMsg(errBuf.String())}
+	}
+	return nil
+}
+
+// DevAgentName names an uploaded development binary by content.
+func DevAgentName(binary string) (string, error) {
+	h, _, err := tree.HashFile(binary)
+	if err != nil {
+		return "", err
+	}
+	return "dev-" + h[:12], nil
+}
