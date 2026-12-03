@@ -30,6 +30,13 @@ const (
 	MaxName    = 255
 )
 
+// The limits Collect enforces; variables only so a test can lower them.
+var (
+	collectEntries = MaxEntries
+	collectFile    = int64(MaxFile)
+	collectTotal   = int64(MaxTotal)
+)
+
 // ErrPath is wrapped by every path refusal.
 var ErrPath = errors.New("refused path")
 
@@ -166,15 +173,15 @@ func Collect(root string) ([]Source, []string, error) {
 		case !fi.Mode().IsRegular():
 			continue // a submodule's directory
 		}
-		if len(srcs) >= MaxEntries {
-			return nil, nil, fmt.Errorf("%w: more than %d files", ErrLimit, MaxEntries)
+		if len(srcs) >= collectEntries {
+			return nil, nil, fmt.Errorf("%w: more than %d files", ErrLimit, collectEntries)
 		}
-		if fi.Size() > MaxFile {
-			return nil, nil, fmt.Errorf("%w: %s is %d bytes (limit %d); ignore it or move it out of the module", ErrLimit, p, fi.Size(), int64(MaxFile))
+		if fi.Size() > collectFile {
+			return nil, nil, fmt.Errorf("%w: %s is %d bytes (limit %d); ignore it or move it out of the module", ErrLimit, p, fi.Size(), collectFile)
 		}
 		total += fi.Size()
-		if total > MaxTotal {
-			return nil, nil, fmt.Errorf("%w: the tree exceeds %d bytes", ErrLimit, int64(MaxTotal))
+		if total > collectTotal {
+			return nil, nil, fmt.Errorf("%w: the tree exceeds %d bytes", ErrLimit, collectTotal)
 		}
 		h, size, err := HashFile(abs)
 		if err != nil {
@@ -279,12 +286,8 @@ func ExtractTar(r io.Reader, dest string, maxFiles int, maxBytes int64, allow fu
 			return names, err
 		}
 		n, err := io.Copy(f, io.LimitReader(tr, h.Size))
-		cerr := f.Close()
-		if err != nil {
+		if err = errors.Join(err, f.Close()); err != nil {
 			return names, err
-		}
-		if cerr != nil {
-			return names, cerr
 		}
 		total += n
 		names = append(names, h.Name)
