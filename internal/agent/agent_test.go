@@ -188,13 +188,22 @@ func fakeConfig(t *testing.T) Config {
 	}
 }
 
+// bounded is a context that ends in 3 s, so that an acquire that no longer
+// refuses fails an assertion instead of waiting forever.
+func bounded(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
 func hello(cores int) *wire.Hello {
 	return &wire.Hello{Version: wire.Version, Op: "test", Go: "1.27.4", Cores: cores, MaxOutput: 1 << 20}
 }
 
 func TestAcquireDistinctCoresAndReserve(t *testing.T) {
 	cfg := fakeConfig(t)
-	ctx := context.Background()
+	ctx := bounded(t)
 	l1, code, err := acquire(ctx, cfg, hello(1), func(string) {})
 	if err != nil {
 		t.Fatalf("first: %d %v", code, err)
@@ -230,7 +239,7 @@ func TestAcquireDistinctCoresAndReserve(t *testing.T) {
 
 func TestAcquireNeverAllCores(t *testing.T) {
 	cfg := fakeConfig(t)
-	_, code, err := acquire(context.Background(), cfg, hello(4), func(string) {})
+	_, code, err := acquire(bounded(t), cfg, hello(4), func(string) {})
 	if err == nil || code != wire.CodeRefused {
 		t.Fatalf("asking for every core: code %d err %v", code, err)
 	}
@@ -281,7 +290,7 @@ func TestAcquireBusyCPUsAreNotIdle(t *testing.T) {
 	}
 	l.release()
 	h.Cores = 2
-	_, code, err := acquire(context.Background(), cfg, h, func(string) {})
+	_, code, err := acquire(bounded(t), cfg, h, func(string) {})
 	if err == nil || code != wire.CodeOverloaded {
 		t.Errorf("code %d err %v, want overloaded", code, err)
 	}
@@ -295,7 +304,7 @@ func TestAcquireLoadThreshold(t *testing.T) {
 	}
 	h := hello(1)
 	h.MaxLoad = 28
-	_, code, err := acquire(context.Background(), cfg, h, func(string) {})
+	_, code, err := acquire(bounded(t), cfg, h, func(string) {})
 	if err == nil || code != wire.CodeOverloaded {
 		t.Fatalf("code %d err %v", code, err)
 	}

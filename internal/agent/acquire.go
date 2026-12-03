@@ -21,9 +21,6 @@ type lease struct {
 }
 
 func (l *lease) release() {
-	if l == nil {
-		return
-	}
 	for _, k := range l.locks {
 		k.release()
 	}
@@ -147,11 +144,11 @@ func attempt(cfg Config, h *wire.Hello, topo [][]int, pool []int, locks string) 
 		return nil, 0, "", fmt.Errorf("cpu usage: %w", err)
 	}
 	idle := idleCores(topo, free, busy, cfg.IdleBelow)
-	if len(idle) < h.Cores {
+	chosen := idle[:min(len(idle), h.Cores)]
+	if len(chosen) < h.Cores {
 		releaseAll(held)
 		return nil, wire.CodeOverloaded, fmt.Sprintf("only %d idle physical cores, %d wanted", len(idle), h.Cores), nil
 	}
-	chosen := idle[:h.Cores]
 	l := &lease{}
 	for _, c := range chosen {
 		l.locks = append(l.locks, held[c])

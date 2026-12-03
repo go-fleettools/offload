@@ -138,11 +138,12 @@ func ParseLoad1(r io.Reader) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	f := strings.Fields(string(b))
-	if len(f) == 0 {
-		return 0, errors.New("loadavg: empty")
+	// An empty file leaves first empty, which ParseFloat refuses.
+	var first string
+	if f := strings.Fields(string(b)); len(f) > 0 {
+		first = f[0]
 	}
-	return strconv.ParseFloat(f[0], 64)
+	return strconv.ParseFloat(first, 64)
 }
 
 // idleCores returns, from the candidate core indices, those whose every

@@ -197,13 +197,15 @@ func validateHello(h *wire.Hello) error {
 		return fmt.Errorf("max output %d out of range", h.MaxOutput)
 	}
 	if h.Op == "exec" {
-		if len(h.Args) == 0 {
-			return errors.New("exec needs the binary as its first argument")
+		// With no argument the binary is empty, which is under no directory.
+		var bin string
+		if len(h.Args) > 0 {
+			bin = h.Args[0]
 		}
-		if !strings.HasPrefix(h.Args[0], ".offload-bin/") {
-			return fmt.Errorf("exec binary %q is not under .offload-bin/", h.Args[0])
+		if !strings.HasPrefix(bin, ".offload-bin/") {
+			return fmt.Errorf("exec binary %q is not under .offload-bin/", bin)
 		}
-		if _, err := tree.CleanRel(h.Args[0]); err != nil {
+		if _, err := tree.CleanRel(bin); err != nil {
 			return err
 		}
 	}
@@ -356,7 +358,8 @@ func readLoad(cfg Config) (float64, error) {
 	return ParseLoad1(f)
 }
 
-func randName() string {
+// randName names a run directory; tests substitute a fixed name.
+var randName = func() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
@@ -506,10 +509,7 @@ func sendArtifacts(o *out, h *wire.Hello, tr, outDir string) error {
 			if err != nil || !d.Type().IsRegular() {
 				return nil
 			}
-			rel, err := filepath.Rel(tr, p)
-			if err != nil {
-				return nil
-			}
+			rel, _ := filepath.Rel(tr, p) // p comes from walking tr, so it is under it
 			rel = filepath.ToSlash(rel)
 			if !known[rel] && (strings.HasPrefix(rel, "testdata/fuzz/") || strings.Contains(rel, "/testdata/fuzz/")) {
 				if _, err := tree.CleanRel(rel); err == nil {

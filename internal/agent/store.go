@@ -30,6 +30,16 @@ func (s store) has(hash string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
+// tempFile is what put needs of a temporary file; tests substitute one whose
+// Write or Close fails.
+type tempFile interface {
+	io.Writer
+	io.Closer
+	Name() string
+}
+
+var createTemp = func(dir, pattern string) (tempFile, error) { return os.CreateTemp(dir, pattern) }
+
 // put stores data under hash after checking it really has that hash.
 func (s store) put(hash string, data []byte) error {
 	sum := sha256.Sum256(data)
@@ -40,7 +50,7 @@ func (s store) put(hash string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(p), ".part-*")
+	tmp, err := createTemp(filepath.Dir(p), ".part-*")
 	if err != nil {
 		return err
 	}
@@ -75,8 +85,8 @@ func (s store) materialize(m []wire.Entry, dest string) error {
 		n, err := io.Copy(dst, src)
 		src.Close()
 		cerr := dst.Close()
-		if err != nil || cerr != nil {
-			return errors.Join(err, cerr)
+		if err := errors.Join(err, cerr); err != nil {
+			return err
 		}
 		if n != e.Size {
 			return fmt.Errorf("object for %s is %d bytes, manifest says %d", e.Path, n, e.Size)
@@ -125,25 +135,25 @@ func GC(base string, now time.Time, p GCPolicy) error {
 	var total int64
 	root := filepath.Join(base, "objects")
 	note(filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
 			return err
 		}
 		if d.IsDir() {
 			return nil
 		}
+		// A file that vanished between the listing and this call is skipped.
 		fi, err := d.Info()
-		if err != nil {
-			return nil
+		if err == nil {
+			if now.Sub(fi.ModTime()) > p.ObjectAge || (len(d.Name()) > 5 && d.Name()[:5] == ".part" && now.Sub(fi.ModTime()) > time.Hour) {
+				note(os.Remove(path))
+			} else {
+				objs = append(objs, obj{path, fi.ModTime(), fi.Size()})
+				total += fi.Size()
+			}
 		}
-		if now.Sub(fi.ModTime()) > p.ObjectAge || (len(d.Name()) > 5 && d.Name()[:5] == ".part" && now.Sub(fi.ModTime()) > time.Hour) {
-			note(os.Remove(path))
-			return nil
-		}
-		objs = append(objs, obj{path, fi.ModTime(), fi.Size()})
-		total += fi.Size()
 		return nil
 	}))
 	if total > p.ObjectMax {
