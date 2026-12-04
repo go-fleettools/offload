@@ -318,10 +318,11 @@ func TestMaterializeErrors(t *testing.T) {
 	})
 	t.Run("size", func(t *testing.T) {
 		s := store{t.TempDir()}
-		if err := s.put(h, data); err != nil {
-			t.Fatal(err)
-		}
 		for _, size := range []int64{2, 4} {
+			// The refused object is dropped, so each size gets a fresh one.
+			if err := s.put(h, data); err != nil {
+				t.Fatal(err)
+			}
 			err := s.materialize([]wire.Entry{{Path: "a", Mode: 0o644, Size: size, Hash: h}}, t.TempDir())
 			if err == nil || !strings.Contains(err.Error(), "object for a is 3 bytes, manifest says") {
 				t.Fatalf("size %d: %v", size, err)
@@ -1961,6 +1962,10 @@ func TestServeMaterialiseErrors(t *testing.T) {
 	serveLiveUpload(t, cfg, h, f).refusal(t, wire.CodeRefused, "materialise: object for liar is 3 bytes, manifest says 5")
 	allFree(t, cfg)
 
+	// The refused object was dropped; store it again for the next case.
+	if err := (store{cfg.Base}).put(hashOf(data), data); err != nil {
+		t.Fatal(err)
+	}
 	h = execHello(f)
 	h.Manifest = append(h.Manifest, wire.Entry{Path: "sub", Mode: 0o644, Size: 3, Hash: hashOf(data)})
 	h.Cwd = "sub"

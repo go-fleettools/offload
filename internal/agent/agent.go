@@ -288,6 +288,10 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 		return o.refuse(wire.CodeProtocol, "run directory: %v", err)
 	}
 	defer os.RemoveAll(runDir)
+	// GC judges a run directory by its mtime, which only changes when an entry
+	// is added to it; keep it fresh for as long as the run lives.
+	stopKeep := keepFresh(runDir, runKeepEvery)
+	defer stopKeep()
 	for _, d := range []string{"tmp", ".offload-out"} {
 		if err := os.Mkdir(filepath.Join(runDir, d), 0o700); err != nil {
 			return o.refuse(wire.CodeProtocol, "%v", err)
@@ -390,7 +394,13 @@ func receive(in io.Reader, o *out, st store, m []wire.Entry) error {
 	want := map[string]int64{}
 	var need []string
 	for _, e := range m {
-		if _, dup := want[e.Hash]; dup || st.has(e.Hash) {
+		if _, dup := want[e.Hash]; dup {
+			continue
+		}
+		if st.has(e.Hash) {
+			// A run may queue for hours before it materialises; marking the
+			// object recently used keeps another request's GC from taking it.
+			st.touch(e.Hash)
 			continue
 		}
 		want[e.Hash] = e.Size

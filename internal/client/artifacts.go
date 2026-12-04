@@ -21,18 +21,21 @@ const (
 // into the module, or the binaries of a build into the -o target. It writes
 // only below its destination and only paths its allow rule accepts.
 type artifactSink struct {
-	h       *wire.Hello
-	root    string
-	req     *Request
-	pw      *io.PipeWriter
-	done    chan struct{}
-	err     error
-	names   []string
-	started bool
-	ended   bool
-	dest    string // extraction directory
-	tmp     string // file-mode build: temporary directory to clean
-	fileOut string // file-mode build: the final path
+	h    *wire.Hello
+	root string
+	req  *Request
+	pw   *io.PipeWriter
+	done chan struct{}
+	err  error
+	// writeErr is a failed write into the extractor, set only by the goroutine
+	// that calls write and read by finish after the exit frame.
+	writeErr error
+	names    []string
+	started  bool
+	ended    bool
+	dest     string // extraction directory
+	tmp      string // file-mode build: temporary directory to clean
+	fileOut  string // file-mode build: the final path
 }
 
 func newArtifactSink(h *wire.Hello, root string, req *Request) *artifactSink {
@@ -68,9 +71,24 @@ func (a *artifactSink) setup() error {
 
 func (a *artifactSink) allow(rel string) bool {
 	if a.h.Op == "fuzz" {
-		return strings.HasPrefix(rel, "testdata/fuzz/") || strings.Contains(rel, "/testdata/fuzz/")
+		if !strings.HasPrefix(rel, "testdata/fuzz/") && !strings.Contains(rel, "/testdata/fuzz/") {
+			return false
+		}
+		// Results are NEW corpus files; an existing seed is never rewritten.
+		_, err := os.Lstat(filepath.Join(a.root, filepath.FromSlash(rel)))
+		return err != nil
 	}
-	return !strings.Contains(rel, "/")
+	if strings.Contains(rel, "/") {
+		return false
+	}
+	// A build result may replace an earlier binary, not an unrelated file:
+	// an existing file that is not executable is refused.
+	if a.fileOut == "" {
+		if fi, err := os.Lstat(filepath.Join(a.dest, rel)); err == nil && (!fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0) {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *artifactSink) start() {
@@ -103,8 +121,12 @@ func (a *artifactSink) write(p []byte) {
 	if !a.started {
 		a.start()
 	}
-	// A failed write means the extractor stopped, and it recorded why in a.err.
-	_, _ = a.pw.Write(p)
+	// A failed write means the extractor stopped: either it failed (a.err says
+	// why) or it read the end of the archive and bytes still came, or the
+	// stream was already closed. The last two are the agent's fault.
+	if _, err := a.pw.Write(p); err != nil && a.writeErr == nil {
+		a.writeErr = err
+	}
 }
 
 // end closes the stream and waits for the extraction. An end with no chunk
@@ -141,6 +163,9 @@ func (a *artifactSink) finish(code int) error {
 		}
 	}
 	err := a.err
+	if err == nil && a.writeErr != nil {
+		err = fmt.Errorf("the agent sent result bytes after the end of the archive: %w", a.writeErr)
+	}
 	if err == nil && a.fileOut != "" {
 		switch len(a.names) {
 		case 1:

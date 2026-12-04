@@ -664,7 +664,7 @@ func TestArtifactFinish(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 	// An ended stream is not ended twice, and a second finish is as quiet.
-	s, _ = sinkFor("build", "", dir+"/")
+	s, _ = sinkFor("build", "", t.TempDir()+"/")
 	s.write(tarOf(t, "prog"))
 	s.end()
 	if err := s.finish(0); err != nil {

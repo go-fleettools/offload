@@ -67,6 +67,39 @@ func (s store) put(hash string, data []byte) error {
 	return nil
 }
 
+// touch marks an object recently used.
+func (s store) touch(hash string) {
+	now := time.Now()
+	_ = os.Chtimes(s.path(hash), now, now)
+}
+
+// runKeepEvery is how often a live run directory's mtime is refreshed; it is
+// far below DefaultGC.RunAge.
+const runKeepEvery = 30 * time.Minute
+
+// keepFresh refreshes dir's mtime every period until the returned stop is called.
+func keepFresh(dir string, period time.Duration) (stop func()) {
+	quit := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(period)
+		defer t.Stop()
+		for {
+			select {
+			case <-quit:
+				return
+			case now := <-t.C:
+				_ = os.Chtimes(dir, now, now)
+			}
+		}
+	}()
+	return func() {
+		close(quit)
+		<-done
+	}
+}
+
 // materialize copies every manifest entry from the store into dest.
 func (s store) materialize(m []wire.Entry, dest string) error {
 	now := time.Now()
@@ -82,14 +115,23 @@ func (s store) materialize(m []wire.Entry, dest string) error {
 		}
 		// SafeCreate honours the umask; make the mode exact.
 		_ = dst.Chmod(fs.FileMode(e.Mode))
-		n, err := io.Copy(dst, src)
+		sum := sha256.New()
+		n, err := io.Copy(io.MultiWriter(dst, sum), src)
 		src.Close()
 		cerr := dst.Close()
 		if err := errors.Join(err, cerr); err != nil {
 			return err
 		}
+		// A truncated or damaged object (a crash before the data reached the
+		// disk) would fail every later run; drop it so the next request
+		// uploads it again.
 		if n != e.Size {
+			_ = os.Remove(s.path(e.Hash))
 			return fmt.Errorf("object for %s is %d bytes, manifest says %d", e.Path, n, e.Size)
+		}
+		if hex.EncodeToString(sum.Sum(nil)) != e.Hash {
+			_ = os.Remove(s.path(e.Hash))
+			return fmt.Errorf("object for %s is damaged (wrong hash); it was dropped, run again", e.Path)
 		}
 		_ = os.Chtimes(s.path(e.Hash), now, now) // recently used: GC keeps it
 	}

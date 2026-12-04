@@ -21,6 +21,9 @@ type lease struct {
 }
 
 func (l *lease) release() {
+	if l == nil {
+		return
+	}
 	for _, k := range l.locks {
 		k.release()
 	}
