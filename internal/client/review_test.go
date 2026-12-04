@@ -39,11 +39,12 @@ func TestArtifactFuzzNeverOverwritesExisting(t *testing.T) {
 	if err := os.WriteFile(seed, []byte("mine"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s, _ := sinkFor("fuzz", root, "")
+	s, se := sinkFor("fuzz", root, "")
 	s.write(tarOf(t, "testdata/fuzz/F/seed"))
 	s.end()
-	if err := s.finish(0); err == nil {
-		t.Error("an existing seed must not be overwritten silently")
+	// Re-finding a known input is not an error; the seed is left as it is.
+	if err := s.finish(0); err != nil || se.Len() != 0 {
+		t.Errorf("an already-known input: %v %q", err, se)
 	}
 	if b, _ := os.ReadFile(seed); string(b) != "mine" {
 		t.Errorf("seed rewritten: %q", b)

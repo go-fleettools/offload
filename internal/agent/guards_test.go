@@ -974,7 +974,7 @@ func TestMaybeGC(t *testing.T) {
 	}
 	t.Run("runs", func(t *testing.T) {
 		base, run := setup(t)
-		maybeGC(base)
+		maybeGC(base, nil)
 		if exists(run) || !exists(filepath.Join(base, "gc.stamp")) {
 			t.Fatal("a stale run directory must go and the stamp be written")
 		}
@@ -982,7 +982,7 @@ func TestMaybeGC(t *testing.T) {
 	t.Run("fresh stamp", func(t *testing.T) {
 		base, run := setup(t)
 		write(t, filepath.Join(base, "gc.stamp"), nil, time.Now().Add(-59*time.Minute))
-		maybeGC(base)
+		maybeGC(base, nil)
 		if !exists(run) {
 			t.Fatal("GC ran within the hour")
 		}
@@ -990,7 +990,7 @@ func TestMaybeGC(t *testing.T) {
 	t.Run("old stamp", func(t *testing.T) {
 		base, run := setup(t)
 		write(t, filepath.Join(base, "gc.stamp"), nil, time.Now().Add(-61*time.Minute))
-		maybeGC(base)
+		maybeGC(base, nil)
 		if exists(run) {
 			t.Fatal("GC did not run after the hour")
 		}
@@ -1002,7 +1002,7 @@ func TestMaybeGC(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer k.release()
-		maybeGC(base)
+		maybeGC(base, nil)
 		if !exists(run) || exists(filepath.Join(base, "gc.stamp")) {
 			t.Fatal("another agent holds the GC lock")
 		}
@@ -1012,14 +1012,14 @@ func TestMaybeGC(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(base, "gc.lock"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		maybeGC(base)
+		maybeGC(base, nil)
 		if !exists(run) || exists(filepath.Join(base, "gc.stamp")) {
 			t.Fatal("GC ran without its lock")
 		}
 	})
 	t.Run("lock released", func(t *testing.T) {
 		base, _ := setup(t)
-		maybeGC(base)
+		maybeGC(base, nil)
 		k, err := tryLock(filepath.Join(base, "gc.lock"))
 		if err != nil || k == nil {
 			t.Fatalf("lock still held: %v", err)
@@ -1971,4 +1971,43 @@ func TestServeMaterialiseErrors(t *testing.T) {
 	h.Cwd = "sub"
 	serveLiveUpload(t, cfg, h).refusal(t, wire.CodeRefused, "cwd: ")
 	allFree(t, cfg)
+}
+
+func TestStatusReportsAnAdmissionLockError(t *testing.T) {
+	cfg := fakeConfig(t)
+	if err := os.MkdirAll(filepath.Join(cfg.Base, "locks", "admission.lock"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := statusText(cfg)
+	if !strings.Contains(s, "admission: ") || strings.Contains(s, "core ") {
+		t.Errorf("status with a broken admission lock:\n%s", s)
+	}
+}
+
+func TestStatusTakesTheAdmissionLock(t *testing.T) {
+	cfg := fakeConfig(t)
+	locks := filepath.Join(cfg.Base, "locks")
+	if err := os.MkdirAll(locks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	adm, err := lockBlocking(filepath.Join(locks, "admission.lock"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan string, 1)
+	go func() { done <- statusText(cfg) }()
+	select {
+	case s := <-done:
+		t.Fatalf("status read the core locks while an admission was in progress:\n%s", s)
+	case <-time.After(300 * time.Millisecond):
+	}
+	adm.release()
+	select {
+	case s := <-done:
+		if !strings.Contains(s, "core ") {
+			t.Errorf("status:\n%s", s)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("status never took the released admission lock")
+	}
 }

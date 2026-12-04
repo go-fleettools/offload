@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -236,6 +237,10 @@ func ParseOptions(args []string, getenv func(string) string) (*Options, []string
 			}
 		case "max-load":
 			o.MaxLoad, err = strconv.ParseFloat(val, 64)
+			// NaN compares false with everything, so it would disable the guard.
+			if err == nil && (math.IsNaN(o.MaxLoad) || math.IsInf(o.MaxLoad, 0) || o.MaxLoad <= 0) {
+				err = errors.New("must be a positive number")
+			}
 		case "max-output-mb":
 			o.MaxOutputMB, err = strconv.ParseInt(val, 10, 64)
 			if err == nil && (o.MaxOutputMB < 1 || o.MaxOutputMB > 4096) {
@@ -461,6 +466,8 @@ func splitOutput(args []string) ([]string, string, error) {
 			out = args[i]
 		case strings.HasPrefix(a, "-o="):
 			out = a[3:]
+		case strings.HasPrefix(a, "--o="):
+			out = a[4:]
 		default:
 			rest = append(rest, a)
 		}

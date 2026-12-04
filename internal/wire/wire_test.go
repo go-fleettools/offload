@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -122,4 +123,35 @@ func FuzzDecodeHello(f *testing.F) {
 		var h Hello
 		_ = DecodeJSON(data, &h)
 	})
+}
+
+// The README documents the deny-list; every entry must appear in it and the
+// stale "allow-list" wording must not come back.
+func TestReadmeListsEveryDeniedEnv(t *testing.T) {
+	b, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readme := string(b)
+	if strings.Contains(readme, "allow-list") {
+		t.Error("README calls the environment filter an allow-list; it is a deny-list")
+	}
+	for _, n := range DeniedEnvNames() {
+		if !strings.Contains(readme, "`"+n+"`") {
+			t.Errorf("README does not list denied name %s", n)
+		}
+	}
+	for _, p := range DeniedEnvPrefixes() {
+		if !strings.Contains(readme, "`"+p+"`") {
+			t.Errorf("README does not list denied prefix %s", p)
+		}
+	}
+	for _, s := range DeniedEnvSubstrings() {
+		if !strings.Contains(readme, "`"+s+"`") {
+			t.Errorf("README does not list denied substring %s", s)
+		}
+	}
+	if strings.Contains(readme, "installs the matching agent and Go toolchain") {
+		t.Error("README claims setup installs the Go toolchain")
+	}
 }

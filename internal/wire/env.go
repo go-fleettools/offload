@@ -24,6 +24,21 @@ var deniedPrefix = []string{"LD_", "DYLD_", "SSH_", "GH_", "GITHUB_", "GIT_", "A
 
 var deniedSubstr = []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE", "KEY"}
 
+// DeniedEnvNames returns the exact names CheckEnv refuses (the README lists them).
+func DeniedEnvNames() []string {
+	out := make([]string, 0, len(deniedEnv))
+	for n := range deniedEnv {
+		out = append(out, n)
+	}
+	return out
+}
+
+// DeniedEnvPrefixes returns the prefixes CheckEnv refuses.
+func DeniedEnvPrefixes() []string { return append([]string(nil), deniedPrefix...) }
+
+// DeniedEnvSubstrings returns the substrings that mark a credential name.
+func DeniedEnvSubstrings() []string { return append([]string(nil), deniedSubstr...) }
+
 // CheckEnv reports whether NAME=value may cross to the remote run. Secrets
 // never cross: names that look like credentials are refused, not filtered.
 func CheckEnv(name, value string) error {

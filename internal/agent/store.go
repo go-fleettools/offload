@@ -143,10 +143,22 @@ type GCPolicy struct {
 	ObjectAge time.Duration // objects unused for this long go
 	ObjectMax int64         // then oldest objects go until the store fits
 	RunAge    time.Duration // leftover run directories (a crashed agent)
+
+	// Caches the go command never trims (zero disables a bound).
+	ModMax, FuzzMax int64
+	ModAge, FuzzAge time.Duration
+
+	// Quiesce, when set, runs the cache trim for GC: it must call trim only
+	// while no run can be using the caches (a run reads GOMODCACHE and the fuzz
+	// cache for as long as it lives). Nil runs the trim at once.
+	Quiesce func(trim func() error) error
 }
 
 // DefaultGC is the policy the agent applies.
-var DefaultGC = GCPolicy{ObjectAge: 14 * 24 * time.Hour, ObjectMax: 4 << 30, RunAge: 24 * time.Hour}
+var DefaultGC = GCPolicy{
+	ObjectAge: 14 * 24 * time.Hour, ObjectMax: 4 << 30, RunAge: 24 * time.Hour,
+	ModMax: DefaultModMax, ModAge: DefaultModAge, FuzzMax: DefaultFuzzMax, FuzzAge: DefaultFuzzAge,
+}
 
 // GC applies p under base. It is best effort: it returns the first error but
 // keeps going.
@@ -165,7 +177,7 @@ func GC(base string, now time.Time, p GCPolicy) error {
 	for _, e := range ents {
 		fi, err := e.Info()
 		if err == nil && now.Sub(fi.ModTime()) > p.RunAge {
-			note(os.RemoveAll(filepath.Join(runs, e.Name())))
+			note(removeWritable(filepath.Join(runs, e.Name())))
 		}
 	}
 	type obj struct {
@@ -208,6 +220,12 @@ func GC(base string, now time.Time, p GCPolicy) error {
 				total -= o.size
 			}
 		}
+	}
+	trim := func() error { return trimCaches(base, now, p) }
+	if p.Quiesce != nil {
+		note(p.Quiesce(trim))
+	} else {
+		note(trim())
 	}
 	return first
 }

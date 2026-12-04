@@ -3,6 +3,8 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -137,7 +139,7 @@ func (o *sshOut) Read(p []byte) (int, error) {
 		if errors.As(werr, &ee) {
 			switch ee.ExitCode() {
 			case 127:
-				return n, &TransportError{ErrNotInstalled, "the agent is not installed on the host: " + msg}
+				return n, &TransportError{ErrNotInstalled, "the agent is not installed on the host: " + trimMsg(msg)}
 			case 255:
 				return n, &Error{wire.CodeUnreachable, "host unreachable (ssh: " + trimMsg(msg) + ")"}
 			}
@@ -151,7 +153,7 @@ func trimMsg(s string) string {
 	if len(s) > 400 {
 		s = s[:400]
 	}
-	return string(bytes.TrimSpace([]byte(s)))
+	return clean(string(bytes.TrimSpace([]byte(s))))
 }
 
 // Install puts the agent on the host. A tagged agent is built there with the
@@ -177,7 +179,7 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 			return &Error{wire.CodeSetup, "agent binary is not a regular file under 512 MiB"}
 		}
 		stdin = f
-		script = "set -e; mkdir -p " + dir + "; cat > " + dir + "/offload.part; chmod 755 " + dir + "/offload.part; mv " + dir + "/offload.part " + dir + "/offload"
+		script = uploadScript(dir)
 	} else {
 		script = "set -e; mkdir -p " + dir + `; B="$HOME/.cache/offload"; ` +
 			"GOBIN=" + dir + ` GOTOOLCHAIN=local GOENV=off GOMODCACHE="$B/gomod" GOCACHE="$B/gocache" GOPATH="$B/gopath" ` +
@@ -189,9 +191,20 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 	cmd.Stderr, cmd.Stdout = &errBuf, &errBuf
 	cmd.Stdin = stdin
 	if err := cmd.Run(); err != nil {
-		return &Error{wire.CodeSetup, "installing the agent failed: " + err.Error() + ": " + trimMsg(errBuf.String())}
+		return &Error{wire.CodeSetup, "installing the agent failed: " + clean(err.Error()) + ": " + trimMsg(errBuf.String())}
 	}
 	return nil
+}
+
+// uploadScript is the remote script that stores stdin as the agent binary. The
+// temporary name is unique per install (two concurrent installs of one agent
+// must not interleave their bytes) and is removed if the script fails.
+func uploadScript(dir string) string {
+	var r [8]byte
+	rand.Read(r[:]) // never returns an error since Go 1.24 (it aborts the program instead)
+	part := dir[:len(dir)-1] + "/offload.part-" + hex.EncodeToString(r[:]) + `"`
+	return "set -e; mkdir -p " + dir + "; trap 'rm -f " + part + "' EXIT; cat > " + part +
+		"; chmod 755 " + part + "; mv " + part + " " + dir + "/offload"
 }
 
 // DevAgentName names an uploaded development binary by content.

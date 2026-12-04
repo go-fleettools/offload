@@ -6,8 +6,8 @@ free. The run happens there and so does the build: nothing falls back to
 running locally.
 
 ```
-GOBIN=~/.local/bin go install github.com/go-fleettools/offload/cmd/offload@v0.1.0
-offload setup            # installs the matching agent and Go toolchain on the host
+GOBIN=~/.local/bin go install github.com/go-fleettools/offload/cmd/offload@v0.2.0
+offload setup            # installs the matching agent on the host (needs ~/sdk/go<ver> there)
 offload status           # cores, load, what is running
 ```
 
@@ -66,15 +66,32 @@ protocol error, 76 output limit, 77 agent install failed.
   twice or under a reserved `.offload-*` directory. Modes are 644 or 755.
   Entry count, file size, total size and returned-result size are bounded;
   every decoder is fuzzed.
-- Forwarded environment is an allow-list: `PATH`, `HOME`, `GOFLAGS`, `GOPROXY`,
-  `GOSUMDB`, `GONOSUMDB`, `GOINSECURE`, `GOPRIVATE`, `GOTOOLCHAIN`, `LD_*`,
-  `OFFLOAD_*` and names that look like secrets (`*TOKEN*`, `*KEY*`, `*PASSWORD*`,
-  `SSH_*`...) are refused. The host runs with `GOTOOLCHAIN=local`, its own
+- Forwarded environment is a deny-list: any `NAME` (upper case, digits,
+  underscore) is forwarded except these, which are refused. Exact names:
+  `PATH`, `HOME`, `SHELL`, `USER`, `LOGNAME`, `TMPDIR`, `GOTMPDIR`, `PWD`,
+  `GOROOT`, `GOPATH`, `GOCACHE`, `GOMODCACHE`, `GOENV`, `GOFLAGS`, `GOTOOLCHAIN`,
+  `GOWORK`, `GOPROXY`, `GONOPROXY`, `GOSUMDB`, `GONOSUMDB`, `GONOSUMCHECK`,
+  `GOINSECURE`, `GOPRIVATE`, `GOVCS`, `GOMAXPROCS`, `GOCACHEPROG`, `GOEXE`.
+  Prefixes: `LD_`, `DYLD_`, `SSH_`, `GH_`, `GITHUB_`, `GIT_`, `AWS_`, `AZURE_`,
+  `GOOGLE_`, `OFFLOAD_`. Names containing `TOKEN`, `SECRET`, `PASSWORD`,
+  `PASSWD`, `CREDENTIAL`, `PRIVATE` or `KEY`. The host runs with `GOTOOLCHAIN=local`, its own
   module cache, and the checksum database on.
+- Text that comes from the remote side and that the client prints itself
+  (host ssh errors, install output, agent messages, new fuzz corpus names) has
+  control characters, escape sequences and C1 controls removed; newlines stay.
+  The remote command's own stdout and stderr frames are passed through raw by
+  design, like `ssh -T`: a hostile agent can therefore write any bytes to your
+  terminal through them, so only use hosts you trust.
 - Each run lives in its own directory under `~/.cache/offload`, removed at the
   end; a garbage collector removes stale ones and unused blobs.
 
-## Limits of v0.1.0
+## Behaviour notes (v0.2.0)
+
+`build -o FILE` refuses to overwrite an existing file that is not executable.
+`fuzz` skips corpus inputs that already exist locally and prints only the new
+ones.
+
+## Limits of v0.2.0
 
 No `go.work`, no `replace` to a path outside the repository, no symlinks, no
 `-coverprofile` or absolute local paths in arguments, no ssh connection
