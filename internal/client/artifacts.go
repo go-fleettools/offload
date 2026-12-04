@@ -297,7 +297,7 @@ func (a *artifactSink) finish(code int) error {
 	}
 	if err == nil && a.h.Op == "fuzz" {
 		for _, n := range a.names {
-			fmt.Fprintf(a.req.Stderr, "offload: new corpus file %s\n", n)
+			fmt.Fprintf(a.req.Stderr, "offload: new corpus file %s\n", clean(n))
 		}
 	}
 	return err

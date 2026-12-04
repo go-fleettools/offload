@@ -114,7 +114,26 @@ func fileUnits(root string) []cacheUnit {
 // module cache.
 func modUnits(root string) []cacheUnit {
 	cacheDir := filepath.Join(root, "cache")
-	us := fileUnits(cacheDir)
+	vcsDir := filepath.Join(cacheDir, "vcs")
+	var us []cacheUnit
+	for _, u := range fileUnits(cacheDir) {
+		if !strings.HasPrefix(u.path, vcsDir+string(filepath.Separator)) {
+			us = append(us, u)
+		}
+	}
+	// Each cache/vcs/<hash> is one bare git repository: cutting single packs or
+	// objects out of it corrupts it, so it goes whole or stays. The tiny
+	// <hash>.info and <hash>.lock files beside it are left alone.
+	if ents, err := os.ReadDir(vcsDir); err == nil {
+		for _, e := range ents {
+			if ext := filepath.Ext(e.Name()); ext == ".lock" || ext == ".info" {
+				continue
+			}
+			p := filepath.Join(vcsDir, e.Name())
+			size, mod := treeSize(p)
+			us = append(us, cacheUnit{p, mod, size})
+		}
+	}
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() || p == root {
 			return nil

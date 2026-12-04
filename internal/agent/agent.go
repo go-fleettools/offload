@@ -287,7 +287,7 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
 		return o.refuse(wire.CodeProtocol, "run directory: %v", err)
 	}
-	defer os.RemoveAll(runDir)
+	defer removeWritable(runDir)
 	// GC judges a run directory by its mtime, which only changes when an entry
 	// is added to it; keep it fresh for as long as the run lives.
 	stopKeep := keepFresh(runDir, runKeepEvery)

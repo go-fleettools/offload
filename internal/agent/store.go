@@ -177,7 +177,7 @@ func GC(base string, now time.Time, p GCPolicy) error {
 	for _, e := range ents {
 		fi, err := e.Info()
 		if err == nil && now.Sub(fi.ModTime()) > p.RunAge {
-			note(os.RemoveAll(filepath.Join(runs, e.Name())))
+			note(removeWritable(filepath.Join(runs, e.Name())))
 		}
 	}
 	type obj struct {

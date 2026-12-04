@@ -5,7 +5,8 @@ import "strings"
 // clean makes text the agent sent safe to print on the user's terminal: ESC,
 // the other C0 controls and the C1 controls (which include the 8-bit CSI) are
 // dropped, so a hostile agent cannot move the cursor, retitle the window or
-// forge a line. Newline and tab stay.
+// overwrite what is already printed. Newline and tab stay, so text can still
+// span several lines; this is not a defence against a forged line.
 func clean(s string) string {
 	return strings.Map(func(r rune) rune {
 		if isControl(r) {

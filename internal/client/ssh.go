@@ -139,7 +139,7 @@ func (o *sshOut) Read(p []byte) (int, error) {
 		if errors.As(werr, &ee) {
 			switch ee.ExitCode() {
 			case 127:
-				return n, &TransportError{ErrNotInstalled, "the agent is not installed on the host: " + msg}
+				return n, &TransportError{ErrNotInstalled, "the agent is not installed on the host: " + trimMsg(msg)}
 			case 255:
 				return n, &Error{wire.CodeUnreachable, "host unreachable (ssh: " + trimMsg(msg) + ")"}
 			}
@@ -153,7 +153,7 @@ func trimMsg(s string) string {
 	if len(s) > 400 {
 		s = s[:400]
 	}
-	return string(bytes.TrimSpace([]byte(s)))
+	return clean(string(bytes.TrimSpace([]byte(s))))
 }
 
 // Install puts the agent on the host. A tagged agent is built there with the
@@ -191,7 +191,7 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 	cmd.Stderr, cmd.Stdout = &errBuf, &errBuf
 	cmd.Stdin = stdin
 	if err := cmd.Run(); err != nil {
-		return &Error{wire.CodeSetup, "installing the agent failed: " + err.Error() + ": " + trimMsg(errBuf.String())}
+		return &Error{wire.CodeSetup, "installing the agent failed: " + clean(err.Error()) + ": " + trimMsg(errBuf.String())}
 	}
 	return nil
 }

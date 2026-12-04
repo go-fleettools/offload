@@ -827,7 +827,7 @@ func TestSSHOutClassifies(t *testing.T) {
 	buf := make([]byte, 8)
 	_, err := mk(strings.NewReader(""), exitError(t, 127), "  sh: not found \n").Read(buf)
 	var te *TransportError
-	if !errors.As(err, &te) || !errors.Is(err, ErrNotInstalled) || te.Msg != "the agent is not installed on the host: "+"  sh: not found \n" {
+	if !errors.As(err, &te) || !errors.Is(err, ErrNotInstalled) || te.Msg != "the agent is not installed on the host: sh: not found" {
 		t.Errorf("127: %v", err)
 	}
 	_, err = mk(strings.NewReader(""), exitError(t, 255), "  refused \n").Read(buf)
