@@ -78,7 +78,7 @@ func (a *artifactSink) allow(rel string) bool {
 		}
 		// Never into version-control metadata (a planted ref or hook).
 		for _, part := range strings.Split(rel, "/") {
-			if strings.EqualFold(part, ".git") {
+			if gitName(part) {
 				return false
 			}
 		}
@@ -92,7 +92,7 @@ func (a *artifactSink) allow(rel string) bool {
 	// A build result may replace an earlier binary, not an unrelated file:
 	// an existing file that is not executable is refused.
 	if a.fileOut == "" {
-		if fi, err := os.Lstat(filepath.Join(a.dest, rel)); err == nil && !replaceable(fi.Mode(), runtime.GOOS) {
+		if fi, err := os.Lstat(filepath.Join(a.dest, rel)); err == nil && !replaceable(filepath.Join(a.dest, rel), fi.Mode(), runtime.GOOS) {
 			return false
 		}
 	}
@@ -102,11 +102,46 @@ func (a *artifactSink) allow(rel string) bool {
 // replaceable says whether an existing file may be replaced by a build
 // result: a regular file, executable where the system has execute bits.
 // Windows never reports them, so a regular file is enough there.
-func replaceable(m fs.FileMode, goos string) bool {
+func replaceable(path string, m fs.FileMode, goos string) bool {
 	if !m.IsRegular() {
 		return false
 	}
-	return goos == "windows" || m.Perm()&0o111 != 0
+	if goos != "windows" {
+		return m.Perm()&0o111 != 0
+	}
+	// Windows reports every regular file the same way, so look at the
+	// content: only a program (PE, ELF or Mach-O header) may be replaced.
+	// A file that cannot be opened is a nil *os.File: Read reports an error
+	// and reads nothing, Close is harmless, and no header matches.
+	f, _ := os.Open(path)
+	defer f.Close()
+	var b [4]byte
+	n, _ := io.ReadFull(f, b[:])
+	return isProgramHeader(b[:n])
+}
+
+// isProgramHeader recognises the first bytes of a PE, ELF or Mach-O file.
+func isProgramHeader(b []byte) bool {
+	if len(b) >= 2 && b[0] == 'M' && b[1] == 'Z' {
+		return true
+	}
+	// A shorter slice equals none of the four-byte headers.
+	switch string(b) {
+	case "\x7fELF", "\xfe\xed\xfa\xce", "\xfe\xed\xfa\xcf", "\xce\xfa\xed\xfe", "\xcf\xfa\xed\xfe", "\xca\xfe\xba\xbe":
+		return true
+	}
+	return false
+}
+
+// gitName says whether a path component can name version-control metadata
+// on some system: any case, Windows trailing dots and spaces, 8.3 short
+// names and alternate data streams.
+func gitName(part string) bool {
+	if strings.Contains(part, ":") {
+		return true
+	}
+	p := strings.ToLower(strings.TrimRight(part, ". "))
+	return p == ".git" || strings.HasPrefix(p, "git~")
 }
 
 func (a *artifactSink) start() {
