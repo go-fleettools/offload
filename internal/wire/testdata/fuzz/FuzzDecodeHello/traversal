@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"version\":1,\"op\":\"test\",\"manifest\":[{\"path\":\"../x\",\"mode\":511,\"size\":-5,\"hash\":\"zz\"}],\"env\":{\"PATH\":\"/x\"},\"cwd\":\"../..\"}")

@@ -1,0 +1,242 @@
+package client
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"github.com/go-fleettools/offload/internal/tree"
+	"github.com/go-fleettools/offload/internal/wire"
+)
+
+const (
+	maxArtifactFiles = 5000
+	maxArtifactBytes = 1 << 30
+)
+
+// artifactSink unpacks the tar the agent streams back: new fuzz corpus files
+// into the module, or the binaries of a build into the -o target. It writes
+// only below its destination and only paths its allow rule accepts.
+type artifactSink struct {
+	h    *wire.Hello
+	root string
+	req  *Request
+	pw   *io.PipeWriter
+	done chan struct{}
+	err  error
+	// writeErr is a failed write into the extractor, set only by the goroutine
+	// that calls write and read by finish after the exit frame.
+	writeErr error
+	names    []string
+	started  bool
+	ended    bool
+	dest     string // extraction directory
+	tmp      string // file-mode build: temporary directory to clean
+	fileOut  string // file-mode build: the final path
+}
+
+func newArtifactSink(h *wire.Hello, root string, req *Request) *artifactSink {
+	return &artifactSink{h: h, root: root, req: req}
+}
+
+func (a *artifactSink) setup() error {
+	switch {
+	case a.h.Op == "fuzz":
+		a.dest = a.root
+	case a.h.Op == "build" && a.req.BuildOut != "":
+		t := a.req.BuildOut
+		if st, err := os.Stat(t); strings.HasSuffix(t, "/") || (err == nil && st.IsDir()) {
+			a.dest = filepath.Clean(t)
+			return os.MkdirAll(a.dest, 0o755)
+		}
+		if fi, err := os.Lstat(t); err == nil && !fi.Mode().IsRegular() {
+			return fmt.Errorf("%s exists and is not a regular file", t)
+		}
+		parent := filepath.Dir(t)
+		// A parent that cannot be made makes MkdirTemp fail, which reports it.
+		_ = os.MkdirAll(parent, 0o755)
+		tmp, err := os.MkdirTemp(parent, ".offload-out-")
+		if err != nil {
+			return err
+		}
+		a.tmp, a.dest, a.fileOut = tmp, tmp, t
+	default:
+		return errors.New("the agent sent results this request did not ask for")
+	}
+	return nil
+}
+
+func (a *artifactSink) allow(rel string) bool {
+	if a.h.Op == "fuzz" {
+		if !strings.HasPrefix(rel, "testdata/fuzz/") && !strings.Contains(rel, "/testdata/fuzz/") {
+			return false
+		}
+		// Never into version-control metadata (a planted ref or hook).
+		for _, part := range strings.Split(rel, "/") {
+			if gitName(part) {
+				return false
+			}
+		}
+		// Results are NEW corpus files; an existing seed is never rewritten.
+		_, err := os.Lstat(filepath.Join(a.root, filepath.FromSlash(rel)))
+		return err != nil
+	}
+	if strings.Contains(rel, "/") {
+		return false
+	}
+	// A build result may replace an earlier binary, not an unrelated file:
+	// an existing file that is not executable is refused.
+	if a.fileOut == "" {
+		if fi, err := os.Lstat(filepath.Join(a.dest, rel)); err == nil && !replaceable(filepath.Join(a.dest, rel), fi.Mode(), runtime.GOOS) {
+			return false
+		}
+	}
+	return true
+}
+
+// replaceable says whether an existing file may be replaced by a build
+// result: a regular file, executable where the system has execute bits.
+// Windows never reports them, so a regular file is enough there.
+func replaceable(path string, m fs.FileMode, goos string) bool {
+	if !m.IsRegular() {
+		return false
+	}
+	if goos != "windows" {
+		return m.Perm()&0o111 != 0
+	}
+	// Windows reports every regular file the same way, so look at the
+	// content: only a program (PE, ELF or Mach-O header) may be replaced.
+	// A file that cannot be opened is a nil *os.File: Read reports an error
+	// and reads nothing, Close is harmless, and no header matches.
+	f, _ := os.Open(path)
+	defer f.Close()
+	var b [4]byte
+	n, _ := io.ReadFull(f, b[:])
+	return isProgramHeader(b[:n])
+}
+
+// isProgramHeader recognises the first bytes of a PE, ELF or Mach-O file.
+func isProgramHeader(b []byte) bool {
+	if len(b) >= 2 && b[0] == 'M' && b[1] == 'Z' {
+		return true
+	}
+	// A shorter slice equals none of the four-byte headers.
+	switch string(b) {
+	case "\x7fELF", "\xfe\xed\xfa\xce", "\xfe\xed\xfa\xcf", "\xce\xfa\xed\xfe", "\xcf\xfa\xed\xfe", "\xca\xfe\xba\xbe":
+		return true
+	}
+	return false
+}
+
+// gitName says whether a path component can name version-control metadata
+// on some system: any case, Windows trailing dots and spaces, 8.3 short
+// names and alternate data streams.
+func gitName(part string) bool {
+	if strings.Contains(part, ":") {
+		return true
+	}
+	p := strings.ToLower(strings.TrimRight(part, ". "))
+	return p == ".git" || strings.HasPrefix(p, "git~")
+}
+
+func (a *artifactSink) start() {
+	a.started = true
+	pr, pw := io.Pipe()
+	a.pw = pw
+	a.done = make(chan struct{})
+	if err := a.setup(); err != nil {
+		// Keep the stream flowing into nothing, so write and end need no
+		// special case for a sink that cannot extract.
+		a.err = err
+		go func() {
+			defer close(a.done)
+			_, _ = io.Copy(io.Discard, pr)
+		}()
+		return
+	}
+	go func() {
+		defer close(a.done)
+		names, err := tree.ExtractTar(pr, a.dest, maxArtifactFiles, maxArtifactBytes, a.allow)
+		a.names = names
+		if err != nil {
+			a.err = err
+		}
+		pr.CloseWithError(errors.Join(err, errors.New("extraction stopped")))
+	}()
+}
+
+func (a *artifactSink) write(p []byte) {
+	if !a.started {
+		a.start()
+	}
+	// A failed write means the extractor stopped: either it failed (a.err says
+	// why) or it read the end of the archive and bytes still came, or the
+	// stream was already closed. The last two are the agent's fault.
+	if _, err := a.pw.Write(p); err != nil && a.writeErr == nil {
+		a.writeErr = err
+	}
+}
+
+// end closes the stream and waits for the extraction. An end with no chunk
+// before it is an empty tar.
+func (a *artifactSink) end() {
+	if !a.started {
+		a.start()
+	}
+	a.ended = true
+	a.pw.Close()
+	<-a.done
+}
+
+func (a *artifactSink) abort() {
+	if a.started && !a.ended {
+		a.pw.CloseWithError(errors.New("aborted"))
+		<-a.done
+	}
+	if a.tmp != "" {
+		os.RemoveAll(a.tmp)
+		a.tmp = ""
+	}
+}
+
+// finish reports the sink's outcome once the exit frame arrived.
+func (a *artifactSink) finish(code int) error {
+	if !a.started && code == 0 && a.h.Op == "build" && a.req.BuildOut != "" {
+		return errors.New("the build produced no binary (is the package a main package?)")
+	}
+	if a.started && !a.ended {
+		a.end()
+		if a.err == nil {
+			a.err = errors.New("the result stream was cut short")
+		}
+	}
+	err := a.err
+	if err == nil && a.writeErr != nil {
+		err = fmt.Errorf("the agent sent result bytes after the end of the archive: %w", a.writeErr)
+	}
+	if err == nil && a.fileOut != "" {
+		switch len(a.names) {
+		case 1:
+			err = os.Rename(filepath.Join(a.tmp, a.names[0]), a.fileOut)
+		case 0:
+			err = errors.New("the build produced no binary (is the package a main package?)")
+		default:
+			err = fmt.Errorf("the build produced %d binaries; give -o a directory (end it with /)", len(a.names))
+		}
+	}
+	if a.tmp != "" {
+		os.RemoveAll(a.tmp)
+		a.tmp = ""
+	}
+	if err == nil && a.h.Op == "fuzz" {
+		for _, n := range a.names {
+			fmt.Fprintf(a.req.Stderr, "offload: new corpus file %s\n", n)
+		}
+	}
+	return err
+}

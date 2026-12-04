@@ -1,0 +1,78 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: build + vet + test + fuzz
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      # Say which toolchain ran.
+      - run: go version
+      - name: gofmt
+        run: |
+          drift=$(gofmt -l .)
+          if [ -n "$drift" ]; then echo "::error::not gofmt-clean:"; echo "$drift"; exit 1; fi
+      - name: build
+        run: CGO_ENABLED=0 go build ./...
+      - name: vet
+        run: go vet ./...
+      # The client tests drive the real agent in process through a real Go
+      # toolchain; the test against the real host skips here (unreachable).
+      - name: test
+        run: go test -race -timeout 20m ./...
+      - name: cross-compile the agent
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/offload
+      - name: vet for darwin
+        run: GOOS=darwin go vet ./...
+      - name: vet for windows
+        run: GOOS=windows go vet ./...
+
+      # Every decoder that reads bytes a peer controls. The seed corpus is
+      # committed under internal/*/testdata/fuzz; this is a regression gate, not
+      # a campaign.
+      - name: fuzz the frame reader
+        run: go test -run '^$' -fuzz FuzzReadFrame -fuzztime 20s ./internal/wire
+      - name: fuzz the request decoder
+        run: go test -run '^$' -fuzz FuzzDecodeHello -fuzztime 20s ./internal/wire
+      - name: fuzz path cleaning
+        run: go test -run '^$' -fuzz FuzzCleanRel -fuzztime 20s ./internal/tree
+      - name: fuzz the manifest validator
+        run: go test -run '^$' -fuzz FuzzValidateManifest -fuzztime 20s ./internal/tree
+      - name: fuzz the tar extractor
+        run: go test -run '^$' -fuzz FuzzExtractTar -fuzztime 20s ./internal/tree
+      - name: fuzz the /proc/stat parser
+        run: go test -run '^$' -fuzz FuzzParseProcStat -fuzztime 15s ./internal/agent
+      - name: fuzz the cpu list parser
+        run: go test -run '^$' -fuzz FuzzParseCPUList -fuzztime 15s ./internal/agent
+
+  vuln:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go version
+      - name: govulncheck
+        run: |
+          set -eu
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          "$(go env GOPATH)/bin/govulncheck" ./...

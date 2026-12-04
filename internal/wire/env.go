@@ -1,0 +1,50 @@
+package wire
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+var envName = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
+
+// deniedEnv are names the agent sets itself or that would weaken the sandbox
+// of the run (checksum database, proxies, toolchain selection, loader).
+var deniedEnv = map[string]bool{
+	"PATH": true, "HOME": true, "SHELL": true, "USER": true, "LOGNAME": true,
+	"TMPDIR": true, "GOTMPDIR": true, "PWD": true,
+	"GOROOT": true, "GOPATH": true, "GOCACHE": true, "GOMODCACHE": true,
+	"GOENV": true, "GOFLAGS": true, "GOTOOLCHAIN": true, "GOWORK": true,
+	"GOPROXY": true, "GONOPROXY": true, "GOSUMDB": true, "GONOSUMDB": true,
+	"GONOSUMCHECK": true, "GOINSECURE": true, "GOPRIVATE": true, "GOVCS": true,
+	"GOMAXPROCS": true, "GOCACHEPROG": true, "GOEXE": true,
+}
+
+var deniedPrefix = []string{"LD_", "DYLD_", "SSH_", "GH_", "GITHUB_", "GIT_", "AWS_", "AZURE_", "GOOGLE_", "OFFLOAD_"}
+
+var deniedSubstr = []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE", "KEY"}
+
+// CheckEnv reports whether NAME=value may cross to the remote run. Secrets
+// never cross: names that look like credentials are refused, not filtered.
+func CheckEnv(name, value string) error {
+	if !envName.MatchString(name) {
+		return fmt.Errorf("environment name %q is not NAME-shaped", name)
+	}
+	if deniedEnv[name] {
+		return fmt.Errorf("environment %s is set by the agent and may not be forwarded", name)
+	}
+	for _, p := range deniedPrefix {
+		if strings.HasPrefix(name, p) {
+			return fmt.Errorf("environment %s (prefix %s) may not be forwarded", name, p)
+		}
+	}
+	for _, s := range deniedSubstr {
+		if strings.Contains(name, s) {
+			return fmt.Errorf("environment %s looks like a credential and may not be forwarded", name)
+		}
+	}
+	if len(value) > 4096 || strings.IndexByte(value, 0) >= 0 {
+		return fmt.Errorf("environment %s has an oversized or NUL-bearing value", name)
+	}
+	return nil
+}

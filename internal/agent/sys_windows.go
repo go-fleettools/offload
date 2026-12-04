@@ -1,0 +1,25 @@
+//go:build windows
+
+package agent
+
+import (
+	"errors"
+	"os"
+	"syscall"
+)
+
+// The agent serves Linux hosts; these stubs only let the package, which the
+// client links for its in-process mode, compile on Windows.
+var errLockHeld = errors.New("lock held")
+
+var errUnsupported = errors.New("offload agent: not supported on windows")
+
+func groupAttr() *syscall.SysProcAttr { return nil }
+
+func terminateGroup(int) error { return errUnsupported }
+
+func killGroup(int) error { return errUnsupported }
+
+func killedBy(*os.ProcessState) (int, string, bool) { return 0, "", false }
+
+func flockNB(*os.File) error { return errUnsupported }

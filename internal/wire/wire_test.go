@@ -1,0 +1,125 @@
+package wire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+)
+
+func TestFrameRoundTrip(t *testing.T) {
+	var b bytes.Buffer
+	for _, p := range [][]byte{nil, []byte("x"), bytes.Repeat([]byte{7}, 100000)} {
+		if err := WriteFrame(&b, TStdout, p); err != nil {
+			t.Fatal(err)
+		}
+		typ, got, err := ReadFrame(&b, MaxFrame)
+		if err != nil || typ != TStdout || !bytes.Equal(got, p) {
+			t.Fatalf("round trip: %q %v", typ, err)
+		}
+	}
+}
+
+func TestReadFrameRefusesBeforeAllocating(t *testing.T) {
+	// A header claiming 4 GiB followed by nothing: refused on the length alone.
+	hdr := []byte{byte(TBlob), 0xff, 0xff, 0xff, 0xff}
+	_, _, err := ReadFrame(bytes.NewReader(hdr), 1<<20)
+	if !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("err = %v, want ErrFrameTooLarge", err)
+	}
+	// Within the limit but truncated: an unexpected EOF, not a hang.
+	hdr = []byte{byte(TBlob), 0, 0, 1, 0}
+	_, _, err = ReadFrame(bytes.NewReader(hdr), 1<<20)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("err = %v, want unexpected EOF", err)
+	}
+}
+
+func TestReadFrameLimitIsTheCallers(t *testing.T) {
+	var b bytes.Buffer
+	_ = WriteFrame(&b, TStdout, make([]byte, 2000))
+	if _, _, err := ReadFrame(&b, 1000); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestWriteFrameRefusesOversize(t *testing.T) {
+	if err := WriteFrame(io.Discard, TStdout, make([]byte, MaxFrame+1)); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestDecodeJSONStrict(t *testing.T) {
+	var h Hello
+	if err := DecodeJSON([]byte(`{"op":"test","extra":1}`), &h); err == nil {
+		t.Fatal("unknown field accepted")
+	}
+	if err := DecodeJSON([]byte(`{"op":"test"} {"op":"x"}`), &h); err == nil {
+		t.Fatal("trailing value accepted")
+	}
+	if err := DecodeJSON([]byte(`{"op":"test"}`), &h); err != nil || h.Op != "test" {
+		t.Fatalf("valid: %v", err)
+	}
+}
+
+func TestCheckEnv(t *testing.T) {
+	ok := []string{"GOEXPERIMENT", "GOAMD64", "CGO_ENABLED", "GOOS", "MYAPP_MODE", "GODEBUG"}
+	for _, n := range ok {
+		if err := CheckEnv(n, "1"); err != nil {
+			t.Errorf("%s refused: %v", n, err)
+		}
+	}
+	bad := []string{"PATH", "HOME", "GOFLAGS", "GOPROXY", "GOSUMDB", "GONOSUMDB", "GONOSUMCHECK", "GOINSECURE", "GOPRIVATE",
+		"GOTOOLCHAIN", "LD_PRELOAD", "SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN", "AWS_ACCESS_KEY_ID", "MY_API_KEY",
+		"DB_PASSWORD", "lower", "1BAD", "", "A-B", "OFFLOAD_X", "GOCACHE", "GOMAXPROCS"}
+	for _, n := range bad {
+		if err := CheckEnv(n, "1"); err == nil {
+			t.Errorf("%q accepted", n)
+		}
+	}
+	if err := CheckEnv("OKNAME", "a\x00b"); err == nil {
+		t.Error("NUL value accepted")
+	}
+	if err := CheckEnv("OKNAME", strings.Repeat("x", 5000)); err == nil {
+		t.Error("huge value accepted")
+	}
+}
+
+// FuzzReadFrame feeds arbitrary bytes to the decoder: it must never panic, and
+// whatever it accepts must re-encode to the same bytes.
+func FuzzReadFrame(f *testing.F) {
+	var b bytes.Buffer
+	_ = WriteFrame(&b, THello, []byte(`{"version":1,"op":"test"}`))
+	f.Add(b.Bytes())
+	f.Add([]byte{byte(TBlob), 0xff, 0xff, 0xff, 0xff})
+	f.Add([]byte{})
+	f.Add([]byte{byte(TStdout), 0, 0, 0, 3, 'a', 'b'})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		typ, p, err := ReadFrame(bytes.NewReader(data), 1<<16)
+		if err != nil {
+			return
+		}
+		var out bytes.Buffer
+		if err := WriteFrame(&out, typ, p); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(out.Bytes(), data[:out.Len()]) {
+			t.Fatalf("re-encoding differs")
+		}
+		if got := binary.BigEndian.Uint32(out.Bytes()[1:5]); int(got) != len(p) {
+			t.Fatalf("length field %d, payload %d", got, len(p))
+		}
+	})
+}
+
+// FuzzDecodeHello: arbitrary JSON never panics the strict decoder.
+func FuzzDecodeHello(f *testing.F) {
+	f.Add([]byte(`{"version":1,"op":"test","args":["./..."],"manifest":[{"path":"a","mode":420,"size":1,"hash":"00"}]}`))
+	f.Add([]byte(`{`))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var h Hello
+		_ = DecodeJSON(data, &h)
+	})
+}
