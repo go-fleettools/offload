@@ -1972,3 +1972,42 @@ func TestServeMaterialiseErrors(t *testing.T) {
 	serveLiveUpload(t, cfg, h).refusal(t, wire.CodeRefused, "cwd: ")
 	allFree(t, cfg)
 }
+
+func TestStatusReportsAnAdmissionLockError(t *testing.T) {
+	cfg := fakeConfig(t)
+	if err := os.MkdirAll(filepath.Join(cfg.Base, "locks", "admission.lock"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := statusText(cfg)
+	if !strings.Contains(s, "admission: ") || strings.Contains(s, "core ") {
+		t.Errorf("status with a broken admission lock:\n%s", s)
+	}
+}
+
+func TestStatusTakesTheAdmissionLock(t *testing.T) {
+	cfg := fakeConfig(t)
+	locks := filepath.Join(cfg.Base, "locks")
+	if err := os.MkdirAll(locks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	adm, err := lockBlocking(filepath.Join(locks, "admission.lock"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan string, 1)
+	go func() { done <- statusText(cfg) }()
+	select {
+	case s := <-done:
+		t.Fatalf("status read the core locks while an admission was in progress:\n%s", s)
+	case <-time.After(300 * time.Millisecond):
+	}
+	adm.release()
+	select {
+	case s := <-done:
+		if !strings.Contains(s, "core ") {
+			t.Errorf("status:\n%s", s)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("status never took the released admission lock")
+	}
+}

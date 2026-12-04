@@ -162,7 +162,7 @@ func converse(ctx context.Context, stdin io.Writer, stdout io.Reader, h *wire.He
 		return nil, proto("agent speaks protocol %d, this client %d", ready.Version, wire.Version)
 	}
 	if req.Verbose {
-		fmt.Fprintf(req.Stderr, "offload: agent %s, load %.2f\n", ready.Build, ready.Load1)
+		fmt.Fprintf(req.Stderr, "offload: agent %s, load %.2f\n", clean(ready.Build), ready.Load1)
 	}
 	if err := wire.WriteJSON(stdin, wire.THello, h); err != nil {
 		return nil, proto("sending the request: %v", err)
@@ -191,7 +191,7 @@ func converse(ctx context.Context, stdin io.Writer, stdout io.Reader, h *wire.He
 		if err := wire.DecodeJSON(p, &x); err != nil {
 			return nil, proto("bad status frame: %v", err)
 		}
-		fmt.Fprint(req.Stdout, x.Status)
+		fmt.Fprint(req.Stdout, clean(x.Status))
 		return &Result{Code: x.Code, Exit: x}, nil
 	}
 	if t != wire.TNeed {
@@ -248,19 +248,19 @@ func converse(ctx context.Context, stdin io.Writer, stdout io.Reader, h *wire.He
 				return nil, proto("bad exit frame: %v", err)
 			}
 			if err := art.finish(x.Code); err != nil {
-				fmt.Fprintf(req.Stderr, "offload: results: %v\n", err)
+				fmt.Fprintf(req.Stderr, "offload: results: %s\n", clean(err.Error()))
 				if x.Code == 0 {
 					x.Code = wire.CodeRefused
 				}
 			}
 			if x.Msg != "" {
-				fmt.Fprintf(req.Stderr, "offload: %s\n", x.Msg)
+				fmt.Fprintf(req.Stderr, "offload: %s\n", clean(x.Msg))
 			}
 			if req.Verbose {
 				fmt.Fprintf(req.Stderr, "offload: cpus %v, queued %dms, ran %dms\n", x.Cores, x.QueuedMs, x.RunMs)
 			}
 			if x.Status != "" {
-				fmt.Fprint(req.Stdout, x.Status)
+				fmt.Fprint(req.Stdout, clean(x.Status))
 			}
 			return &Result{Code: x.Code, Exit: x}, nil
 		default:
@@ -276,7 +276,7 @@ func refusal(p []byte) error {
 	if err := wire.DecodeJSON(p, &r); err != nil {
 		return &Error{wire.CodeProtocol, "bad refusal frame"}
 	}
-	return &Error{r.Code, r.Msg}
+	return &Error{r.Code, clean(r.Msg)}
 }
 
 // ErrNotInstalled and ErrUnreachable classify a transport that died before the

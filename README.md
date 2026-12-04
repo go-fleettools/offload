@@ -7,7 +7,7 @@ running locally.
 
 ```
 GOBIN=~/.local/bin go install github.com/go-fleettools/offload/cmd/offload@v0.1.0
-offload setup            # installs the matching agent and Go toolchain on the host
+offload setup            # installs the matching agent on the host (needs ~/sdk/go<ver> there)
 offload status           # cores, load, what is running
 ```
 
@@ -66,10 +66,15 @@ protocol error, 76 output limit, 77 agent install failed.
   twice or under a reserved `.offload-*` directory. Modes are 644 or 755.
   Entry count, file size, total size and returned-result size are bounded;
   every decoder is fuzzed.
-- Forwarded environment is an allow-list: `PATH`, `HOME`, `GOFLAGS`, `GOPROXY`,
-  `GOSUMDB`, `GONOSUMDB`, `GOINSECURE`, `GOPRIVATE`, `GOTOOLCHAIN`, `LD_*`,
-  `OFFLOAD_*` and names that look like secrets (`*TOKEN*`, `*KEY*`, `*PASSWORD*`,
-  `SSH_*`...) are refused. The host runs with `GOTOOLCHAIN=local`, its own
+- Forwarded environment is a deny-list: any `NAME` (upper case, digits,
+  underscore) is forwarded except these, which are refused. Exact names:
+  `PATH`, `HOME`, `SHELL`, `USER`, `LOGNAME`, `TMPDIR`, `GOTMPDIR`, `PWD`,
+  `GOROOT`, `GOPATH`, `GOCACHE`, `GOMODCACHE`, `GOENV`, `GOFLAGS`, `GOTOOLCHAIN`,
+  `GOWORK`, `GOPROXY`, `GONOPROXY`, `GOSUMDB`, `GONOSUMDB`, `GONOSUMCHECK`,
+  `GOINSECURE`, `GOPRIVATE`, `GOVCS`, `GOMAXPROCS`, `GOCACHEPROG`, `GOEXE`.
+  Prefixes: `LD_`, `DYLD_`, `SSH_`, `GH_`, `GITHUB_`, `GIT_`, `AWS_`, `AZURE_`,
+  `GOOGLE_`, `OFFLOAD_`. Names containing `TOKEN`, `SECRET`, `PASSWORD`,
+  `PASSWD`, `CREDENTIAL`, `PRIVATE` or `KEY`. The host runs with `GOTOOLCHAIN=local`, its own
   module cache, and the checksum database on.
 - Each run lives in its own directory under `~/.cache/offload`, removed at the
   end; a garbage collector removes stale ones and unused blobs.

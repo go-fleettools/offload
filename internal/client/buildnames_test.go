@@ -1,0 +1,69 @@
+package client
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestBuildResultNames(t *testing.T) {
+	for _, n := range []string{".zshenv", ".bashrc", "..", ".", "", "../x", "/abs", "a/b", "a\\b", "x\x00y", "x.", "x ", "x:y",
+		"CON", "con", "nul.exe", "com1", "LPT9.txt", "aux", "prn.x", "a\nb", strings.Repeat("a", 201)} {
+		if buildResultName(n) {
+			t.Errorf("buildResultName(%q) = true, want false", n)
+		}
+	}
+	for _, n := range []string{"prog", "prog.exe", "my-tool_2", "a.b.c", "x+y", "console", "com10", "_x"} {
+		if !buildResultName(n) {
+			t.Errorf("buildResultName(%q) = false, want true", n)
+		}
+	}
+}
+
+func TestBuildAllowRefusesHostileNames(t *testing.T) {
+	dir := t.TempDir()
+	a, _ := sinkFor("build", "", dir+"/")
+	if err := a.setup(); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{".zshenv", "../x", "sub/prog", "nul.exe"} {
+		if a.allow(rel) {
+			t.Errorf("allow(%q) = true, want false", rel)
+		}
+	}
+	if !a.allow("prog") {
+		t.Error("a plain binary name was refused")
+	}
+}
+
+func TestBuildFileModeRefusesToOverwriteANonProgram(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(target, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := sinkFor("build", "", target)
+	s.write(tarOf(t, "prog"))
+	s.end()
+	if err := s.finish(0); err == nil || !strings.Contains(err.Error(), "not an executable program") {
+		t.Errorf("finish = %v, want a refusal to overwrite", err)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "package main\n" {
+		t.Errorf("the source file was overwritten: %q", b)
+	}
+	// Made executable between setup and finish: still refused if it changed
+	// the other way.
+	if err := os.Chmod(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = sinkFor("build", "", target)
+	s.write(tarOf(t, "prog"))
+	s.end()
+	if err := os.Chmod(target, 0o644); err != nil { // swapped during the run
+		t.Fatal(err)
+	}
+	if err := s.finish(0); err == nil || !strings.Contains(err.Error(), "not an executable program") {
+		t.Errorf("finish after the target changed = %v, want a refusal", err)
+	}
+}

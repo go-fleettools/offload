@@ -252,6 +252,13 @@ func SafeCreate(dest, rel string, mode fs.FileMode) (*os.File, error) {
 // or the allow predicate, a non-regular entry, or a breach of maxFiles/maxBytes
 // is an error and nothing further is written. It returns the names written.
 func ExtractTar(r io.Reader, dest string, maxFiles int, maxBytes int64, allow func(rel string) bool) ([]string, error) {
+	return ExtractTarSkip(r, dest, maxFiles, maxBytes, allow, nil)
+}
+
+// ExtractTarSkip is ExtractTar with a skip predicate: an entry that passed
+// every check and for which skip is true is left unwritten, not an error (its
+// body is discarded and it counts toward no limit).
+func ExtractTarSkip(r io.Reader, dest string, maxFiles int, maxBytes int64, allow, skip func(rel string) bool) ([]string, error) {
 	tr := tar.NewReader(r)
 	var names []string
 	var total int64
@@ -274,6 +281,9 @@ func ExtractTar(r io.Reader, dest string, maxFiles int, maxBytes int64, allow fu
 		}
 		if allow != nil && !allow(h.Name) {
 			return names, fmt.Errorf("%w: %q is not an allowed result path", ErrPath, h.Name)
+		}
+		if skip != nil && skip(h.Name) {
+			continue
 		}
 		if len(names) >= maxFiles {
 			return names, fmt.Errorf("%w: more than %d result files", ErrLimit, maxFiles)

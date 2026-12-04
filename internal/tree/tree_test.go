@@ -217,6 +217,32 @@ func TestExtractTar(t *testing.T) {
 	}
 }
 
+func TestExtractTarSkip(t *testing.T) {
+	dest := t.TempDir()
+	skip := func(rel string) bool { return rel == "known" }
+	data := mkTar(t,
+		tar.Header{Name: "known", Mode: 0o644, Size: 50},
+		tar.Header{Name: "fresh", Mode: 0o644, Size: 3},
+	)
+	// The skipped entry counts toward neither the file nor the byte limit.
+	names, err := ExtractTarSkip(bytes.NewReader(data), dest, 1, 3, nil, skip)
+	if err != nil || len(names) != 1 || names[0] != "fresh" {
+		t.Fatalf("%v %v", names, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dest, "known")); err == nil {
+		t.Error("a skipped entry was written")
+	}
+	// Skipping does not excuse a path the other checks refuse.
+	_, err = ExtractTarSkip(bytes.NewReader(mkTar(t, tar.Header{Name: "../known", Mode: 0o644, Size: 1})), dest, 5, 5, nil, func(string) bool { return true })
+	if err == nil {
+		t.Error("a traversal was skipped instead of refused")
+	}
+	_, err = ExtractTarSkip(bytes.NewReader(mkTar(t, tar.Header{Name: "no", Mode: 0o644, Size: 1})), dest, 5, 5, func(string) bool { return false }, func(string) bool { return true })
+	if err == nil {
+		t.Error("a disallowed path was skipped instead of refused")
+	}
+}
+
 func TestExtractTarRefusals(t *testing.T) {
 	cases := map[string][]tar.Header{
 		"traversal": {{Name: "../evil", Size: 1, Mode: 0o644}},

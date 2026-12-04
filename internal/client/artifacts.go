@@ -1,12 +1,14 @@
 package client
 
 import (
+	"debug/pe"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 
@@ -54,8 +56,8 @@ func (a *artifactSink) setup() error {
 			a.dest = filepath.Clean(t)
 			return os.MkdirAll(a.dest, 0o755)
 		}
-		if fi, err := os.Lstat(t); err == nil && !fi.Mode().IsRegular() {
-			return fmt.Errorf("%s exists and is not a regular file", t)
+		if err := checkReplaceable(t); err != nil {
+			return err
 		}
 		parent := filepath.Dir(t)
 		// A parent that cannot be made makes MkdirTemp fail, which reports it.
@@ -82,11 +84,10 @@ func (a *artifactSink) allow(rel string) bool {
 				return false
 			}
 		}
-		// Results are NEW corpus files; an existing seed is never rewritten.
-		_, err := os.Lstat(filepath.Join(a.root, filepath.FromSlash(rel)))
-		return err != nil
+		// An existing seed is never rewritten (skipExisting leaves it alone).
+		return true
 	}
-	if strings.Contains(rel, "/") {
+	if !buildResultName(rel) {
 		return false
 	}
 	// A build result may replace an earlier binary, not an unrelated file:
@@ -99,9 +100,61 @@ func (a *artifactSink) allow(rel string) bool {
 	return true
 }
 
+// skipExisting is true for a fuzz result that is already a corpus file: the
+// agent re-finding a known input must not abort the extraction of the new ones.
+func (a *artifactSink) skipExisting(rel string) bool {
+	if a.h.Op != "fuzz" {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(a.root, filepath.FromSlash(rel)))
+	return err == nil
+}
+
+// checkReplaceable refuses a -o file target that exists and is not a program:
+// a build must not overwrite an unrelated file (a source file, a config).
+func checkReplaceable(path string) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s exists and is not a regular file", path)
+	}
+	if !replaceable(path, fi.Mode(), runtime.GOOS) {
+		return fmt.Errorf("%s exists and is not an executable program; refusing to overwrite it", path)
+	}
+	return nil
+}
+
+var buildNameRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._+-]{0,199}$`)
+
+// buildResultName says whether the agent may name a file of a build result
+// this way. `go build` names a binary after its package (plus .exe), so the
+// grammar is narrow on purpose: no leading dot (no .zshenv, .bashrc,
+// .ssh...), no separator of either kind, no NUL or control character, no
+// space, no ':' (an alternate data stream on Windows), no trailing dot
+// (Windows drops it, so "x." would be "x"), and no Windows device name.
+func buildResultName(name string) bool {
+	if !buildNameRE.MatchString(name) || strings.HasSuffix(name, ".") {
+		return false
+	}
+	stem, _, _ := strings.Cut(strings.ToUpper(name), ".")
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL":
+		return false
+	}
+	if len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) && stem[3] >= '0' && stem[3] <= '9' {
+		return false
+	}
+	return true
+}
+
 // replaceable says whether an existing file may be replaced by a build
-// result: a regular file, executable where the system has execute bits.
-// Windows never reports them, so a regular file is enough there.
+// result: a regular file that is a program. Where the system has execute bits
+// that is an executable file; Windows reports every regular file the same way,
+// so the content decides: a parseable PE image (debug/pe checks the DOS
+// header, the PE signature and the COFF header, not just the two bytes MZ) or
+// an ELF or Mach-O header.
 func replaceable(path string, m fs.FileMode, goos string) bool {
 	if !m.IsRegular() {
 		return false
@@ -109,22 +162,29 @@ func replaceable(path string, m fs.FileMode, goos string) bool {
 	if goos != "windows" {
 		return m.Perm()&0o111 != 0
 	}
-	// Windows reports every regular file the same way, so look at the
-	// content: only a program (PE, ELF or Mach-O header) may be replaced.
 	// A file that cannot be opened is a nil *os.File: Read reports an error
-	// and reads nothing, Close is harmless, and no header matches.
-	f, _ := os.Open(path)
+	// and reads nothing, Close is harmless, and nothing matches.
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
 	defer f.Close()
 	var b [4]byte
 	n, _ := io.ReadFull(f, b[:])
-	return isProgramHeader(b[:n])
-}
-
-// isProgramHeader recognises the first bytes of a PE, ELF or Mach-O file.
-func isProgramHeader(b []byte) bool {
-	if len(b) >= 2 && b[0] == 'M' && b[1] == 'Z' {
+	if isProgramHeader(b[:n]) {
 		return true
 	}
+	pf, err := pe.NewFile(f)
+	if err != nil {
+		return false
+	}
+	_ = pf.Close()
+	return true
+}
+
+// isProgramHeader recognises the first bytes of an ELF or Mach-O file. A PE
+// is recognised by parsing it, see replaceable.
+func isProgramHeader(b []byte) bool {
 	// A shorter slice equals none of the four-byte headers.
 	switch string(b) {
 	case "\x7fELF", "\xfe\xed\xfa\xce", "\xfe\xed\xfa\xcf", "\xce\xfa\xed\xfe", "\xcf\xfa\xed\xfe", "\xca\xfe\xba\xbe":
@@ -161,7 +221,7 @@ func (a *artifactSink) start() {
 	}
 	go func() {
 		defer close(a.done)
-		names, err := tree.ExtractTar(pr, a.dest, maxArtifactFiles, maxArtifactBytes, a.allow)
+		names, err := tree.ExtractTarSkip(pr, a.dest, maxArtifactFiles, maxArtifactBytes, a.allow, a.skipExisting)
 		a.names = names
 		if err != nil {
 			a.err = err
@@ -222,7 +282,10 @@ func (a *artifactSink) finish(code int) error {
 	if err == nil && a.fileOut != "" {
 		switch len(a.names) {
 		case 1:
-			err = os.Rename(filepath.Join(a.tmp, a.names[0]), a.fileOut)
+			// The target may have changed during the run: look again.
+			if err = checkReplaceable(a.fileOut); err == nil {
+				err = os.Rename(filepath.Join(a.tmp, a.names[0]), a.fileOut)
+			}
 		case 0:
 			err = errors.New("the build produced no binary (is the package a main package?)")
 		default:

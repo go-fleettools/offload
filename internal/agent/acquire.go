@@ -199,6 +199,13 @@ func statusText(cfg Config) string {
 	busy, serr := cfg.sample()
 	locks := filepath.Join(cfg.Base, "locks")
 	_ = os.MkdirAll(locks, 0o700)
+	// Probing a core lock takes it for an instant: do it under the admission
+	// lock so an admission in progress never sees a core falsely held.
+	adm, aerr := lockBlocking(filepath.Join(locks, "admission.lock"), 10*time.Second)
+	if aerr != nil {
+		return b.String() + "admission: " + aerr.Error() + "\n"
+	}
+	defer adm.release()
 	for i, cpus := range topo {
 		state := "free"
 		if k, err := tryLock(filepath.Join(locks, fmt.Sprintf("core-%d.lock", i))); err != nil {

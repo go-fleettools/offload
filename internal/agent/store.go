@@ -143,10 +143,17 @@ type GCPolicy struct {
 	ObjectAge time.Duration // objects unused for this long go
 	ObjectMax int64         // then oldest objects go until the store fits
 	RunAge    time.Duration // leftover run directories (a crashed agent)
+
+	// Caches the go command never trims (zero disables a bound).
+	ModMax, FuzzMax int64
+	ModAge, FuzzAge time.Duration
 }
 
 // DefaultGC is the policy the agent applies.
-var DefaultGC = GCPolicy{ObjectAge: 14 * 24 * time.Hour, ObjectMax: 4 << 30, RunAge: 24 * time.Hour}
+var DefaultGC = GCPolicy{
+	ObjectAge: 14 * 24 * time.Hour, ObjectMax: 4 << 30, RunAge: 24 * time.Hour,
+	ModMax: DefaultModMax, ModAge: DefaultModAge, FuzzMax: DefaultFuzzMax, FuzzAge: DefaultFuzzAge,
+}
 
 // GC applies p under base. It is best effort: it returns the first error but
 // keeps going.
@@ -209,5 +216,6 @@ func GC(base string, now time.Time, p GCPolicy) error {
 			}
 		}
 	}
+	note(trimCaches(base, now, p))
 	return first
 }

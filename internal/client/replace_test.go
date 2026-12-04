@@ -20,7 +20,8 @@ func TestReplaceable(t *testing.T) {
 	}
 	text := write("go.mod", "module x\n")
 	short := write("short", "M")
-	pe := write("a.exe", "MZ\x90\x00")
+	pe := write("a.exe", minimalPE())
+	mzOnly := write("mz.txt", "MZ\x90\x00 just a text that starts with MZ")
 	elf := write("elf", "\x7fELF\x02\x01")
 	macho := write("macho", "\xcf\xfa\xed\xfe....")
 	missing := filepath.Join(dir, "missing")
@@ -37,6 +38,7 @@ func TestReplaceable(t *testing.T) {
 		{"windows short file", short, 0o666, "windows", false},
 		{"windows missing file", missing, 0o666, "windows", false},
 		{"windows PE", pe, 0o666, "windows", true},
+		{"windows file that only starts with MZ", mzOnly, 0o666, "windows", false},
 		{"windows ELF", elf, 0o666, "windows", true},
 		{"windows Mach-O", macho, 0o666, "windows", true},
 		{"directory", dir, fs.ModeDir | 0o755, "linux", false},
@@ -50,9 +52,23 @@ func TestReplaceable(t *testing.T) {
 	}
 }
 
+// minimalPE is the smallest image debug/pe accepts: a DOS header whose
+// e_lfanew (offset 0x3c) points at "PE\0\0" and a COFF header with no
+// sections and no optional header.
+func minimalPE() string {
+	// debug/pe reads 96 bytes of DOS header first, so the PE header sits after.
+	b := make([]byte, 0x80+4+20)
+	copy(b, "MZ")
+	b[0x3c] = 0x80
+	copy(b[0x80:], "PE\x00\x00")
+	b[0x84] = 0x4c // machine: i386
+	b[0x85] = 0x01
+	return string(b)
+}
+
 func TestIsProgramHeader(t *testing.T) {
 	for _, b := range []string{"", "M", "MZ", "\x7fEL", "\xca\xfe\xba\xbe", "\xfe\xed\xfa\xce", "\xfe\xed\xfa\xcf", "\xce\xfa\xed\xfe"} {
-		want := b == "MZ" || len(b) == 4
+		want := len(b) == 4
 		if got := isProgramHeader([]byte(b)); got != want {
 			t.Errorf("isProgramHeader(%q) = %v, want %v", b, got, want)
 		}

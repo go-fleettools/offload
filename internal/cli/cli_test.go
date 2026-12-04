@@ -49,6 +49,7 @@ func TestParseOptions(t *testing.T) {
 		{"--max-output-mb", "0"}, {"--max-output-mb", "99999"}, {"--avoid", "a"}, {"--avoid", "9,-1"},
 		{"--env", "NOEQ"}, {"--env", "GOPROXY=x"}, {"--env", "PATH=/x"}, {"--pass", "UNSET_VAR"}, {"--env", "GH_TOKEN=x"},
 		{"--env", "GONOSUMDB=*"}, {"--max-load", "x"},
+		{"--max-load", "NaN"}, {"--max-load", "Inf"}, {"--max-load", "-Inf"}, {"--max-load", "0"}, {"--max-load", "-3"},
 	}
 	for _, a := range bad {
 		if _, _, err := ParseOptions(a, noenv); err == nil {
@@ -69,6 +70,7 @@ func TestSplitOutput(t *testing.T) {
 		{[]string{"-o=y", "-v"}, []string{"-v"}, "y", false},
 		{[]string{"./a", "--", "-o", "z"}, []string{"./a", "--", "-o", "z"}, "", false},
 		{[]string{"-o"}, nil, "", true},
+		{[]string{"--o=w", "-v"}, []string{"-v"}, "w", false},
 	}
 	for _, c := range cases {
 		rest, out, err := splitOutput(c.in)

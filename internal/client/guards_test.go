@@ -278,6 +278,61 @@ func TestRunStatusFrames(t *testing.T) {
 	}
 }
 
+const esc = "\x1b\x07\u009b\r" // control characters only, so cleaning leaves exactly the prefix and the text
+
+func TestAgentTextHasNoControlCharacters(t *testing.T) {
+	dirty := func(s string) string { return "x" + esc + s }
+	bare := func(t *testing.T, what string, bs ...*bytes.Buffer) {
+		t.Helper()
+		for _, b := range bs {
+			if strings.ContainsFunc(b.String(), isControl) {
+				t.Errorf("%s: a control character reached the terminal: %q", what, b)
+			}
+		}
+	}
+	// the greeting, the exit message and status, and a results error
+	res, err, so, se, _ := play(t, func(r *Request) { r.Verbose = true }, simple, func(c *conv) {
+		_ = wire.WriteJSON(c.out, wire.TReady, wire.Ready{Version: wire.Version, Build: dirty("build")})
+		_, _, _ = wire.ReadFrame(c.in, maxControl)
+		c.need()
+		for {
+			if t, _, err := wire.ReadFrame(c.in, wire.MaxFrame); err != nil || t == wire.TEnd {
+				break
+			}
+		}
+		_ = wire.WriteFrame(c.out, wire.TArtifact, []byte("junk"))
+		_ = wire.WriteFrame(c.out, wire.TArtifactEnd, nil)
+		c.send(wire.TExit, wire.Exit{Msg: dirty("msg"), Status: dirty("status\n")})
+	})
+	if err != nil || res == nil {
+		t.Fatalf("%v", err)
+	}
+	bare(t, "run", so, se)
+	for _, want := range []string{"xbuild", "xmsg", "xstatus"} {
+		if !strings.Contains(so.String()+se.String(), want) {
+			t.Errorf("the text itself was lost, no %q in %q %q", want, so, se)
+		}
+	}
+	// a refusal, before and after the upload
+	_, err, _, _, _ = play(t, nil, simple, func(c *conv) {
+		c.hello()
+		c.send(wire.TRefuse, wire.Refuse{Code: wire.CodeBusy, Msg: dirty("busy")})
+	})
+	if err == nil || strings.ContainsFunc(err.Error(), isControl) || !strings.Contains(err.Error(), "xbusy") {
+		t.Errorf("refusal: %q", err)
+	}
+	// status
+	r, so2, _ := req("status", "", "1.27.4")
+	_, err = Run(context.Background(), scripted(func(in *io.PipeReader, out *io.PipeWriter) {
+		c := &conv{in: in, out: out}
+		c.hello()
+		c.send(wire.TExit, wire.Exit{Status: dirty("up")})
+	}), r)
+	if err != nil || so2.String() != "xup" {
+		t.Errorf("status: %v %q", err, so2)
+	}
+}
+
 func TestRunPreparationRefusals(t *testing.T) {
 	never := scripted(func(in *io.PipeReader, out *io.PipeWriter) { t.Error("the transport was started") })
 	run := func(files map[string]string, mut func(dir string, r *Request)) error {
@@ -481,6 +536,35 @@ func TestArtifactFuzzCorpus(t *testing.T) {
 	}
 }
 
+func TestArtifactFuzzSkipsAnExistingCorpusFile(t *testing.T) {
+	root := t.TempDir()
+	old := filepath.Join(root, "testdata/fuzz/F/known")
+	if err := os.MkdirAll(filepath.Dir(old), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old, []byte("seed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, se := sinkFor("fuzz", root, "")
+	if !s.allow("testdata/fuzz/F/known") {
+		t.Error("allow refused a corpus path because the file exists")
+	}
+	s.write(tarOf(t, "testdata/fuzz/F/known", "testdata/fuzz/F/new"))
+	s.end()
+	if err := s.finish(0); err != nil {
+		t.Fatalf("an already-known input aborted the extraction: %v", err)
+	}
+	if b, _ := os.ReadFile(old); string(b) != "seed" {
+		t.Errorf("the existing seed was rewritten: %q", b)
+	}
+	if !exists(filepath.Join(root, "testdata/fuzz/F/new")) {
+		t.Error("the new corpus file was not extracted")
+	}
+	if strings.Contains(se.String(), "F/known") || !strings.Contains(se.String(), "offload: new corpus file testdata/fuzz/F/new\n") {
+		t.Errorf("report: %q", se)
+	}
+}
+
 func TestArtifactBuildToDirectory(t *testing.T) {
 	base := t.TempDir()
 	existing := filepath.Join(base, "bin")
@@ -543,7 +627,10 @@ func TestArtifactBuildToFile(t *testing.T) {
 	if got := leftovers(t, filepath.Dir(out)); len(got) != 1 || got[0] != "prog" {
 		t.Errorf("temporary directory left: %v", got)
 	}
-	// An existing regular file is replaced.
+	// An existing program is replaced.
+	if err := os.Chmod(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	s, _ = sinkFor("build", "", out)
 	s.write(tarOf(t, "again"))
 	s.end()
@@ -551,6 +638,9 @@ func TestArtifactBuildToFile(t *testing.T) {
 		t.Errorf("replacing: %v", err)
 	}
 	// No binary, then two binaries.
+	if err := os.Chmod(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	s, _ = sinkFor("build", "", out)
 	s.end()
 	if err := s.finish(0); err == nil || !strings.Contains(err.Error(), "the build produced no binary") {
@@ -973,4 +1063,22 @@ func TestBuildSinkParentIsAFile(t *testing.T) {
 		t.Fatalf("setup: %v tmp=%q", err, b.tmp)
 	}
 	b.abort()
+}
+
+func TestUploadScriptUsesAUniqueTempNameAndCleansUp(t *testing.T) {
+	const dir = `"$HOME/.cache/offload/bin/v1"`
+	a, err := uploadScript(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := uploadScript(dir)
+	if a == b {
+		t.Fatal("two installs share one script, hence one temp name")
+	}
+	if strings.Contains(a, "offload.part ") || strings.Contains(a, `offload.part"`) {
+		t.Errorf("shared temp name offload.part: %s", a)
+	}
+	if !strings.Contains(a, "trap 'rm -f ") || !strings.Contains(a, "EXIT") {
+		t.Errorf("a failed upload leaves its temp file: %s", a)
+	}
 }

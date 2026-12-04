@@ -1,0 +1,127 @@
+package agent
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"testing"
+	"time"
+)
+
+func TestGCTrimsModuleAndFuzzCaches(t *testing.T) {
+	base := t.TempDir()
+	now := time.Now()
+	day := 24 * time.Hour
+	old, mid, fresh := now.Add(-100*day), now.Add(-2*time.Hour), now.Add(-time.Hour)
+
+	mod := filepath.Join(base, "gomod")
+	for name, at := range map[string]time.Time{"old": old, "mid": mid, "new": fresh} {
+		d := filepath.Join(mod, "example.com", name+"@v1.0.0") // GOMODCACHE is base/gomod itself
+		write(t, filepath.Join(d, "a.go"), []byte("0123456789"), at)
+		if err := os.Chtimes(d, at, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(d, 0o555); err != nil { // the module cache is read-only
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(d, 0o700) })
+	}
+	write(t, filepath.Join(mod, "cache/download/example.com/old/@v/v1.zip"), []byte("zip"), old)
+	fz := filepath.Join(base, "gocache", "fuzz")
+	write(t, filepath.Join(fz, "p/FuzzA/old"), []byte("0123456789"), old)
+	write(t, filepath.Join(fz, "p/FuzzA/mid"), []byte("0123456789"), mid)
+	write(t, filepath.Join(fz, "p/FuzzA/new"), []byte("0123456789"), fresh)
+	write(t, filepath.Join(base, "gocache", "ab", "build-entry"), []byte("keep"), old) // the go command's own business
+
+	p := GCPolicy{ObjectAge: 1000 * day, ObjectMax: 1 << 40, RunAge: day,
+		ModAge: 60 * day, ModMax: 15, FuzzAge: 30 * day, FuzzMax: 15}
+	if err := GC(base, now, p); err != nil {
+		t.Fatal(err)
+	}
+	for rel, want := range map[string]bool{
+		"gomod/example.com/old@v1.0.0":                   false, // age
+		"gomod/example.com/mid@v1.0.0":                   false, // size: the older of the two left
+		"gomod/example.com/new@v1.0.0":                   true,
+		"gomod/cache/download/example.com/old/@v/v1.zip": false,
+		"gocache/fuzz/p/FuzzA/old":                       false,
+		"gocache/fuzz/p/FuzzA/mid":                       false,
+		"gocache/fuzz/p/FuzzA/new":                       true,
+		"gocache/ab/build-entry":                         true,
+	} {
+		if got := exists(filepath.Join(base, rel)); got != want {
+			t.Errorf("%s kept = %v, want %v", rel, got, want)
+		}
+	}
+}
+
+func TestModUnitsAreModuleTreesAndCacheFiles(t *testing.T) {
+	root := t.TempDir()
+	at := time.Now()
+	write(t, filepath.Join(root, "a.org/m@v1.0.0/sub/x@y/f.go"), []byte("1"), at) // nested @ is inside the unit
+	write(t, filepath.Join(root, "b.org/n@v2.0.0/g.go"), []byte("22"), at)
+	write(t, filepath.Join(root, "cache/download/a.org/m/@v/v1.zip"), []byte("z"), at)
+	write(t, filepath.Join(root, "cache/vcs/abc"), []byte("v"), at)
+	write(t, filepath.Join(root, "plain/dir/no-version.go"), []byte("p"), at) // not a module tree: left alone
+	var got []string
+	for _, u := range modUnits(root) {
+		rel, _ := filepath.Rel(root, u.path)
+		got = append(got, rel)
+	}
+	sort.Strings(got)
+	want := []string{"a.org/m@v1.0.0", "b.org/n@v2.0.0", "cache/download/a.org/m/@v/v1.zip", "cache/vcs/abc"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("units = %v, want %v", got, want)
+	}
+	for _, u := range modUnits(root) {
+		if filepath.Base(u.path) == "n@v2.0.0" && u.size != 2 {
+			t.Errorf("tree size = %d, want 2", u.size)
+		}
+	}
+}
+
+func TestTrimUnitsBoundsAreIndependent(t *testing.T) {
+	now := time.Now()
+	day := 24 * time.Hour
+	mk := func(name string, age time.Duration) cacheUnit {
+		p := filepath.Join(t.TempDir(), name)
+		write(t, p, []byte("0123456789"), now.Add(-age))
+		return cacheUnit{p, now.Add(-age), 10}
+	}
+	// Age only: a zero size bound deletes nothing young, however large the total.
+	young, old := mk("young", day), mk("old", 90*day)
+	if err := trimUnits([]cacheUnit{young, old}, now, 30*day, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(young.path) || exists(old.path) {
+		t.Errorf("age only: young kept = %v, old kept = %v", exists(young.path), exists(old.path))
+	}
+	// Size only: a zero age bound deletes nothing by age.
+	a, b := mk("a", 90*day), mk("b", 80*day)
+	if err := trimUnits([]cacheUnit{a, b}, now, 0, 10); err != nil {
+		t.Fatal(err)
+	}
+	if exists(a.path) || !exists(b.path) {
+		t.Errorf("size only: a kept = %v, b kept = %v", exists(a.path), exists(b.path))
+	}
+	// A total that fits removes nothing.
+	c := mk("c", day)
+	if err := trimUnits([]cacheUnit{c}, now, 0, 10); err != nil || !exists(c.path) {
+		t.Errorf("fitting total: %v %v", err, exists(c.path))
+	}
+}
+
+func TestTreeSizeOfAMissingRoot(t *testing.T) {
+	size, mod := treeSize(filepath.Join(t.TempDir(), "absent"))
+	if size != 0 || !mod.IsZero() {
+		t.Errorf("treeSize(missing) = %d, %v", size, mod)
+	}
+}
+
+func TestDefaultGCBoundsTheCaches(t *testing.T) {
+	d := DefaultGC
+	if d.ModMax != DefaultModMax || d.FuzzMax != DefaultFuzzMax || d.ModAge != DefaultModAge || d.FuzzAge != DefaultFuzzAge ||
+		d.ModMax <= 0 || d.FuzzMax <= 0 || d.ModAge <= 0 || d.FuzzAge <= 0 {
+		t.Errorf("the agent's policy leaves a cache unbounded: %+v", d)
+	}
+}
