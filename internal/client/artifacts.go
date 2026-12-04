@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/go-fleettools/offload/internal/tree"
@@ -74,6 +76,12 @@ func (a *artifactSink) allow(rel string) bool {
 		if !strings.HasPrefix(rel, "testdata/fuzz/") && !strings.Contains(rel, "/testdata/fuzz/") {
 			return false
 		}
+		// Never into version-control metadata (a planted ref or hook).
+		for _, part := range strings.Split(rel, "/") {
+			if strings.EqualFold(part, ".git") {
+				return false
+			}
+		}
 		// Results are NEW corpus files; an existing seed is never rewritten.
 		_, err := os.Lstat(filepath.Join(a.root, filepath.FromSlash(rel)))
 		return err != nil
@@ -84,11 +92,21 @@ func (a *artifactSink) allow(rel string) bool {
 	// A build result may replace an earlier binary, not an unrelated file:
 	// an existing file that is not executable is refused.
 	if a.fileOut == "" {
-		if fi, err := os.Lstat(filepath.Join(a.dest, rel)); err == nil && (!fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0) {
+		if fi, err := os.Lstat(filepath.Join(a.dest, rel)); err == nil && !replaceable(fi.Mode(), runtime.GOOS) {
 			return false
 		}
 	}
 	return true
+}
+
+// replaceable says whether an existing file may be replaced by a build
+// result: a regular file, executable where the system has execute bits.
+// Windows never reports them, so a regular file is enough there.
+func replaceable(m fs.FileMode, goos string) bool {
+	if !m.IsRegular() {
+		return false
+	}
+	return goos == "windows" || m.Perm()&0o111 != 0
 }
 
 func (a *artifactSink) start() {
