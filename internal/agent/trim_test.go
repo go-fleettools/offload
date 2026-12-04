@@ -124,6 +124,27 @@ func TestWhileIdleHoldsTheCoresAgainstANewRun(t *testing.T) {
 	lease.release()
 }
 
+func TestWhileIdleSkipsWhenItCannotProveTheMachineIdle(t *testing.T) {
+	ran := func() error { t.Error("the trim ran without proof that no run is live"); return nil }
+
+	// The topology cannot be read: no core lock can be named.
+	cfg := fakeConfig(t)
+	cfg.Topology = nil
+	cfg.SysCPU = filepath.Join(t.TempDir(), "missing")
+	if err := whileIdle(&cfg, ran); err != nil {
+		t.Errorf("an unreadable topology is a skip, not an error: %v", err)
+	}
+
+	// The admission lock cannot be taken (a directory sits where the file goes).
+	cfg = fakeConfig(t)
+	if err := os.MkdirAll(filepath.Join(cfg.Base, "locks", "admission.lock"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := whileIdle(&cfg, ran); err != nil {
+		t.Errorf("an unusable admission lock is a skip, not an error: %v", err)
+	}
+}
+
 func TestModUnitsAreModuleTreesAndCacheFiles(t *testing.T) {
 	root := t.TempDir()
 	at := time.Now()
