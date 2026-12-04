@@ -201,11 +201,14 @@ func gitName(part string) bool {
 }
 
 func (a *artifactSink) start() {
-	a.started = true
 	pr, pw := io.Pipe()
 	a.pw = pw
 	a.done = make(chan struct{})
-	if err := a.setup(); err != nil {
+	err := a.setup()
+	// Marked started only once setup returned: if it panics, abort (deferred by
+	// the caller) must not wait for a goroutine that was never launched.
+	a.started = true
+	if err != nil {
 		// Keep the stream flowing into nothing, so write and end need no
 		// special case for a sink that cannot extract.
 		a.err = err
