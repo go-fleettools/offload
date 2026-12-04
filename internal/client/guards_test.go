@@ -426,7 +426,7 @@ func sinkFor(op, root, out string) (*artifactSink, *bytes.Buffer) {
 func exists(p string) bool { _, err := os.Lstat(p); return err == nil }
 
 func TestArtifactAllow(t *testing.T) {
-	fz, _ := sinkFor("fuzz", "", "")
+	fz, _ := sinkFor("fuzz", t.TempDir(), "")
 	for p, want := range map[string]bool{
 		"testdata/fuzz/F/abc":      true,
 		"pkg/testdata/fuzz/F/abc":  true,
@@ -442,6 +442,7 @@ func TestArtifactAllow(t *testing.T) {
 		}
 	}
 	b, _ := sinkFor("build", "", "o")
+	b.dest = t.TempDir() // allow looks at what already exists there
 	for p, want := range map[string]bool{"prog": true, "sub/prog": false, "testdata/fuzz/F/abc": false} {
 		if got := b.allow(p); got != want {
 			t.Errorf("build allow(%q) = %v", p, got)
