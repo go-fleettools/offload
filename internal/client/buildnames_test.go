@@ -37,6 +37,24 @@ func TestBuildAllowRefusesHostileNames(t *testing.T) {
 	}
 }
 
+// Only a fuzz result is skipped when it already exists: a build result is
+// always delivered, whatever the project root holds under the same name.
+func TestBuildResultIsNeverSkippedAsKnown(t *testing.T) {
+	root, out := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "prog"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := sinkFor("build", root, out+"/")
+	s.write(tarOf(t, "prog"))
+	s.end()
+	if err := s.finish(0); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(filepath.Join(out, "prog")) {
+		t.Error("the built binary was skipped because the project root has a file of that name")
+	}
+}
+
 func TestCheckReplaceableAllowsAMissingTarget(t *testing.T) {
 	defer func() {
 		if r := recover(); r != nil {
