@@ -164,10 +164,7 @@ func replaceable(path string, m fs.FileMode, goos string) bool {
 	}
 	// A file that cannot be opened is a nil *os.File: Read reports an error
 	// and reads nothing, Close is harmless, and nothing matches.
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
+	f, _ := os.Open(path)
 	defer f.Close()
 	var b [4]byte
 	n, _ := io.ReadFull(f, b[:])
@@ -175,11 +172,10 @@ func replaceable(path string, m fs.FileMode, goos string) bool {
 		return true
 	}
 	pf, err := pe.NewFile(f)
-	if err != nil {
-		return false
+	if err == nil {
+		_ = pf.Close()
 	}
-	_ = pf.Close()
-	return true
+	return err == nil
 }
 
 // isProgramHeader recognises the first bytes of an ELF or Mach-O file. A PE

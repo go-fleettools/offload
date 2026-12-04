@@ -1067,11 +1067,8 @@ func TestBuildSinkParentIsAFile(t *testing.T) {
 
 func TestUploadScriptUsesAUniqueTempNameAndCleansUp(t *testing.T) {
 	const dir = `"$HOME/.cache/offload/bin/v1"`
-	a, err := uploadScript(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _ := uploadScript(dir)
+	a := uploadScript(dir)
+	b := uploadScript(dir)
 	if a == b {
 		t.Fatal("two installs share one script, hence one temp name")
 	}

@@ -7,9 +7,6 @@ import "strings"
 // dropped, so a hostile agent cannot move the cursor, retitle the window or
 // forge a line. Newline and tab stay.
 func clean(s string) string {
-	if !strings.ContainsFunc(s, isControl) {
-		return s
-	}
 	return strings.Map(func(r rune) rune {
 		if isControl(r) {
 			return -1

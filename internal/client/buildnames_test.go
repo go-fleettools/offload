@@ -37,6 +37,17 @@ func TestBuildAllowRefusesHostileNames(t *testing.T) {
 	}
 }
 
+func TestCheckReplaceableAllowsAMissingTarget(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("checkReplaceable panicked on a missing target: %v", r)
+		}
+	}()
+	if err := checkReplaceable(filepath.Join(t.TempDir(), "absent")); err != nil {
+		t.Errorf("a missing target must be allowed, got %v", err)
+	}
+}
+
 func TestBuildFileModeRefusesToOverwriteANonProgram(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "main.go")
@@ -46,6 +57,9 @@ func TestBuildFileModeRefusesToOverwriteANonProgram(t *testing.T) {
 	s, _ := sinkFor("build", "", target)
 	s.write(tarOf(t, "prog"))
 	s.end()
+	if s.err == nil || !strings.Contains(s.err.Error(), "not an executable program") {
+		t.Errorf("the refusal came after the transfer, not before it: err = %v", s.err)
+	}
 	if err := s.finish(0); err == nil || !strings.Contains(err.Error(), "not an executable program") {
 		t.Errorf("finish = %v, want a refusal to overwrite", err)
 	}

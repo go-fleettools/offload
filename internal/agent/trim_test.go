@@ -118,6 +118,36 @@ func TestTreeSizeOfAMissingRoot(t *testing.T) {
 	}
 }
 
+// assertNoPanic turns a crash into an assertion failure naming the walk.
+func assertNoPanic(t *testing.T, what string, f func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("%s panicked on a missing root: %v", what, r)
+		}
+	}()
+	f()
+}
+
+func TestWalksOfAMissingRootYieldNothing(t *testing.T) {
+	absent := filepath.Join(t.TempDir(), "absent")
+	assertNoPanic(t, "treeSize", func() {
+		if s, m := treeSize(absent); s != 0 || !m.IsZero() {
+			t.Errorf("treeSize = %d, %v", s, m)
+		}
+	})
+	assertNoPanic(t, "fileUnits", func() {
+		if us := fileUnits(absent); len(us) != 0 {
+			t.Errorf("fileUnits = %v", us)
+		}
+	})
+	assertNoPanic(t, "modUnits", func() {
+		if us := modUnits(absent); len(us) != 0 {
+			t.Errorf("modUnits = %v", us)
+		}
+	})
+}
+
 func TestDefaultGCBoundsTheCaches(t *testing.T) {
 	d := DefaultGC
 	if d.ModMax != DefaultModMax || d.FuzzMax != DefaultFuzzMax || d.ModAge != DefaultModAge || d.FuzzAge != DefaultFuzzAge ||

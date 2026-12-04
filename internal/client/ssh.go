@@ -179,10 +179,7 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 			return &Error{wire.CodeSetup, "agent binary is not a regular file under 512 MiB"}
 		}
 		stdin = f
-		script, err = uploadScript(dir)
-		if err != nil {
-			return &Error{wire.CodeSetup, err.Error()}
-		}
+		script = uploadScript(dir)
 	} else {
 		script = "set -e; mkdir -p " + dir + `; B="$HOME/.cache/offload"; ` +
 			"GOBIN=" + dir + ` GOTOOLCHAIN=local GOENV=off GOMODCACHE="$B/gomod" GOCACHE="$B/gocache" GOPATH="$B/gopath" ` +
@@ -202,14 +199,12 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 // uploadScript is the remote script that stores stdin as the agent binary. The
 // temporary name is unique per install (two concurrent installs of one agent
 // must not interleave their bytes) and is removed if the script fails.
-func uploadScript(dir string) (string, error) {
+func uploadScript(dir string) string {
 	var r [8]byte
-	if _, err := rand.Read(r[:]); err != nil {
-		return "", err
-	}
+	rand.Read(r[:]) // never returns an error since Go 1.24 (it aborts the program instead)
 	part := dir[:len(dir)-1] + "/offload.part-" + hex.EncodeToString(r[:]) + `"`
 	return "set -e; mkdir -p " + dir + "; trap 'rm -f " + part + "' EXIT; cat > " + part +
-		"; chmod 755 " + part + "; mv " + part + " " + dir + "/offload", nil
+		"; chmod 755 " + part + "; mv " + part + " " + dir + "/offload"
 }
 
 // DevAgentName names an uploaded development binary by content.
