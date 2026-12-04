@@ -147,6 +147,11 @@ type GCPolicy struct {
 	// Caches the go command never trims (zero disables a bound).
 	ModMax, FuzzMax int64
 	ModAge, FuzzAge time.Duration
+
+	// Quiesce, when set, runs the cache trim for GC: it must call trim only
+	// while no run can be using the caches (a run reads GOMODCACHE and the fuzz
+	// cache for as long as it lives). Nil runs the trim at once.
+	Quiesce func(trim func() error) error
 }
 
 // DefaultGC is the policy the agent applies.
@@ -216,6 +221,11 @@ func GC(base string, now time.Time, p GCPolicy) error {
 			}
 		}
 	}
-	note(trimCaches(base, now, p))
+	trim := func() error { return trimCaches(base, now, p) }
+	if p.Quiesce != nil {
+		note(p.Quiesce(trim))
+	} else {
+		note(trim())
+	}
 	return first
 }

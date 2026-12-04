@@ -188,6 +188,39 @@ func lockBlocking(path string, limit time.Duration) (*lock, error) {
 	}
 }
 
+// whileIdle runs fn only while no run is live: it takes every core lock, which
+// a run holds from admission to its end, under the admission lock so no
+// admission is half-way. If any core is held, or a lock cannot be taken, fn is
+// skipped (nil is returned: the next GC tries again). The cores stay locked
+// while fn runs, so a run admitted meanwhile waits as "busy" instead of
+// losing a module mid-build; the admission lock itself is released at once.
+func whileIdle(cfg *Config, fn func() error) error {
+	topo, err := cfg.topology()
+	if err != nil {
+		return nil
+	}
+	locks := filepath.Join(cfg.Base, "locks")
+	if os.MkdirAll(locks, 0o700) != nil {
+		return nil
+	}
+	adm, err := lockBlocking(filepath.Join(locks, "admission.lock"), 10*time.Second)
+	if err != nil {
+		return nil
+	}
+	held := map[int]*lock{}
+	defer func() { releaseAll(held) }()
+	for c := range topo {
+		k, err := tryLock(filepath.Join(locks, fmt.Sprintf("core-%d.lock", c)))
+		if err != nil || k == nil {
+			adm.release()
+			return nil
+		}
+		held[c] = k
+	}
+	adm.release()
+	return fn()
+}
+
 func statusText(cfg Config) string {
 	topo, err := cfg.topology()
 	if err != nil {

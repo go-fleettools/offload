@@ -1,12 +1,15 @@
 package agent
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
 	"testing"
 	"time"
+
+	"github.com/go-fleettools/offload/internal/wire"
 )
 
 func TestGCTrimsModuleAndFuzzCaches(t *testing.T) {
@@ -53,6 +56,72 @@ func TestGCTrimsModuleAndFuzzCaches(t *testing.T) {
 			t.Errorf("%s kept = %v, want %v", rel, got, want)
 		}
 	}
+}
+
+// liveRunCache is a base whose module cache holds one module far past its age
+// bound, and a policy that would trim it.
+func liveRunCache(t *testing.T) (base, mod string, p GCPolicy) {
+	t.Helper()
+	base = t.TempDir()
+	old := time.Now().Add(-100 * 24 * time.Hour)
+	mod = filepath.Join(base, "gomod", "example.com", "m@v1.0.0")
+	write(t, filepath.Join(mod, "a.go"), []byte("0123456789"), old)
+	if err := os.Chtimes(mod, old, old); err != nil {
+		t.Fatal(err)
+	}
+	return base, mod, GCPolicy{ObjectAge: 1000 * 24 * time.Hour, ObjectMax: 1 << 40, RunAge: 24 * time.Hour, ModAge: time.Hour}
+}
+
+func TestGCKeepsTheModulesOfALiveRun(t *testing.T) {
+	cfg := fakeConfig(t)
+	base, mod, p := liveRunCache(t)
+	cfg.Base = base
+	p.Quiesce = func(trim func() error) error { return whileIdle(&cfg, trim) }
+
+	// A lease holds its cores from admission to the end of the run.
+	lease, code, err := acquire(bounded(t), cfg, &wire.Hello{Cores: 1}, func(string) {})
+	if err != nil {
+		t.Fatalf("acquire: %d %v", code, err)
+	}
+	if err := GC(base, time.Now(), p); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(mod) {
+		t.Fatal("GC trimmed a module while a run was live")
+	}
+	lease.release()
+	if err := GC(base, time.Now(), p); err != nil {
+		t.Fatal(err)
+	}
+	if exists(mod) {
+		t.Fatal("GC did not trim once no run was live")
+	}
+}
+
+func TestWhileIdleHoldsTheCoresAgainstANewRun(t *testing.T) {
+	cfg := fakeConfig(t)
+	cfg.Reserve = 0
+	called := false
+	err := whileIdle(&cfg, func() error {
+		called = true
+		// A run admitted during the trim must wait, not start on a cache being cut.
+		h := &wire.Hello{Cores: 1}
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		if l, _, err := acquire(ctx, cfg, h, func(string) {}); err == nil {
+			l.release()
+			t.Error("a run was admitted during the trim")
+		}
+		return nil
+	})
+	if err != nil || !called {
+		t.Fatalf("called=%v err=%v", called, err)
+	}
+	lease, code, err := acquire(bounded(t), cfg, &wire.Hello{Cores: 1}, func(string) {})
+	if err != nil {
+		t.Fatalf("cores still held after the trim: %d %v", code, err)
+	}
+	lease.release()
 }
 
 func TestModUnitsAreModuleTreesAndCacheFiles(t *testing.T) {

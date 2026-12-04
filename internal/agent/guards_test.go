@@ -974,7 +974,7 @@ func TestMaybeGC(t *testing.T) {
 	}
 	t.Run("runs", func(t *testing.T) {
 		base, run := setup(t)
-		maybeGC(base)
+		maybeGC(base, nil)
 		if exists(run) || !exists(filepath.Join(base, "gc.stamp")) {
 			t.Fatal("a stale run directory must go and the stamp be written")
 		}
@@ -982,7 +982,7 @@ func TestMaybeGC(t *testing.T) {
 	t.Run("fresh stamp", func(t *testing.T) {
 		base, run := setup(t)
 		write(t, filepath.Join(base, "gc.stamp"), nil, time.Now().Add(-59*time.Minute))
-		maybeGC(base)
+		maybeGC(base, nil)
 		if !exists(run) {
 			t.Fatal("GC ran within the hour")
 		}
@@ -990,7 +990,7 @@ func TestMaybeGC(t *testing.T) {
 	t.Run("old stamp", func(t *testing.T) {
 		base, run := setup(t)
 		write(t, filepath.Join(base, "gc.stamp"), nil, time.Now().Add(-61*time.Minute))
-		maybeGC(base)
+		maybeGC(base, nil)
 		if exists(run) {
 			t.Fatal("GC did not run after the hour")
 		}
@@ -1002,7 +1002,7 @@ func TestMaybeGC(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer k.release()
-		maybeGC(base)
+		maybeGC(base, nil)
 		if !exists(run) || exists(filepath.Join(base, "gc.stamp")) {
 			t.Fatal("another agent holds the GC lock")
 		}
@@ -1012,14 +1012,14 @@ func TestMaybeGC(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(base, "gc.lock"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		maybeGC(base)
+		maybeGC(base, nil)
 		if !exists(run) || exists(filepath.Join(base, "gc.stamp")) {
 			t.Fatal("GC ran without its lock")
 		}
 	})
 	t.Run("lock released", func(t *testing.T) {
 		base, _ := setup(t)
-		maybeGC(base)
+		maybeGC(base, nil)
 		k, err := tryLock(filepath.Join(base, "gc.lock"))
 		if err != nil || k == nil {
 			t.Fatalf("lock still held: %v", err)

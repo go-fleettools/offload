@@ -247,7 +247,7 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 	if err := os.MkdirAll(cfg.Base, 0o700); err != nil {
 		return o.refuse(wire.CodeProtocol, "state directory: %v", err)
 	}
-	maybeGC(cfg.Base)
+	maybeGC(cfg.Base, func(trim func() error) error { return whileIdle(&cfg, trim) })
 
 	st := store{cfg.Base}
 	if err := receive(in, o, st, h.Manifest); err != nil {
@@ -368,7 +368,7 @@ var randName = func() string {
 	return hex.EncodeToString(b[:])
 }
 
-func maybeGC(base string) {
+func maybeGC(base string, quiesce func(trim func() error) error) {
 	stamp := filepath.Join(base, "gc.stamp")
 	if fi, err := os.Stat(stamp); err == nil && time.Since(fi.ModTime()) < time.Hour {
 		return
@@ -379,7 +379,9 @@ func maybeGC(base string) {
 	}
 	defer l.release()
 	_ = os.WriteFile(stamp, nil, 0o600)
-	_ = GC(base, time.Now(), DefaultGC)
+	p := DefaultGC
+	p.Quiesce = quiesce
+	_ = GC(base, time.Now(), p)
 }
 
 type refusal struct {
