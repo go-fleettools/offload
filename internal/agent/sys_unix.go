@@ -4,6 +4,7 @@ package agent
 
 import (
 	"errors"
+	"math"
 	"os"
 	"syscall"
 )
@@ -50,5 +51,9 @@ func fileUsage(fi os.FileInfo) (bytes int64, id fileID, linked bool) {
 	if !ok {
 		return fi.Size(), fileID{}, false
 	}
-	return int64(st.Blocks) * 512, fileID{uint64(st.Dev), uint64(st.Ino)}, st.Nlink > 1
+	blocks := int64(st.Blocks)
+	if blocks > math.MaxInt64/512 {
+		blocks = math.MaxInt64 / 512
+	}
+	return blocks * 512, fileID{uint64(st.Dev), uint64(st.Ino)}, st.Nlink > 1
 }

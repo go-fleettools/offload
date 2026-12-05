@@ -78,8 +78,12 @@ failure) is reported as 75.
   `FTP_PROXY`. Proxies are refused because a proxy URL can embed credentials
   (userinfo before the host) that would then be sent to the host, and because
   it names the workstation's network, not the host's. Any name containing
-  `PROXY` is refused, and so is any value, under any name, that is a URL with
-  userinfo. Your own proxy variables never reach `go` on the host: the agent
+  `PROXY` is refused, and so is any value, under any name, that carries a URL
+  whose userinfo has a password (a colon between the user and the `@`). A
+  login alone (as in an `ssh` URL for `git@host`) is accepted. This is a heuristic, not a secret scanner:
+  a credential in another shape (a `MYSQL_DSN`-style `user:pass@tcp(host)`
+  value, a bare token) is not recognised, so keep secrets out of what you
+  forward. Your own proxy variables never reach `go` on the host: the agent
   builds the run's environment from scratch. Lower-case names (`http_proxy`)
   are refused too: only upper case, digits and underscore are NAME-shaped.
   Prefixes: `LD_`, `DYLD_`, `SSH_`, `GH_`, `GITHUB_`, `GIT_`, `AWS_`, `AZURE_`,
@@ -109,14 +113,18 @@ failure) is reported as 75.
   A free lock file younger than one minute also counts as live (a run that is
   just starting). The mtime rule (a directory touched in the last hour is a
   live run) is only the fallback, for a directory with no lock file (a run of
-  an older agent) or whose lock cannot be taken.
+  an older agent) or whose lock cannot be taken. A `.run.lock` that is a
+  symlink, a FIFO or any non-regular file, or a regular file with more than one
+  hard link, is not a lock either, and falls back to the mtime rule.
 - One run directory is capped too, softly: the agent checks its size every 5
   seconds, and a run whose directory passes 4 GiB (half the `runs/` cap) is
   stopped with exit status 76 and the message `the run directory grew past N
   bytes; the run was stopped`. A run can overshoot the cap by what it writes
   between two checks (about 10 seconds with the walk itself). Sizes are disk
-  blocks, a hard-linked file counts once, and a tree of more than four million
-  entries counts as over any cap. After an agent crash, processes the run
+  blocks (directories included), a hard-linked file counts once, and a tree of
+  more than four million entries or deeper than 128 levels counts as over any
+  cap. The walk reads each directory in batches, so its memory does not grow
+  with the tree, and the sums saturate rather than wrap. After an agent crash, processes the run
   started in their own process groups may survive it.
 - Installing the agent on the host by building it (`offload setup`, and the
   automatic install on the first command that finds no agent) takes the
@@ -127,7 +135,11 @@ failure) is reported as 75.
   and tries again at the next collection (at most an hour later), so it never
   cuts the module cache under an install. Uploading a binary with
   `--agent-binary` does not use the lock. The lock directory is mode 0700 and
-  the file 0600 whatever the host's umask.
+  the file 0600 whatever the host's umask. The install script replaces a lock
+  file that is a symlink, not a regular file, or not owned by the user; it cannot
+  detect a hard-linked one, because a link-count test has no portable spelling
+  in `sh` (`stat -c %h` on Linux, `stat -f %l` on BSD and macOS), so that check
+  exists only for the run lock, which the agent itself reads.
 
 ## Behaviour notes (v0.2.2)
 

@@ -5,7 +5,6 @@ package agent
 import (
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -17,10 +16,13 @@ func TestRunHeldIgnoresPlantedLockFile(t *testing.T) {
 	old := now.Add(-24 * time.Hour)
 	for name, plant := range map[string]func(string) error{
 		"symlink": func(p string) error { return os.Symlink(os.DevNull, p) },
-		"fifo":    func(p string) error { return syscall.Mkfifo(p, 0o600) },
+		"fifo":    mkfifo,
 	} {
 		dir := t.TempDir()
 		if err := plant(filepath.Join(dir, runLockName)); err != nil {
+			if name == "fifo" {
+				continue // a platform without FIFOs
+			}
 			t.Fatal(err)
 		}
 		flocks := 0
