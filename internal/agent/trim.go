@@ -151,11 +151,8 @@ func walkDir(dir string, depth int, visit func(os.FileInfo) error) bool {
 		return false
 	}
 	defer f.Close()
-	// The loop ends on the first error of the listing: io.EOF, or a read
-	// error, in which case what was listed counts.
-	for ended := false; !ended; {
-		ents, err := f.ReadDir(treeBatch)
-		ended = err != nil
+	for {
+		ents, err := listBatch(f, treeBatch)
 		for _, e := range ents {
 			fi, ierr := e.Info()
 			if ierr != nil {
@@ -168,9 +165,20 @@ func walkDir(dir string, depth int, visit func(os.FileInfo) error) bool {
 				return false
 			}
 		}
+		if err != nil { // io.EOF, or a read error: what was listed counts
+			return true
+		}
+		if len(ents) == 0 {
+			// ReadDir(n>0) answers io.EOF, never an empty batch with no error:
+			// a listing that does would be read forever, so it counts as over any cap.
+			return false
+		}
 	}
-	return true
 }
+
+// listBatch reads one batch of a directory listing; a seam for the test of a
+// listing that never ends.
+var listBatch = func(f *os.File, n int) ([]os.DirEntry, error) { return f.ReadDir(n) }
 
 // fileUnits lists every regular file under root.
 func fileUnits(root string) []cacheUnit {
