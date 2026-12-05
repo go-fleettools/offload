@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -146,7 +147,15 @@ func TestWalkDirRefusesAListingThatNeverEnds(t *testing.T) {
 	write(t, filepath.Join(dir, "f"), []byte("x"), time.Now())
 	old := listBatch
 	defer func() { listBatch = old }()
-	listBatch = func(*os.File, int) ([]os.DirEntry, error) { return nil, nil }
+	// Empty and error-free, but only 1000 times: a walk that does not refuse
+	// it ends in io.EOF and answers true, instead of reading forever.
+	calls := 0
+	listBatch = func(*os.File, int) ([]os.DirEntry, error) {
+		if calls++; calls > 1000 {
+			return nil, io.EOF
+		}
+		return nil, nil
+	}
 	if walkDir(dir, 0, func(os.FileInfo) error { return nil }) {
 		t.Error("an endless empty listing was accepted")
 	}
