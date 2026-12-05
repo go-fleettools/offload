@@ -55,6 +55,42 @@ func TestRunExitErrorKeepsItsCodeAndMessage(t *testing.T) {
 	}
 }
 
+// A code the remote agent chose must never turn a failure into a success: 0
+// is an error reported as success, and 256 is cut to 0 by the operating system.
+func TestExitStatusKeepsAFailureAFailure(t *testing.T) {
+	for in, want := range map[int]int{
+		1: 1, 3: 3, 64: 64, 255: 255,
+		0: 75, 256: 75, 512: 75, 1 << 40: 75, -1: 75, -256: 75,
+	} {
+		if got := exitStatus(in); got != want {
+			t.Errorf("exitStatus(%d) = %d, want %d", in, got, want)
+		}
+		if got := exitStatus(in); got < 1 || got > 255 {
+			t.Errorf("exitStatus(%d) = %d is not a failure status", in, got)
+		}
+	}
+}
+
+func TestMainPassesAFailureStatusToExit(t *testing.T) {
+	old, oldArgs := osExit, os.Args
+	defer func() { osExit, os.Args = old, oldArgs }()
+	got := -1
+	osExit = func(c int) { got = c }
+	os.Args = []string{"offload", "bogus"}
+	f, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	oldErr := os.Stderr
+	os.Stderr = f
+	defer func() { os.Stderr = oldErr }()
+	main()
+	if got != 64 {
+		t.Errorf("exit %d, want 64", got)
+	}
+}
+
 func TestMainExitsWithRun(t *testing.T) {
 	old, oldArgs := osExit, os.Args
 	defer func() { osExit, os.Args = old, oldArgs }()

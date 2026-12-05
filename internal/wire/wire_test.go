@@ -154,4 +154,29 @@ func TestReadmeListsEveryDeniedEnv(t *testing.T) {
 	if strings.Contains(readme, "installs the matching agent and Go toolchain") {
 		t.Error("README claims setup installs the Go toolchain")
 	}
+	if strings.Contains(readme, "escape sequences") {
+		t.Error("README says escape sequences are removed; only ESC, C0, DEL and C1 characters are dropped")
+	}
+	for _, want := range []string{"ESC", "C1", "DEL"} {
+		if !strings.Contains(readme, want) {
+			t.Errorf("README does not state that %s is dropped from remote text", want)
+		}
+	}
+}
+
+// Names that carry a login, a cookie or a session never cross to the host.
+func TestCheckEnvRefusesAuthCookieSessionNames(t *testing.T) {
+	for _, n := range []string{
+		"GOAUTH", "AUTHORIZATION", "OAUTH_TOKEN_X", "MY_AUTH", "COOKIE", "SESSION_ID", "XDG_SESSION_ID",
+		"CURL_COOKIE_JAR", "NETRC", "MY_NETRC", "DATABASE_URL", "DSN", "DOCKER_HOST", "KUBECONFIG", "KUBE_CONTEXT",
+	} {
+		if err := CheckEnv(n, "v"); err == nil {
+			t.Errorf("%s was accepted", n)
+		}
+	}
+	for _, n := range []string{"CGO_ENABLED", "GOOS", "LANG", "MYAPP_DEBUG"} {
+		if err := CheckEnv(n, "v"); err != nil {
+			t.Errorf("%s refused: %v", n, err)
+		}
+	}
 }

@@ -181,7 +181,7 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 		stdin = f
 		script = uploadScript(dir)
 	} else {
-		script = "set -e; mkdir -p " + dir + `; B="$HOME/.cache/offload"; ` +
+		script = "set -e; mkdir -p " + dir + `; B="$HOME/.cache/offload"; ` + installLock +
 			"GOBIN=" + dir + ` GOTOOLCHAIN=local GOENV=off GOMODCACHE="$B/gomod" GOCACHE="$B/gocache" GOPATH="$B/gopath" ` +
 			`"$HOME/sdk/go` + goVersion + `/bin/go" install github.com/go-fleettools/offload/cmd/offload@` + s.Agent
 	}
@@ -195,6 +195,17 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 	}
 	return nil
 }
+
+// installLock is the start of the remote script of a build-on-the-host
+// install. `go install` reads and writes the agent's module cache, which the
+// agent's own cache trim cuts only while it holds every core lock and
+// install.lock (internal/agent whileIdle, which skips when install.lock is
+// held). Taking the same flock here means a trim never runs under an install,
+// and an install waits (at most ten minutes) for a trim that already started.
+// A host without flock(1) refuses the install rather than running unlocked.
+const installLock = `L="$B/locks"; mkdir -p "$L"; ` +
+	`command -v flock >/dev/null || { echo "flock(1) is needed on the host to install the agent" >&2; exit 1; }; ` +
+	`exec 9>>"$L/install.lock"; flock -w 600 9; `
 
 // uploadScript is the remote script that stores stdin as the agent binary. The
 // temporary name is unique per install (two concurrent installs of one agent

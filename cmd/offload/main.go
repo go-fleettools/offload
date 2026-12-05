@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/go-fleettools/offload/internal/cli"
+	"github.com/go-fleettools/offload/internal/wire"
 )
 
 var osExit = os.Exit
@@ -30,8 +31,19 @@ func run(args []string) int {
 		if ee.Msg != "" {
 			fmt.Fprintln(os.Stderr, "offload:", ee.Msg)
 		}
-		return ee.Code
+		return exitStatus(ee.Code)
 	}
 	fmt.Fprintln(os.Stderr, "offload:", err)
 	return 64
+}
+
+// exitStatus keeps a failure a failure. The code may come from the remote
+// agent: 0 would report success for an error, and a value above 255 is cut to
+// 8 bits by the operating system (256 would exit 0). Anything outside 1..255
+// is reported as a protocol error.
+func exitStatus(code int) int {
+	if code < 1 || code > 255 {
+		return wire.CodeProtocol
+	}
+	return code
 }
