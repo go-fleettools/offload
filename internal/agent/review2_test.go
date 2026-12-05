@@ -70,7 +70,7 @@ func TestModUnitsTakeAVCSRepositoryWhole(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("units = %v, want %v", got, want)
 	}
-	if h1.size != 8 || h1.mod.Before(at.Add(-time.Minute)) {
+	if h1.size <= 0 || h1.mod.Before(at.Add(-time.Minute)) {
 		t.Errorf("repository unit size %d mod %v", h1.size, h1.mod)
 	}
 }
@@ -103,22 +103,23 @@ func TestTrimRemovesAnOldVCSRepositoryWhole(t *testing.T) {
 func TestGCBoundsTheSizeOfRunsAndSparesALiveRun(t *testing.T) {
 	base := t.TempDir()
 	now := time.Now()
-	mk := func(name string, age time.Duration, size int) string {
+	u := diskBlock(t) // sizes below are in disk blocks (treeSize counts blocks)
+	mk := func(name string, age time.Duration, blocks int) string {
 		dir := filepath.Join(base, "runs", name)
-		write(t, filepath.Join(dir, "tmp", "blob"), make([]byte, size), now.Add(-age))
+		write(t, filepath.Join(dir, "tmp", "blob"), make([]byte, blocks*u), now.Add(-age))
 		if err := os.Chtimes(dir, now.Add(-age), now.Add(-age)); err != nil {
 			t.Fatal(err)
 		}
 		return dir
 	}
-	oldest := mk("oldest", 5*time.Hour, 400)
-	older := mk("older", 4*time.Hour, 400)
-	newer := mk("newer", 3*time.Hour, 400)
-	live := mk("live", time.Minute, 4000) // alone above the cap, but live
+	oldest := mk("oldest", 5*time.Hour, 4)
+	older := mk("older", 4*time.Hour, 4)
+	newer := mk("newer", 3*time.Hour, 4)
+	live := mk("live", time.Minute, 40) // alone above the cap, but live
 	t.Cleanup(func() { _ = removeWritable(filepath.Join(base, "runs")) })
 
 	p := DefaultGC
-	p.RunMax = 1000
+	p.RunMax = int64(10 * u)
 	if err := GC(base, now, p); err != nil {
 		t.Fatal(err)
 	}
@@ -131,9 +132,9 @@ func TestGCBoundsTheSizeOfRunsAndSparesALiveRun(t *testing.T) {
 	}
 
 	// Within the cap nothing goes, and a zero cap disables the bound.
-	a := mk("a", 5*time.Hour, 300)
-	b := mk("b", 4*time.Hour, 300)
-	p.RunMax = 10000
+	a := mk("a", 5*time.Hour, 3)
+	b := mk("b", 4*time.Hour, 3)
+	p.RunMax = int64(100 * u)
 	if err := GC(base, now, p); err != nil || !exists(a) || !exists(b) {
 		t.Errorf("runs under the cap were evicted: %v", err)
 	}
@@ -146,7 +147,7 @@ func TestGCBoundsTheSizeOfRunsAndSparesALiveRun(t *testing.T) {
 	if err := removeWritable(live); err != nil {
 		t.Fatal(err)
 	}
-	p.RunMax = 400
+	p.RunMax = int64(4 * u)
 	if err := GC(base, now, p); err != nil {
 		t.Fatal(err)
 	}

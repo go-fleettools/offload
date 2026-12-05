@@ -76,13 +76,16 @@ failure) is reported as 75.
   `GOINSECURE`, `GOPRIVATE`, `GOVCS`, `GOMAXPROCS`, `GOCACHEPROG`, `GOEXE`,
   `DATABASE_URL`, `DSN`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`,
   `FTP_PROXY`. Proxies are refused because a proxy URL can embed credentials
-  (`user:pass@host`) that would then be sent to the host, and because it names
-  the workstation's network, not the host's. Lower-case names (`http_proxy`)
+  (userinfo before the host) that would then be sent to the host, and because
+  it names the workstation's network, not the host's. Any name containing
+  `PROXY` is refused, and so is any value, under any name, that is a URL with
+  userinfo. Your own proxy variables never reach `go` on the host: the agent
+  builds the run's environment from scratch. Lower-case names (`http_proxy`)
   are refused too: only upper case, digits and underscore are NAME-shaped.
   Prefixes: `LD_`, `DYLD_`, `SSH_`, `GH_`, `GITHUB_`, `GIT_`, `AWS_`, `AZURE_`,
   `GOOGLE_`, `OFFLOAD_`, `DOCKER_`, `KUBE`. Names containing `TOKEN`, `SECRET`,
   `PASSWORD`, `PASSWD`, `CREDENTIAL`, `PRIVATE`, `KEY`, `AUTH`, `COOKIE`,
-  `SESSION` or `NETRC`. The host runs with `GOTOOLCHAIN=local`, its own
+  `SESSION`, `NETRC` or `PROXY`. The host runs with `GOTOOLCHAIN=local`, its own
   module cache, and the checksum database on.
 - Text that comes from the remote side and that the client prints itself
   (host ssh errors, install output, agent messages, new fuzz corpus names) has
@@ -107,10 +110,14 @@ failure) is reported as 75.
   just starting). The mtime rule (a directory touched in the last hour is a
   live run) is only the fallback, for a directory with no lock file (a run of
   an older agent) or whose lock cannot be taken.
-- One run directory is capped too: the agent checks its size every 5 seconds,
-  and a run whose directory passes 4 GiB (half the `runs/` cap) is stopped
-  with exit status 76 and the message `the run directory grew past N bytes;
-  the run was stopped`.
+- One run directory is capped too, softly: the agent checks its size every 5
+  seconds, and a run whose directory passes 4 GiB (half the `runs/` cap) is
+  stopped with exit status 76 and the message `the run directory grew past N
+  bytes; the run was stopped`. A run can overshoot the cap by what it writes
+  between two checks (about 10 seconds with the walk itself). Sizes are disk
+  blocks, a hard-linked file counts once, and a tree of more than four million
+  entries counts as over any cap. After an agent crash, processes the run
+  started in their own process groups may survive it.
 - Installing the agent on the host by building it (`offload setup`, and the
   automatic install on the first command that finds no agent) takes the
   agent's `install.lock` (needs `flock(1)` on the host; the install is refused

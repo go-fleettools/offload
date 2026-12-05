@@ -325,11 +325,14 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
 		return o.refuse(wire.CodeProtocol, "run directory: %v", err)
 	}
-	defer removeWritable(runDir)
 	// The lock is what tells GC this run is alive (see runHeld); it lasts until
-	// the agent exits, and the kernel drops it if the agent dies.
+	// the agent exits, and the kernel drops it if the agent dies. It is released
+	// AFTER the directory is removed, so it covers the removal.
 	runLock := lockRun(runDir)
-	defer runLock.release()
+	defer func() {
+		_ = removeWritable(runDir)
+		runLock.release()
+	}()
 	// Fallback for a GC that cannot read the lock: it judges the directory by its
 	// mtime, which only changes when an entry is added; keep it fresh.
 	stopKeep := keepFresh(runDir, runKeepEvery)

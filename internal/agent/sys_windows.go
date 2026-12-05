@@ -22,4 +22,10 @@ func killGroup(int) error { return errUnsupported }
 
 func killedBy(*os.ProcessState) (int, string, bool) { return 0, "", false }
 
+func openLockFile(path string) (*os.File, error) { return os.OpenFile(path, os.O_RDWR, 0) }
+
 func flockNB(*os.File) error { return errUnsupported }
+
+type fileID struct{ dev, ino uint64 }
+
+func fileUsage(fi os.FileInfo) (int64, fileID, bool) { return fi.Size(), fileID{}, false }

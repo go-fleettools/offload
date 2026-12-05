@@ -16,12 +16,14 @@ func TestGCTrimsModuleAndFuzzCaches(t *testing.T) {
 	base := t.TempDir()
 	now := time.Now()
 	day := 24 * time.Hour
+	blk := diskBlock(t)
+	ten := make([]byte, blk) // one block: sizes are disk blocks
 	old, mid, fresh := now.Add(-100*day), now.Add(-2*time.Hour), now.Add(-time.Hour)
 
 	mod := filepath.Join(base, "gomod")
 	for name, at := range map[string]time.Time{"old": old, "mid": mid, "new": fresh} {
 		d := filepath.Join(mod, "example.com", name+"@v1.0.0") // GOMODCACHE is base/gomod itself
-		write(t, filepath.Join(d, "a.go"), []byte("0123456789"), at)
+		write(t, filepath.Join(d, "a.go"), ten, at)
 		if err := os.Chtimes(d, at, at); err != nil {
 			t.Fatal(err)
 		}
@@ -32,13 +34,13 @@ func TestGCTrimsModuleAndFuzzCaches(t *testing.T) {
 	}
 	write(t, filepath.Join(mod, "cache/download/example.com/old/@v/v1.zip"), []byte("zip"), old)
 	fz := filepath.Join(base, "gocache", "fuzz")
-	write(t, filepath.Join(fz, "p/FuzzA/old"), []byte("0123456789"), old)
-	write(t, filepath.Join(fz, "p/FuzzA/mid"), []byte("0123456789"), mid)
-	write(t, filepath.Join(fz, "p/FuzzA/new"), []byte("0123456789"), fresh)
+	write(t, filepath.Join(fz, "p/FuzzA/old"), ten, old)
+	write(t, filepath.Join(fz, "p/FuzzA/mid"), ten, mid)
+	write(t, filepath.Join(fz, "p/FuzzA/new"), ten, fresh)
 	write(t, filepath.Join(base, "gocache", "ab", "build-entry"), []byte("keep"), old) // the go command's own business
 
 	p := GCPolicy{ObjectAge: 1000 * day, ObjectMax: 1 << 40, RunAge: day,
-		ModAge: 60 * day, ModMax: 15, FuzzAge: 30 * day, FuzzMax: 15}
+		ModAge: 60 * day, ModMax: int64(blk) * 3 / 2, FuzzAge: 30 * day, FuzzMax: int64(blk) * 3 / 2}
 	if err := GC(base, now, p); err != nil {
 		t.Fatal(err)
 	}
@@ -192,8 +194,8 @@ func TestModUnitsAreModuleTreesAndCacheFiles(t *testing.T) {
 		t.Errorf("units = %v, want %v", got, want)
 	}
 	for _, u := range modUnits(root) {
-		if filepath.Base(u.path) == "n@v2.0.0" && u.size != 2 {
-			t.Errorf("tree size = %d, want 2", u.size)
+		if filepath.Base(u.path) == "n@v2.0.0" && u.size != int64(diskBlock(t)) {
+			t.Errorf("tree size = %d, want one block", u.size)
 		}
 	}
 }
@@ -272,4 +274,19 @@ func TestDefaultGCBoundsTheCaches(t *testing.T) {
 		d.ModMax <= 0 || d.FuzzMax <= 0 || d.ModAge <= 0 || d.FuzzAge <= 0 {
 		t.Errorf("the agent's policy leaves a cache unbounded: %+v", d)
 	}
+}
+
+// diskBlock is what a one-byte file costs on this file system (treeSize counts
+// allocated blocks): the unit the size-cap tests are written in.
+func diskBlock(t *testing.T) int {
+	t.Helper()
+	d := t.TempDir()
+	if err := os.WriteFile(filepath.Join(d, "f"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n, _ := treeSize(d)
+	if n <= 0 {
+		t.Fatal("a one-byte file occupies no block")
+	}
+	return int(n)
 }

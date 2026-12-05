@@ -87,3 +87,46 @@ func TestInstallLockTimeoutIsAnExplicitFailure(t *testing.T) {
 		t.Errorf("no explicit message on stderr: %q", se)
 	}
 }
+
+// A symlink or a FIFO left as install.lock is unlinked and replaced by a regular
+// file; the link target is neither written nor chmod'ed.
+func TestInstallLockReplacesANonRegularLockFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	for _, kind := range []string{"symlink", "fifo"} {
+		bin := t.TempDir()
+		if err := os.WriteFile(filepath.Join(bin, "flock"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		b := filepath.Join(t.TempDir(), "offload")
+		l := filepath.Join(b, "locks")
+		if err := os.MkdirAll(l, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(t.TempDir(), "victim")
+		if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		lf := filepath.Join(l, "install.lock")
+		if kind == "symlink" {
+			if err := os.Symlink(target, lf); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := mkfifo(lf); err != nil {
+			t.Skipf("no fifo: %v", err)
+		}
+		cmd := exec.Command("sh", "-c", "B="+b+"; "+installLock+"true")
+		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v: %s", kind, err, out)
+		}
+		fi, err := os.Lstat(lf)
+		if err != nil || !fi.Mode().IsRegular() {
+			t.Errorf("%s: install.lock is %v (%v), want a regular file", kind, fi, err)
+		}
+		if ti, err := os.Stat(target); err != nil || ti.Mode().Perm() != 0o644 || ti.Size() != 4 {
+			t.Errorf("%s: the link target was touched: %v %v", kind, ti, err)
+		}
+	}
+}

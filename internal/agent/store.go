@@ -100,7 +100,9 @@ const DefaultRunMax int64 = 8 << 30
 // DefaultRunDirMax is the byte cap on ONE live run directory: a run that grows
 // past it is stopped (exit 76), the way --max-output-mb stops one that prints
 // too much. Half of DefaultRunMax, so one runaway run cannot by itself exceed
-// the cap that GC enforces on all of runs/.
+// the cap that GC enforces on all of runs/. It is a soft cap: the directory is
+// polled every 5 s, so a run can overshoot it by what it writes in that time
+// (about 10 s with the walk itself).
 const DefaultRunDirMax = DefaultRunMax / 2
 
 // runHeld reports whether the run directory dir belongs to a live run. If it
@@ -119,8 +121,12 @@ var takeRunLock = lockBlocking
 
 func runHeld(dir string, mod, now time.Time) (held bool, release func()) {
 	nop := func() {}
-	f, err := os.OpenFile(filepath.Join(dir, runLockName), os.O_RDWR, 0)
+	f, err := openLockFile(filepath.Join(dir, runLockName))
 	if err != nil {
+		return now.Sub(mod) <= runLive, nop
+	}
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		f.Close() // a planted FIFO or device is not a lock: mtime rule
 		return now.Sub(mod) <= runLive, nop
 	}
 	if err := tryFlock(f); err != nil {
@@ -140,9 +146,15 @@ func runHeld(dir string, mod, now time.Time) (held bool, release func()) {
 // lockRun takes the lock of a run directory just created; a GC probing the
 // directory at that instant holds it only briefly, so it retries.
 func lockRun(dir string) *lock {
-	k, err := takeRunLock(filepath.Join(dir, runLockName), 5*time.Second)
+	path := filepath.Join(dir, runLockName)
+	k, err := takeRunLock(path, 5*time.Second)
 	if err != nil {
-		return nil // no flock here (or an unreadable file): the mtime fallback applies
+		// Taking the lock created the file; left behind unlocked it would make
+		// runHeld judge the run by the lock (free, older than the grace) and
+		// evict a live run. Remove it so the mtime fallback really applies.
+		k.release()
+		_ = os.Remove(path)
+		return nil
 	}
 	return k
 }

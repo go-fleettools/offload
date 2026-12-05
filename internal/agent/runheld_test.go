@@ -3,6 +3,7 @@ package agent
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -29,14 +30,41 @@ func TestRunHeldWithoutLockFileNeverTriesTheLock(t *testing.T) {
 
 	now := time.Now()
 	dir := t.TempDir()
-	if held, release := runHeld(dir, now.Add(-24*time.Hour), now); held {
+	if held, _ := runHeld(dir, now.Add(-24*time.Hour), now); held {
 		t.Fatal("an old directory with no lock file must not count as live")
-		release()
 	}
 	if held, _ := runHeld(dir, now, now); !held {
 		t.Fatal("a recently touched directory with no lock file must count as live")
 	}
 	if calls != 0 {
 		t.Fatalf("flock was attempted %d times on a missing lock file", calls)
+	}
+}
+
+// When taking the lock fails after the file was created, the file is removed,
+// so runHeld falls back to the mtime rule and a live run is not evicted.
+func TestLockRunFailureLeavesNoLockFileAndRunStaysHeld(t *testing.T) {
+	old := takeRunLock
+	defer func() { takeRunLock = old }()
+	takeRunLock = func(path string, _ time.Duration) (*lock, error) {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return nil, errors.New("gave up")
+	}
+	dir := t.TempDir()
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(dir), past, past); err != nil {
+		t.Fatal(err)
+	}
+	if k := lockRun(dir); k != nil {
+		t.Fatal("lockRun returned a lock")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, runLockName)); !os.IsNotExist(err) {
+		t.Fatalf("lock file left behind: %v", err)
+	}
+	now := time.Now()
+	if held, _ := runHeld(dir, now, now); !held {
+		t.Fatal("a freshly touched run was judged dead")
 	}
 }
