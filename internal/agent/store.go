@@ -136,11 +136,15 @@ func lockOrRemove(path string, limit time.Duration) (*lock, error) {
 	return k, err
 }
 
+// openLock is openLockFile; tests substitute one that fails after returning a
+// usable file.
+var openLock = openLockFile
+
 // openRegularLock opens a lock file without following a symlink or blocking
 // on a FIFO, and returns nil unless it is a regular file: a planted FIFO or
 // device is not a lock.
 func openRegularLock(path string) *os.File {
-	f, err := openLockFile(path)
+	f, err := openLock(path)
 	if err != nil {
 		return nil
 	}
