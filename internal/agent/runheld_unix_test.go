@@ -43,6 +43,29 @@ func TestRunHeldIgnoresPlantedLockFile(t *testing.T) {
 	}
 }
 
+// A failed open is a refusal even if the call also handed back a file: the
+// mtime rule decides, the file is not locked.
+func TestRunHeldOpenErrorWinsOverTheFile(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, runLockName)
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := os.Chtimes(p, now.Add(-time.Hour), now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	oldOpen := openLock
+	openLock = func(path string) (*os.File, error) {
+		f, _ := os.OpenFile(path, os.O_RDWR, 0)
+		return f, os.ErrPermission
+	}
+	defer func() { openLock = oldOpen }()
+	if h, _ := runHeld(dir, now, now); !h {
+		t.Fatal("a fresh directory whose lock could not be opened was judged free")
+	}
+}
+
 type noSysInfo struct{ os.FileInfo }
 
 func (noSysInfo) Size() int64 { return 77 }
