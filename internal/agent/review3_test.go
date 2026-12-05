@@ -139,6 +139,23 @@ func TestTreeSizeIsTheSameWhateverTheBatch(t *testing.T) {
 	}
 }
 
+// A listing that answers an empty batch with no error forever is refused, not
+// read forever; a listing that ends in io.EOF is the normal end.
+func TestWalkDirRefusesAListingThatNeverEnds(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "f"), []byte("x"), time.Now())
+	old := listBatch
+	defer func() { listBatch = old }()
+	listBatch = func(*os.File, int) ([]os.DirEntry, error) { return nil, nil }
+	if walkDir(dir, 0, func(os.FileInfo) error { return nil }) {
+		t.Error("an endless empty listing was accepted")
+	}
+	listBatch = old
+	if !walkDir(dir, 0, func(os.FileInfo) error { return nil }) {
+		t.Error("a normal listing was refused")
+	}
+}
+
 func TestTreeSizeBounds(t *testing.T) {
 	dir := t.TempDir()
 	for i := 0; i < 10; i++ {
