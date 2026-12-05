@@ -87,7 +87,7 @@ func hasUserinfo(value string) bool {
 		}
 		// Only user:password@ is a credential; ssh://git@host names a user.
 		if strings.Contains(rest[:end], "@") {
-			if at := strings.LastIndex(rest[:end], "@"); strings.Contains(rest[:at], ":") {
+			if at := strings.LastIndex(rest[:end], "@"); at >= 0 && strings.Contains(rest[:at], ":") {
 				return true
 			}
 		}
