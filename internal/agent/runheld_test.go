@@ -44,9 +44,9 @@ func TestRunHeldWithoutLockFileNeverTriesTheLock(t *testing.T) {
 // When taking the lock fails after the file was created, the file is removed,
 // so runHeld falls back to the mtime rule and a live run is not evicted.
 func TestLockRunFailureLeavesNoLockFileAndRunStaysHeld(t *testing.T) {
-	old := takeRunLock
-	defer func() { takeRunLock = old }()
-	takeRunLock = func(path string, _ time.Duration) (*lock, error) {
+	old := blockingLock
+	defer func() { blockingLock = old }()
+	blockingLock = func(path string, _ time.Duration) (*lock, error) {
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
