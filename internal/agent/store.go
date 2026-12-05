@@ -136,17 +136,26 @@ func lockOrRemove(path string, limit time.Duration) (*lock, error) {
 	return k, err
 }
 
+// openRegularLock opens a lock file without following a symlink or blocking
+// on a FIFO, and returns nil unless it is a regular file: a planted FIFO or
+// device is not a lock.
+func openRegularLock(path string) *os.File {
+	f, err := openLockFile(path)
+	if err != nil {
+		return nil
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil
+	}
+	return f
+}
+
 func runHeld(dir string, mod, now time.Time) (held bool, release func()) {
 	nop := func() {}
-	f, err := openLockFile(filepath.Join(dir, runLockName))
-	var fi os.FileInfo
-	if err == nil {
-		fi, err = f.Stat()
-	}
-	if err != nil || !fi.Mode().IsRegular() {
-		if f != nil {
-			f.Close() // a planted FIFO or device is not a lock either
-		}
+	f := openRegularLock(filepath.Join(dir, runLockName))
+	if f == nil {
 		return now.Sub(mod) <= runLive, nop
 	}
 	if err := tryFlock(f); err != nil {
