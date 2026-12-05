@@ -15,12 +15,15 @@ import (
 
 var osExit = os.Exit
 
+// newRoot builds the command tree; tests replace it to reach the exit paths.
+var newRoot = cli.RootCmd
+
 func main() { osExit(run(os.Args[1:])) }
 
 func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cmd := cli.RootCmd()
+	cmd := newRoot()
 	cmd.SetArgs(args)
 	err := cmd.ExecuteContext(ctx)
 	if err == nil {

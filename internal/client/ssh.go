@@ -203,9 +203,16 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 // held). Taking the same flock here means a trim never runs under an install,
 // and an install waits (at most ten minutes) for a trim that already started.
 // A host without flock(1) refuses the install rather than running unlocked.
-const installLock = `L="$B/locks"; mkdir -p "$L"; ` +
+// A wait that expires is an error too: the script says so on stderr (which the
+// client prints) and exits 1, it never goes on to install unlocked or fails
+// silently. The directory and the lock file are created in a subshell under
+// umask 077 (0700 and 0600, and chmod'ed so a pre-existing wider mode is
+// narrowed); the umask of the rest of the script is the host's.
+const installLock = `L="$B/locks"; ` +
+	`( umask 077; mkdir -p "$L"; chmod 700 "$L"; : >> "$L/install.lock"; chmod 600 "$L/install.lock" ); ` +
 	`command -v flock >/dev/null || { echo "flock(1) is needed on the host to install the agent" >&2; exit 1; }; ` +
-	`exec 9>>"$L/install.lock"; flock -w 600 9; `
+	`exec 9>>"$L/install.lock"; ` +
+	`flock -w 600 9 || { echo "could not take the agent's install lock ($L/install.lock) within 600 seconds: another install or a cache trim holds it; try again" >&2; exit 1; }; `
 
 // uploadScript is the remote script that stores stdin as the agent binary. The
 // temporary name is unique per install (two concurrent installs of one agent

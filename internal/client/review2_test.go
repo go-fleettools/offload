@@ -69,7 +69,7 @@ func TestSSHInstallTakesTheInstallLockBeforeGo(t *testing.T) {
 	}
 	b, _ := os.ReadFile(argv)
 	got := string(b)
-	lock := strings.Index(got, `/install.lock"; flock -w 600 9;`)
+	lock := strings.Index(got, `/install.lock"; flock -w 600 9 ||`)
 	goRun := strings.Index(got, `/bin/go" install`)
 	if lock < 0 || goRun < 0 || lock > goRun {
 		t.Errorf("install.lock is not taken before go install (lock at %d, go at %d) in\n%s", lock, goRun, got)
