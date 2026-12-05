@@ -113,7 +113,19 @@ func TestTreeSizeIsTheSameWhateverTheBatch(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		write(t, filepath.Join(dir, "d", string(rune('a'+i%26))+string(rune('a'+i/26))), make([]byte, 5000), time.Now())
 	}
-	want, _ := treeSize(dir)
+	// A walk that never ends fails here instead of hanging the suite.
+	within := func() int64 {
+		c := make(chan int64, 1)
+		go func() { n, _ := treeSize(dir); c <- n }()
+		select {
+		case n := <-c:
+			return n
+		case <-time.After(15 * time.Second):
+			t.Fatal("treeSize did not return")
+			return 0
+		}
+	}
+	want := within()
 	if want == 0 {
 		t.Fatal("empty size")
 	}
@@ -121,7 +133,7 @@ func TestTreeSizeIsTheSameWhateverTheBatch(t *testing.T) {
 	defer func() { treeBatch = old }()
 	for _, n := range []int{1, 3, 1000} {
 		treeBatch = n
-		if got, _ := treeSize(dir); got != want {
+		if got := within(); got != want {
 			t.Errorf("batch %d: %d, want %d", n, got, want)
 		}
 	}

@@ -3,8 +3,10 @@
 package agent
 
 import (
+	"math"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -75,7 +77,53 @@ func (noSysInfo) Sys() any    { return nil }
 
 // Without a stat structure the apparent size is the only figure there is.
 func TestFileUsageFallsBackToTheSize(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("fileUsage without a stat structure panicked: %v", r)
+		}
+	}()
 	if n, _, linked := fileUsage(noSysInfo{}); n != 77 || linked {
 		t.Fatalf("fileUsage = %d linked=%v, want 77 unlinked", n, linked)
+	}
+}
+
+type statInfo struct {
+	os.FileInfo
+	st *syscall.Stat_t
+}
+
+func (s statInfo) Sys() any { return s.st }
+
+// st_blocks * 512 must not wrap: a hostile or corrupt count saturates.
+func TestFileUsageClampsHugeBlockCounts(t *testing.T) {
+	st := &syscall.Stat_t{}
+	st.Blocks = math.MaxInt64
+	n, _, _ := fileUsage(statInfo{noSysInfo{}, st})
+	if n <= 0 || n < math.MaxInt64/2 {
+		t.Fatalf("fileUsage = %d for a maximal block count", n)
+	}
+	st.Blocks = 8
+	if n, _, _ := fileUsage(statInfo{noSysInfo{}, st}); n != 4096 {
+		t.Fatalf("fileUsage = %d for 8 blocks, want 4096", n)
+	}
+}
+
+// A directory that cannot be opened cannot be measured: the tree counts as over
+// any cap.
+func TestTreeSizeCountsAnUnreadableDirectoryAsOver(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every directory")
+	}
+	dir := t.TempDir()
+	hidden := filepath.Join(dir, "hidden")
+	if err := os.Mkdir(hidden, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hidden, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(hidden, 0o700)
+	if n, _ := treeSize(dir); n != math.MaxInt64 {
+		t.Fatalf("treeSize = %d, want the maximum", n)
 	}
 }
