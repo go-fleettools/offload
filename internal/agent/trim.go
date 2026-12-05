@@ -90,9 +90,10 @@ var maxTreeEntries = 1 << 22
 func treeSize(root string) (size int64, mod time.Time) {
 	seen := map[fileID]bool{}
 	entries := 0
-	visit := func(fi os.FileInfo) bool {
+	visit := func(fi os.FileInfo) error {
 		if entries++; entries > maxTreeEntries {
-			return false
+			size = math.MaxInt64
+			return fs.SkipAll
 		}
 		n, id, linked := fileUsage(fi)
 		if linked && !fi.IsDir() { // a directory's link count is its subdirectories
@@ -105,10 +106,10 @@ func treeSize(root string) (size int64, mod time.Time) {
 		if fi.ModTime().After(mod) {
 			mod = fi.ModTime()
 		}
-		return true
+		return nil
 	}
 	if fi, err := os.Lstat(root); err == nil {
-		if !visit(fi) || (fi.IsDir() && !walkDir(root, 0, visit)) {
+		if visit(fi) != nil || (fi.IsDir() && !walkDir(root, 0, visit)) {
 			size = math.MaxInt64
 		}
 	}
@@ -139,7 +140,7 @@ var (
 // walkDir calls visit on every entry under dir (not dir itself), in listing
 // batches. It returns false when visit does, or when the tree is deeper than
 // maxTreeDepth. Symbolic links are visited, not followed.
-func walkDir(dir string, depth int, visit func(os.FileInfo) bool) bool {
+func walkDir(dir string, depth int, visit func(os.FileInfo) error) bool {
 	if depth >= maxTreeDepth {
 		return false
 	}
@@ -155,7 +156,7 @@ func walkDir(dir string, depth int, visit func(os.FileInfo) bool) bool {
 			if ierr != nil {
 				continue
 			}
-			if !visit(fi) {
+			if visit(fi) != nil {
 				return false
 			}
 			if fi.IsDir() && !walkDir(filepath.Join(dir, e.Name()), depth+1, visit) {

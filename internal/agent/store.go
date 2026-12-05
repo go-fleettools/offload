@@ -149,9 +149,13 @@ func openRegularLock(path string) *os.File {
 		return nil
 	}
 	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil
+	}
 	// A second hard link means the file is shared with another path (a link
 	// planted to a file the agent should not hold open for writing).
-	if _, _, linked := fileUsage(fi); err != nil || !fi.Mode().IsRegular() || linked {
+	if _, _, linked := fileUsage(fi); linked {
 		f.Close()
 		return nil
 	}
