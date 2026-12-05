@@ -6,7 +6,7 @@ free. The run happens there and so does the build: nothing falls back to
 running locally.
 
 ```
-GOBIN=~/.local/bin go install github.com/go-fleettools/offload/cmd/offload@v0.2.0
+GOBIN=~/.local/bin go install github.com/go-fleettools/offload/cmd/offload@v0.2.2
 offload setup            # installs the matching agent on the host (needs ~/sdk/go<ver> there)
 offload status           # cores, load, what is running
 ```
@@ -52,7 +52,9 @@ and starts `go` under `taskset` on exactly those CPUs. When the host is over
 
 `go`'s own status, or: 64 usage, 71 host unreachable, 72 host over its load
 threshold or without idle cores, 73 all slots taken, 74 request refused, 75
-protocol error, 76 output limit, 77 agent install failed.
+protocol error, 76 output or run-directory limit, 77 agent install failed.
+A `go` status outside 1..255 (the remote agent chooses it, and 0 would hide a
+failure) is reported as 75.
 
 ## Security model
 
@@ -72,7 +74,11 @@ protocol error, 76 output limit, 77 agent install failed.
   `GOROOT`, `GOPATH`, `GOCACHE`, `GOMODCACHE`, `GOENV`, `GOFLAGS`, `GOTOOLCHAIN`,
   `GOWORK`, `GOPROXY`, `GONOPROXY`, `GOSUMDB`, `GONOSUMDB`, `GONOSUMCHECK`,
   `GOINSECURE`, `GOPRIVATE`, `GOVCS`, `GOMAXPROCS`, `GOCACHEPROG`, `GOEXE`,
-  `DATABASE_URL`, `DSN`.
+  `DATABASE_URL`, `DSN`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`,
+  `FTP_PROXY`. Proxies are refused because a proxy URL can embed credentials
+  (`user:pass@host`) that would then be sent to the host, and because it names
+  the workstation's network, not the host's. Lower-case names (`http_proxy`)
+  are refused too: only upper case, digits and underscore are NAME-shaped.
   Prefixes: `LD_`, `DYLD_`, `SSH_`, `GH_`, `GITHUB_`, `GIT_`, `AWS_`, `AZURE_`,
   `GOOGLE_`, `OFFLOAD_`, `DOCKER_`, `KUBE`. Names containing `TOKEN`, `SECRET`,
   `PASSWORD`, `PASSWD`, `CREDENTIAL`, `PRIVATE`, `KEY`, `AUTH`, `COOKIE`,
@@ -85,28 +91,48 @@ protocol error, 76 output limit, 77 agent install failed.
   (U+007F) and the C1 control characters (U+0080 to U+009F). Nothing else is
   filtered: the text that followed an ESC (for example `[31m`) stays visible
   as plain characters, and bidirectional or invisible format characters pass.
-  Newline and tab stay.
+  Invalid UTF-8 bytes become U+FFFD. Newline and tab stay.
   The remote command's own stdout and stderr frames are passed through raw by
   design, like `ssh -T`: a hostile agent can therefore write any bytes to your
   terminal through them, so only use hosts you trust.
 - Each run lives in its own directory under `~/.cache/offload`, removed at the
-  end. A garbage collector, run when an agent starts, removes run directories
-  older than 24 hours and unused blobs, and caps `runs/` at 8 GiB by evicting
-  the oldest finished run directories first. A directory touched in the last
-  hour is treated as a live run and is never evicted, so the cap can be
-  exceeded while runs are live; growth inside one live run is not capped (it is
-  that command's own output).
-- `offload setup` building the agent on the host takes the agent's
-  `install.lock` (needs `flock(1)` on the host); the cache trim skips while it
-  is held, so it never cuts the module cache under an install.
+  end. A garbage collector, run when an agent starts but at most once an hour
+  (`gc.stamp`), removes run directories older than 24 hours and unused blobs,
+  and caps `runs/` at 8 GiB by evicting the oldest finished run directories
+  first.
+- Every run holds an exclusive lock on `.run.lock` in its directory for its
+  whole life. The collector never evicts a run whose lock is held, however old
+  or quiet its directory is, so the cap can be exceeded while runs are live.
+  A free lock file younger than one minute also counts as live (a run that is
+  just starting). The mtime rule (a directory touched in the last hour is a
+  live run) is only the fallback, for a directory with no lock file (a run of
+  an older agent) or whose lock cannot be taken.
+- One run directory is capped too: the agent checks its size every 5 seconds,
+  and a run whose directory passes 4 GiB (half the `runs/` cap) is stopped
+  with exit status 76 and the message `the run directory grew past N bytes;
+  the run was stopped`.
+- Installing the agent on the host by building it (`offload setup`, and the
+  automatic install on the first command that finds no agent) takes the
+  agent's `install.lock` (needs `flock(1)` on the host; the install is refused
+  without it). It waits at most 600 seconds; if the lock is still held the
+  script prints `could not take the agent's install lock` and exits 1, never
+  installing unlocked. The cache trim skips silently while the lock is held
+  and tries again at the next collection (at most an hour later), so it never
+  cuts the module cache under an install. Uploading a binary with
+  `--agent-binary` does not use the lock. The lock directory is mode 0700 and
+  the file 0600 whatever the host's umask.
 
-## Behaviour notes (v0.2.0)
+## Behaviour notes (v0.2.2)
 
 `build -o FILE` refuses to overwrite an existing file that is not executable.
 `fuzz` skips corpus inputs that already exist locally and prints only the new
 ones.
 
-## Limits of v0.2.0
+## Limits of v0.2.2
+
+A development build (a version that is not a clean tag, such as `(devel)` or
+`+dirty`) refuses every command, not only the install, unless `--agent-binary`
+is given: install a tagged release instead.
 
 No `go.work`, no `replace` to a path outside the repository, no symlinks, no
 `-coverprofile` or absolute local paths in arguments, no ssh connection

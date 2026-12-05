@@ -169,6 +169,7 @@ func TestCheckEnvRefusesAuthCookieSessionNames(t *testing.T) {
 	for _, n := range []string{
 		"GOAUTH", "AUTHORIZATION", "OAUTH_TOKEN_X", "MY_AUTH", "COOKIE", "SESSION_ID", "XDG_SESSION_ID",
 		"CURL_COOKIE_JAR", "NETRC", "MY_NETRC", "DATABASE_URL", "DSN", "DOCKER_HOST", "KUBECONFIG", "KUBE_CONTEXT",
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY", "http_proxy", "https_proxy", "no_proxy",
 	} {
 		if err := CheckEnv(n, "v"); err == nil {
 			t.Errorf("%s was accepted", n)

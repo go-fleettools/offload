@@ -19,6 +19,10 @@ var deniedEnv = map[string]bool{
 	"GONOSUMCHECK": true, "GOINSECURE": true, "GOPRIVATE": true, "GOVCS": true,
 	"GOMAXPROCS": true, "GOCACHEPROG": true, "GOEXE": true,
 	"DATABASE_URL": true, "DSN": true,
+	// A proxy URL may embed credentials (http://user:pass@host) and names the
+	// LOCAL network; the host has its own. Lowercase spellings never pass
+	// envName.
+	"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true, "FTP_PROXY": true,
 }
 
 var deniedPrefix = []string{"LD_", "DYLD_", "SSH_", "GH_", "GITHUB_", "GIT_", "AWS_", "AZURE_", "GOOGLE_", "OFFLOAD_", "DOCKER_", "KUBE"}
