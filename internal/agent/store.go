@@ -149,7 +149,9 @@ func openRegularLock(path string) *os.File {
 		return nil
 	}
 	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
+	// A second hard link means the file is shared with another path (a link
+	// planted to a file the agent should not hold open for writing).
+	if _, _, linked := fileUsage(fi); err != nil || !fi.Mode().IsRegular() || linked {
 		f.Close()
 		return nil
 	}
@@ -300,7 +302,7 @@ func GC(base string, now time.Time, p GCPolicy) error {
 			// A live run is never removed, however old its directory: its
 			// lock is the proof, not the mtime.
 			if held, release := runHeld(path, fi.ModTime(), now); !held {
-				note(removeWritable(path))
+				note(removeTree(path))
 				release()
 				continue
 			}
@@ -317,7 +319,7 @@ func GC(base string, now time.Time, p GCPolicy) error {
 	// cost of one of them.
 	var runTotal int64
 	for _, r := range kept {
-		runTotal += r.size
+		runTotal = addSat(runTotal, r.size)
 	}
 	if runTotal > p.RunMax {
 		sort.Slice(kept, func(i, j int) bool { return kept[i].mod.Before(kept[j].mod) })
@@ -329,7 +331,7 @@ func GC(base string, now time.Time, p GCPolicy) error {
 			if held {
 				continue
 			}
-			err := removeWritable(r.path)
+			err := removeTree(r.path)
 			release()
 			if err != nil {
 				note(err)
@@ -363,7 +365,7 @@ func GC(base string, now time.Time, p GCPolicy) error {
 				note(os.Remove(path))
 			} else {
 				objs = append(objs, obj{path, fi.ModTime(), fi.Size()})
-				total += fi.Size()
+				total = addSat(total, fi.Size())
 			}
 		}
 		return nil

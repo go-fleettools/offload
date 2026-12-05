@@ -330,7 +330,7 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 	// AFTER the directory is removed, so it covers the removal.
 	runLock := lockRun(runDir)
 	defer func() {
-		_ = removeWritable(runDir)
+		_ = removeTree(runDir)
 		runLock.release()
 	}()
 	// Fallback for a GC that cannot read the lock: it judges the directory by its
@@ -609,7 +609,7 @@ func sendArtifacts(o *out, h *wire.Hello, tr, outDir string) error {
 		if err != nil || !fi.Mode().IsRegular() {
 			continue
 		}
-		total += fi.Size()
+		total = addSat(total, fi.Size())
 		if total > maxArtifact {
 			return fmt.Errorf("results exceed %d bytes", int64(maxArtifact))
 		}

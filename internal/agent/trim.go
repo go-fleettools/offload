@@ -38,13 +38,13 @@ func trimUnits(units []cacheUnit, now time.Time, maxAge time.Duration, maxBytes 
 	kept := units[:0:0]
 	for _, u := range units {
 		if maxAge > 0 && now.Sub(u.mod) > maxAge {
-			if err := removeWritable(u.path); err != nil && first == nil {
+			if err := removeTree(u.path); err != nil && first == nil {
 				first = err
 			}
 			continue
 		}
 		kept = append(kept, u)
-		total += u.size
+		total = addSat(total, u.size)
 	}
 	if maxBytes <= 0 || total <= maxBytes {
 		return first
@@ -54,7 +54,7 @@ func trimUnits(units []cacheUnit, now time.Time, maxAge time.Duration, maxBytes 
 		if total <= maxBytes {
 			break
 		}
-		if err := removeWritable(u.path); err != nil {
+		if err := removeTree(u.path); err != nil {
 			if first == nil {
 				first = err
 			}
@@ -64,6 +64,9 @@ func trimUnits(units []cacheUnit, now time.Time, maxAge time.Duration, maxBytes 
 	}
 	return first
 }
+
+// removeTree is removeWritable; tests substitute one that fails or watches.
+var removeTree = removeWritable
 
 // removeWritable removes a tree whose directories may be read-only (the module
 // cache is created 0555).
@@ -87,36 +90,82 @@ var maxTreeEntries = 1 << 22
 func treeSize(root string) (size int64, mod time.Time) {
 	seen := map[fileID]bool{}
 	entries := 0
-	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
+	visit := func(fi os.FileInfo) bool {
 		if entries++; entries > maxTreeEntries {
+			return false
+		}
+		n, id, linked := fileUsage(fi)
+		if linked && !fi.IsDir() { // a directory's link count is its subdirectories
+			if seen[id] {
+				n = 0
+			}
+			seen[id] = true
+		}
+		size = addSat(size, n)
+		if fi.ModTime().After(mod) {
+			mod = fi.ModTime()
+		}
+		return true
+	}
+	if fi, err := os.Lstat(root); err == nil {
+		if !visit(fi) || (fi.IsDir() && !walkDir(root, 0, visit)) {
 			size = math.MaxInt64
-			return fs.SkipAll
 		}
-		if fi, err := d.Info(); err == nil {
-			if !d.IsDir() {
-				n, id, linked := fileUsage(fi)
-				if linked {
-					if seen[id] {
-						n = 0
-					}
-					seen[id] = true
-				}
-				if n > math.MaxInt64-size {
-					size = math.MaxInt64
-				} else {
-					size += n
-				}
-			}
-			if fi.ModTime().After(mod) {
-				mod = fi.ModTime()
-			}
-		}
-		return nil
-	})
+	}
 	return size, mod
+}
+
+// addSat is the only way a size is added to a running total: it saturates at
+// math.MaxInt64 instead of wrapping negative, which would read as "under the
+// cap". TestSizesAreSummedWithAddSat fails on any other `+=` over a size.
+func addSat(a, b int64) int64 {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// treeBatch and maxTreeDepth bound what one directory costs the walk: its
+// listing is read treeBatch entries at a time (a directory of millions of
+// files never sits in memory whole) and one descriptor is held per level.
+var (
+	treeBatch    = 256
+	maxTreeDepth = 128
+)
+
+// walkDir calls visit on every entry under dir (not dir itself), in listing
+// batches. It returns false when visit does, or when the tree is deeper than
+// maxTreeDepth. Symbolic links are visited, not followed.
+func walkDir(dir string, depth int, visit func(os.FileInfo) bool) bool {
+	if depth >= maxTreeDepth {
+		return false
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	for {
+		ents, err := f.ReadDir(treeBatch)
+		for _, e := range ents {
+			fi, ierr := e.Info()
+			if ierr != nil {
+				continue
+			}
+			if !visit(fi) {
+				return false
+			}
+			if fi.IsDir() && !walkDir(filepath.Join(dir, e.Name()), depth+1, visit) {
+				return false
+			}
+		}
+		if err != nil { // io.EOF, or a read error: what was listed counts
+			return true
+		}
+	}
 }
 
 // fileUnits lists every regular file under root.

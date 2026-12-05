@@ -173,12 +173,12 @@ func TestCheckEnvRefusesProxyNamesAndUserinfoValues(t *testing.T) {
 		}
 	}
 	scheme := "https" + "://"
-	for _, v := range []string{scheme + "u:p@host/x", scheme + "tok@host", "a " + scheme + "u@h?q=1"} {
+	for _, v := range []string{scheme + "u:p@host/x", "a " + scheme + "u:p@h?q=1"} {
 		if err := CheckEnv("MIRROR_URL", v); err == nil {
 			t.Errorf("value %q was accepted", v)
 		}
 	}
-	for _, v := range []string{scheme + "host/path@x", scheme + "host?mail=a@b", "plain@text", scheme + "host:80"} {
+	for _, v := range []string{scheme + "host/path@x", scheme + "host?mail=a@b", "plain@text", scheme + "host:80", scheme + "tok@host", "ssh://git@host", scheme + "u@h?q=1"} {
 		if err := CheckEnv("MIRROR_URL", v); err != nil {
 			t.Errorf("value %q refused: %v", v, err)
 		}

@@ -72,8 +72,8 @@ func CheckEnv(name, value string) error {
 	return nil
 }
 
-// hasUserinfo reports whether value contains a scheme://user@host authority,
-// whatever the variable is called.
+// hasUserinfo reports whether value contains a scheme://user:password@host
+// authority, whatever the variable is called.
 func hasUserinfo(value string) bool {
 	for rest := value; ; {
 		i := strings.Index(rest, "://")
@@ -85,7 +85,8 @@ func hasUserinfo(value string) bool {
 		if end < 0 {
 			end = len(rest)
 		}
-		if strings.Contains(rest[:end], "@") {
+		// Only user:password@ is a credential; ssh://git@host names a user.
+		if at := strings.LastIndex(rest[:end], "@"); at >= 0 && strings.Contains(rest[:at], ":") {
 			return true
 		}
 	}
