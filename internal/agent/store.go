@@ -78,12 +78,74 @@ func (s store) touch(hash string) {
 const runKeepEvery = 30 * time.Minute
 
 // runLive is how recently a run directory must have been touched for GC to
-// treat it as a live run: two refresh periods, so one missed tick is tolerated.
+// treat it as a live run when it has no lock file: two refresh periods, so one
+// missed tick is tolerated.
 const runLive = 2 * runKeepEvery
+
+// runLockName is the file every run holds an exclusive flock on for its whole
+// life, inside its run directory. GC takes it without blocking: a held lock is
+// a live run, however old or quiet its directory looks; a free one is a run
+// that ended or crashed (the kernel drops the lock with the process).
+const runLockName = ".run.lock"
+
+// runLockGrace covers the instant between a run creating its lock file and
+// locking it, during which GC could take the lock first: a free lock file
+// younger than this is treated as live.
+const runLockGrace = time.Minute
 
 // DefaultRunMax is the byte cap on runs/ that GC enforces on finished (or
 // crashed) run directories.
 const DefaultRunMax int64 = 8 << 30
+
+// DefaultRunDirMax is the byte cap on ONE live run directory: a run that grows
+// past it is stopped (exit 76), the way --max-output-mb stops one that prints
+// too much. Half of DefaultRunMax, so one runaway run cannot by itself exceed
+// the cap that GC enforces on all of runs/.
+const DefaultRunDirMax = DefaultRunMax / 2
+
+// runHeld reports whether the run directory dir belongs to a live run. If it
+// does not, release must be called when the caller is done with the directory:
+// until then the lock is held, so a run cannot start using it meanwhile.
+//
+// The lock is the authority. The mtime rule (touched within runLive) is only
+// the fallback for a directory with no lock file, or one whose lock cannot be
+// taken: a run directory is created a moment before its lock file, and a run
+// of an agent older than v0.2.2 holds none (keepFresh still refreshes the
+// mtime for those).
+var tryFlock = flockNB
+
+// takeRunLock is lockBlocking; tests substitute a failing one.
+var takeRunLock = lockBlocking
+
+func runHeld(dir string, mod, now time.Time) (held bool, release func()) {
+	nop := func() {}
+	f, err := os.OpenFile(filepath.Join(dir, runLockName), os.O_RDWR, 0)
+	if err != nil {
+		return now.Sub(mod) <= runLive, nop
+	}
+	if err := tryFlock(f); err != nil {
+		f.Close()
+		if errors.Is(err, errLockHeld) {
+			return true, nop
+		}
+		return now.Sub(mod) <= runLive, nop
+	}
+	if fi, err := f.Stat(); err != nil || now.Sub(fi.ModTime()) <= runLockGrace {
+		f.Close()
+		return true, nop
+	}
+	return false, func() { f.Close() }
+}
+
+// lockRun takes the lock of a run directory just created; a GC probing the
+// directory at that instant holds it only briefly, so it retries.
+func lockRun(dir string) *lock {
+	k, err := takeRunLock(filepath.Join(dir, runLockName), 5*time.Second)
+	if err != nil {
+		return nil // no flock here (or an unreadable file): the mtime fallback applies
+	}
+	return k
+}
 
 // keepFresh refreshes dir's mtime every period until the returned stop is called.
 func keepFresh(dir string, period time.Duration) (stop func()) {
@@ -196,17 +258,24 @@ func GC(base string, now time.Time, p GCPolicy) error {
 		}
 		path := filepath.Join(runs, e.Name())
 		if now.Sub(fi.ModTime()) > p.RunAge {
-			note(removeWritable(path))
-		} else if p.RunMax > 0 {
+			// A live run is never removed, however old its directory: its
+			// lock is the proof, not the mtime.
+			if held, release := runHeld(path, fi.ModTime(), now); !held {
+				note(removeWritable(path))
+				release()
+				continue
+			}
+		}
+		if p.RunMax > 0 {
 			size, _ := treeSize(path)
 			kept = append(kept, runDir{path, fi.ModTime(), size})
 		}
 	}
 	// Bound the SIZE of runs/, not only its age: a crash or a build that fills
 	// the disk within RunAge would otherwise be kept for a day. Oldest first; a
-	// directory touched within runLive may belong to a live run (keepFresh
-	// refreshes it every runKeepEvery) and is never evicted, so the cap can be
-	// exceeded while runs are live, never at the cost of one of them.
+	// directory whose run holds its lock (see runHeld) is skipped and never
+	// evicted, so the cap can be exceeded while runs are live, never at the
+	// cost of one of them.
 	var runTotal int64
 	for _, r := range kept {
 		runTotal += r.size
@@ -217,10 +286,13 @@ func GC(base string, now time.Time, p GCPolicy) error {
 			if runTotal <= p.RunMax {
 				break
 			}
-			if now.Sub(r.mod) <= runLive {
-				break // the rest are newer still
+			held, release := runHeld(r.path, r.mod, now)
+			if held {
+				continue
 			}
-			if err := removeWritable(r.path); err != nil {
+			err := removeWritable(r.path)
+			release()
+			if err != nil {
 				note(err)
 				continue
 			}

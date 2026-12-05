@@ -55,6 +55,9 @@ type Config struct {
 	Poll      time.Duration                    // queue polling interval
 	Reserve   int                              // physical cores offload never takes
 	IdleBelow float64                          // a thread under this busy share is idle
+
+	RunDirMax  int64         // byte cap on one run directory; 0 = DefaultRunDirMax
+	GrowthPoll time.Duration // how often a live run directory's size is checked; 0 = 5s
 }
 
 func (c *Config) defaults() {
@@ -75,6 +78,12 @@ func (c *Config) defaults() {
 	}
 	if c.IdleBelow == 0 {
 		c.IdleBelow = 0.25
+	}
+	if c.RunDirMax == 0 {
+		c.RunDirMax = DefaultRunDirMax
+	}
+	if c.GrowthPoll == 0 {
+		c.GrowthPoll = 5 * time.Second
 	}
 	if c.GoRoot == nil {
 		home := c.Home
@@ -147,6 +156,35 @@ func (s *streamWriter) Write(p []byte) (int, error) {
 		p = p[c:]
 	}
 	return n, nil
+}
+
+// watchGrowth stops a run whose directory outgrows max bytes, the way the
+// limiter stops one that prints too much: it sets grew and cancels the run.
+// The returned stop ends the watcher and waits for it.
+func watchGrowth(dir string, max int64, every time.Duration, grew *atomic.Bool, cancel context.CancelFunc) (stop func()) {
+	quit := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-t.C:
+				if size, _ := treeSize(dir); size > max {
+					grew.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		close(quit)
+		<-done
+	}
 }
 
 var goVersion = regexp.MustCompile(`^[0-9]{1,2}\.[0-9]{1,3}(\.[0-9]{1,3})?$`)
@@ -288,8 +326,12 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 		return o.refuse(wire.CodeProtocol, "run directory: %v", err)
 	}
 	defer removeWritable(runDir)
-	// GC judges a run directory by its mtime, which only changes when an entry
-	// is added to it; keep it fresh for as long as the run lives.
+	// The lock is what tells GC this run is alive (see runHeld); it lasts until
+	// the agent exits, and the kernel drops it if the agent dies.
+	runLock := lockRun(runDir)
+	defer runLock.release()
+	// Fallback for a GC that cannot read the lock: it judges the directory by its
+	// mtime, which only changes when an entry is added; keep it fresh.
 	stopKeep := keepFresh(runDir, runKeepEvery)
 	defer stopKeep()
 	for _, d := range []string{"tmp", ".offload-out"} {
@@ -334,16 +376,21 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 
 	start := time.Now()
 	res := wire.Exit{Cores: cpus, QueuedMs: queuedMs}
+	var grew atomic.Bool
 	if err := cmd.Start(); err != nil {
 		res.Code, res.Msg = 127, err.Error()
 	} else {
+		stopWatch := watchGrowth(runDir, cfg.RunDirMax, cfg.GrowthPoll, &grew, cancel)
 		werr := cmd.Wait()
+		stopWatch()
 		_ = killGroup(cmd.Process.Pid) // stragglers of the group
 		res.Code, res.Signal = exitStatus(cmd.ProcessState, werr)
 	}
 	res.RunMs = time.Since(start).Milliseconds()
 	if lim.over.Load() {
 		res.Code, res.Msg = wire.CodeOutput, fmt.Sprintf("output exceeded %d bytes; the run was stopped", h.MaxOutput)
+	} else if grew.Load() {
+		res.Code, res.Msg = wire.CodeOutput, fmt.Sprintf("the run directory grew past %d bytes; the run was stopped", cfg.RunDirMax)
 	}
 
 	if err := sendArtifacts(o, &h, tr, outDir); err != nil {
