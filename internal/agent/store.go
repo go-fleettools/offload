@@ -116,8 +116,25 @@ const DefaultRunDirMax = DefaultRunMax / 2
 // mtime for those).
 var tryFlock = flockNB
 
-// takeRunLock is lockBlocking; tests substitute a failing one.
-var takeRunLock = lockBlocking
+// takeRunLock is lockOrRemove; tests substitute a failing one.
+var takeRunLock = lockOrRemove
+
+// blockingLock is lockBlocking; tests substitute one that creates the file and
+// fails.
+var blockingLock = lockBlocking
+
+// lockOrRemove is lockBlocking, but a failure leaves no lock file behind.
+// Taking the lock created the file; left unlocked it would make runHeld judge
+// the run by the lock (free, older than the grace) and evict a live run. With
+// the file gone the mtime fallback really applies.
+func lockOrRemove(path string, limit time.Duration) (*lock, error) {
+	k, err := blockingLock(path, limit)
+	if err != nil {
+		k.release()
+		_ = os.Remove(path)
+	}
+	return k, err
+}
 
 func runHeld(dir string, mod, now time.Time) (held bool, release func()) {
 	nop := func() {}
@@ -146,15 +163,9 @@ func runHeld(dir string, mod, now time.Time) (held bool, release func()) {
 // lockRun takes the lock of a run directory just created; a GC probing the
 // directory at that instant holds it only briefly, so it retries.
 func lockRun(dir string) *lock {
-	path := filepath.Join(dir, runLockName)
-	k, err := takeRunLock(path, 5*time.Second)
+	k, err := takeRunLock(filepath.Join(dir, runLockName), 5*time.Second)
 	if err != nil {
-		// Taking the lock created the file; left behind unlocked it would make
-		// runHeld judge the run by the lock (free, older than the grace) and
-		// evict a live run. Remove it so the mtime fallback really applies.
-		k.release()
-		_ = os.Remove(path)
-		return nil
+		return nil // no flock here (or an unreadable file): the mtime fallback applies
 	}
 	return k
 }
