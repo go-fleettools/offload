@@ -3,6 +3,7 @@ package agent
 import (
 	"errors"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -76,14 +77,38 @@ func removeWritable(path string) error {
 	return os.RemoveAll(path)
 }
 
+// maxTreeEntries bounds the walk of one tree; a tree with more entries reports
+// the largest size, so every cap reads it as over.
+var maxTreeEntries = 1 << 22
+
+// treeSize is the disk space a tree occupies (allocated blocks, a hard-linked
+// file once), saturating at math.MaxInt64, and the latest mtime in it. A tree
+// of more than maxTreeEntries entries is reported as maximal.
 func treeSize(root string) (size int64, mod time.Time) {
+	seen := map[fileID]bool{}
+	entries := 0
 	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
+		if entries++; entries > maxTreeEntries {
+			size = math.MaxInt64
+			return fs.SkipAll
+		}
 		if fi, err := d.Info(); err == nil {
 			if !d.IsDir() {
-				size += fi.Size()
+				n, id, linked := fileUsage(fi)
+				if linked {
+					if seen[id] {
+						n = 0
+					}
+					seen[id] = true
+				}
+				if n > math.MaxInt64-size {
+					size = math.MaxInt64
+				} else {
+					size += n
+				}
 			}
 			if fi.ModTime().After(mod) {
 				mod = fi.ModTime()

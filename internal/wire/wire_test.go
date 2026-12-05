@@ -164,6 +164,27 @@ func TestReadmeListsEveryDeniedEnv(t *testing.T) {
 	}
 }
 
+// Any name containing PROXY is refused, and any value carrying URL userinfo is
+// refused whatever the name.
+func TestCheckEnvRefusesProxyNamesAndUserinfoValues(t *testing.T) {
+	for _, n := range []string{"SOCKS_PROXY", "MY_PROXY_URL", "REQUESTS_PROXY"} {
+		if err := CheckEnv(n, "v"); err == nil {
+			t.Errorf("%s was accepted", n)
+		}
+	}
+	scheme := "https" + "://"
+	for _, v := range []string{scheme + "u:p@host/x", scheme + "tok@host", "a " + scheme + "u@h?q=1"} {
+		if err := CheckEnv("MIRROR_URL", v); err == nil {
+			t.Errorf("value %q was accepted", v)
+		}
+	}
+	for _, v := range []string{scheme + "host/path@x", scheme + "host?mail=a@b", "plain@text", scheme + "host:80"} {
+		if err := CheckEnv("MIRROR_URL", v); err != nil {
+			t.Errorf("value %q refused: %v", v, err)
+		}
+	}
+}
+
 // Names that carry a login, a cookie or a session never cross to the host.
 func TestCheckEnvRefusesAuthCookieSessionNames(t *testing.T) {
 	for _, n := range []string{

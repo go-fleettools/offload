@@ -207,9 +207,13 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 // client prints) and exits 1, it never goes on to install unlocked or fails
 // silently. The directory and the lock file are created in a subshell under
 // umask 077 (0700 and 0600, and chmod'ed so a pre-existing wider mode is
-// narrowed); the umask of the rest of the script is the host's.
+// narrowed). A lock file that is not a regular file owned by the caller (a
+// symlink, a FIFO, another user's file) is unlinked and recreated, never
+// opened. The umask of the rest of the script is the host's.
 const installLock = `L="$B/locks"; ` +
-	`( umask 077; mkdir -p "$L"; chmod 700 "$L"; : >> "$L/install.lock"; chmod 600 "$L/install.lock" ); ` +
+	`( umask 077; mkdir -p "$L"; chmod 700 "$L"; ` +
+	`if [ -e "$L/install.lock" ] || [ -L "$L/install.lock" ]; then { [ -f "$L/install.lock" ] && [ ! -L "$L/install.lock" ] && [ -O "$L/install.lock" ]; } || rm -f "$L/install.lock"; fi; ` +
+	`: >> "$L/install.lock"; chmod 600 "$L/install.lock" ); ` +
 	`command -v flock >/dev/null || { echo "flock(1) is needed on the host to install the agent" >&2; exit 1; }; ` +
 	`exec 9>>"$L/install.lock"; ` +
 	`flock -w 600 9 || { echo "could not take the agent's install lock ($L/install.lock) within 600 seconds: another install or a cache trim holds it; try again" >&2; exit 1; }; `

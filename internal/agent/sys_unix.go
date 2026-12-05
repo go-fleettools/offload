@@ -25,10 +25,30 @@ func killedBy(ps *os.ProcessState) (int, string, bool) {
 	return 0, "", false
 }
 
+// openLockFile opens an existing lock file without following a symlink and
+// without blocking on a FIFO or device planted in its place.
+func openLockFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+}
+
 func flockNB(f *os.File) error {
 	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		return errLockHeld
 	}
 	return err
+}
+
+// fileID identifies a file on this machine (device and inode).
+type fileID struct{ dev, ino uint64 }
+
+// fileUsage returns the disk space fi occupies (allocated blocks, so a sparse
+// file counts what it holds) and, for a file with several links, its identity
+// so the caller counts it once.
+func fileUsage(fi os.FileInfo) (bytes int64, id fileID, linked bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fi.Size(), fileID{}, false
+	}
+	return int64(st.Blocks) * 512, fileID{uint64(st.Dev), uint64(st.Ino)}, st.Nlink > 1
 }
