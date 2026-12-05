@@ -151,8 +151,11 @@ func walkDir(dir string, depth int, visit func(os.FileInfo) error) bool {
 		return false
 	}
 	defer f.Close()
-	for {
+	// The loop ends on the first error of the listing: io.EOF, or a read
+	// error, in which case what was listed counts.
+	for ended := false; !ended; {
 		ents, err := f.ReadDir(treeBatch)
+		ended = err != nil
 		for _, e := range ents {
 			fi, ierr := e.Info()
 			if ierr != nil {
@@ -165,10 +168,8 @@ func walkDir(dir string, depth int, visit func(os.FileInfo) error) bool {
 				return false
 			}
 		}
-		if err != nil { // io.EOF, or a read error: what was listed counts
-			return true
-		}
 	}
+	return true
 }
 
 // fileUnits lists every regular file under root.
