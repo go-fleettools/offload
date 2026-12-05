@@ -122,8 +122,8 @@ failure) is reported as 75.
   bytes; the run was stopped`. A run can overshoot the cap by what it writes
   between two checks (about 10 seconds with the walk itself). Sizes are disk
   blocks (directories included), a hard-linked file counts once, and a tree of
-  more than four million entries or deeper than 128 levels counts as over any
-  cap. The walk reads each directory in batches, so its memory does not grow
+  more than four million entries, deeper than 128 levels, or holding a
+  directory that cannot be read counts as over any cap. The walk reads each directory in batches, so its memory does not grow
   with the tree, and the sums saturate rather than wrap. After an agent crash, processes the run
   started in their own process groups may survive it.
 - Installing the agent on the host by building it (`offload setup`, and the

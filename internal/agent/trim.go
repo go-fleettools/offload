@@ -146,7 +146,9 @@ func walkDir(dir string, depth int, visit func(os.FileInfo) error) bool {
 	}
 	f, err := os.Open(dir)
 	if err != nil {
-		return true
+		// A directory that cannot be read cannot be measured: it counts as
+		// over any cap (a run could otherwise hide a large tree behind chmod 000).
+		return false
 	}
 	defer f.Close()
 	for {
