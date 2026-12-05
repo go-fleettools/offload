@@ -18,11 +18,12 @@ var deniedEnv = map[string]bool{
 	"GOPROXY": true, "GONOPROXY": true, "GOSUMDB": true, "GONOSUMDB": true,
 	"GONOSUMCHECK": true, "GOINSECURE": true, "GOPRIVATE": true, "GOVCS": true,
 	"GOMAXPROCS": true, "GOCACHEPROG": true, "GOEXE": true,
+	"DATABASE_URL": true, "DSN": true,
 }
 
-var deniedPrefix = []string{"LD_", "DYLD_", "SSH_", "GH_", "GITHUB_", "GIT_", "AWS_", "AZURE_", "GOOGLE_", "OFFLOAD_"}
+var deniedPrefix = []string{"LD_", "DYLD_", "SSH_", "GH_", "GITHUB_", "GIT_", "AWS_", "AZURE_", "GOOGLE_", "OFFLOAD_", "DOCKER_", "KUBE"}
 
-var deniedSubstr = []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE", "KEY"}
+var deniedSubstr = []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE", "KEY", "AUTH", "COOKIE", "SESSION", "NETRC"}
 
 // DeniedEnvNames returns the exact names CheckEnv refuses (the README lists them).
 func DeniedEnvNames() []string {

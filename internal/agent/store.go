@@ -77,6 +77,14 @@ func (s store) touch(hash string) {
 // far below DefaultGC.RunAge.
 const runKeepEvery = 30 * time.Minute
 
+// runLive is how recently a run directory must have been touched for GC to
+// treat it as a live run: two refresh periods, so one missed tick is tolerated.
+const runLive = 2 * runKeepEvery
+
+// DefaultRunMax is the byte cap on runs/ that GC enforces on finished (or
+// crashed) run directories.
+const DefaultRunMax int64 = 8 << 30
+
 // keepFresh refreshes dir's mtime every period until the returned stop is called.
 func keepFresh(dir string, period time.Duration) (stop func()) {
 	quit := make(chan struct{})
@@ -143,6 +151,7 @@ type GCPolicy struct {
 	ObjectAge time.Duration // objects unused for this long go
 	ObjectMax int64         // then oldest objects go until the store fits
 	RunAge    time.Duration // leftover run directories (a crashed agent)
+	RunMax    int64         // then oldest finished run directories go until runs/ fits (0: no bound)
 
 	// Caches the go command never trims (zero disables a bound).
 	ModMax, FuzzMax int64
@@ -156,7 +165,7 @@ type GCPolicy struct {
 
 // DefaultGC is the policy the agent applies.
 var DefaultGC = GCPolicy{
-	ObjectAge: 14 * 24 * time.Hour, ObjectMax: 4 << 30, RunAge: 24 * time.Hour,
+	ObjectAge: 14 * 24 * time.Hour, ObjectMax: 4 << 30, RunAge: 24 * time.Hour, RunMax: DefaultRunMax,
 	ModMax: DefaultModMax, ModAge: DefaultModAge, FuzzMax: DefaultFuzzMax, FuzzAge: DefaultFuzzAge,
 }
 
@@ -174,10 +183,48 @@ func GC(base string, now time.Time, p GCPolicy) error {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		note(err)
 	}
+	type runDir struct {
+		path string
+		mod  time.Time
+		size int64
+	}
+	var kept []runDir
 	for _, e := range ents {
 		fi, err := e.Info()
-		if err == nil && now.Sub(fi.ModTime()) > p.RunAge {
-			note(removeWritable(filepath.Join(runs, e.Name())))
+		if err != nil {
+			continue
+		}
+		path := filepath.Join(runs, e.Name())
+		if now.Sub(fi.ModTime()) > p.RunAge {
+			note(removeWritable(path))
+		} else if p.RunMax > 0 {
+			size, _ := treeSize(path)
+			kept = append(kept, runDir{path, fi.ModTime(), size})
+		}
+	}
+	// Bound the SIZE of runs/, not only its age: a crash or a build that fills
+	// the disk within RunAge would otherwise be kept for a day. Oldest first; a
+	// directory touched within runLive may belong to a live run (keepFresh
+	// refreshes it every runKeepEvery) and is never evicted, so the cap can be
+	// exceeded while runs are live, never at the cost of one of them.
+	var runTotal int64
+	for _, r := range kept {
+		runTotal += r.size
+	}
+	if runTotal > p.RunMax {
+		sort.Slice(kept, func(i, j int) bool { return kept[i].mod.Before(kept[j].mod) })
+		for _, r := range kept {
+			if runTotal <= p.RunMax {
+				break
+			}
+			if now.Sub(r.mod) <= runLive {
+				break // the rest are newer still
+			}
+			if err := removeWritable(r.path); err != nil {
+				note(err)
+				continue
+			}
+			runTotal -= r.size
 		}
 	}
 	type obj struct {

@@ -188,6 +188,10 @@ func lockBlocking(path string, limit time.Duration) (*lock, error) {
 	}
 }
 
+// installLockName is the lock file an agent install holds (see the client's
+// installLock script, which must name the same file).
+const installLockName = "install.lock"
+
 // whileIdle runs fn only while no run is live: it takes every core lock, which
 // a run holds from admission to its end, under the admission lock so no
 // admission is half-way. If any core is held, or a lock cannot be taken, fn is
@@ -217,6 +221,14 @@ func whileIdle(cfg *Config, fn func() error) error {
 		}
 		held[c] = k
 	}
+	// An agent install (`go install` on the host, run by the client over ssh)
+	// uses the module cache without a core lease: it holds install.lock instead.
+	inst, err := tryLock(filepath.Join(locks, installLockName))
+	if err != nil || inst == nil {
+		adm.release()
+		return nil
+	}
+	held[-1] = inst
 	adm.release()
 	return fn()
 }

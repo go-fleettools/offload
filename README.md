@@ -71,19 +71,34 @@ protocol error, 76 output limit, 77 agent install failed.
   `PATH`, `HOME`, `SHELL`, `USER`, `LOGNAME`, `TMPDIR`, `GOTMPDIR`, `PWD`,
   `GOROOT`, `GOPATH`, `GOCACHE`, `GOMODCACHE`, `GOENV`, `GOFLAGS`, `GOTOOLCHAIN`,
   `GOWORK`, `GOPROXY`, `GONOPROXY`, `GOSUMDB`, `GONOSUMDB`, `GONOSUMCHECK`,
-  `GOINSECURE`, `GOPRIVATE`, `GOVCS`, `GOMAXPROCS`, `GOCACHEPROG`, `GOEXE`.
+  `GOINSECURE`, `GOPRIVATE`, `GOVCS`, `GOMAXPROCS`, `GOCACHEPROG`, `GOEXE`,
+  `DATABASE_URL`, `DSN`.
   Prefixes: `LD_`, `DYLD_`, `SSH_`, `GH_`, `GITHUB_`, `GIT_`, `AWS_`, `AZURE_`,
-  `GOOGLE_`, `OFFLOAD_`. Names containing `TOKEN`, `SECRET`, `PASSWORD`,
-  `PASSWD`, `CREDENTIAL`, `PRIVATE` or `KEY`. The host runs with `GOTOOLCHAIN=local`, its own
+  `GOOGLE_`, `OFFLOAD_`, `DOCKER_`, `KUBE`. Names containing `TOKEN`, `SECRET`,
+  `PASSWORD`, `PASSWD`, `CREDENTIAL`, `PRIVATE`, `KEY`, `AUTH`, `COOKIE`,
+  `SESSION` or `NETRC`. The host runs with `GOTOOLCHAIN=local`, its own
   module cache, and the checksum database on.
 - Text that comes from the remote side and that the client prints itself
   (host ssh errors, install output, agent messages, new fuzz corpus names) has
-  control characters, escape sequences and C1 controls removed; newlines stay.
+  these characters dropped: ESC (U+001B), the other C0 control characters
+  (U+0000 to U+001F, newline and tab excepted, so carriage return goes), DEL
+  (U+007F) and the C1 control characters (U+0080 to U+009F). Nothing else is
+  filtered: the text that followed an ESC (for example `[31m`) stays visible
+  as plain characters, and bidirectional or invisible format characters pass.
+  Newline and tab stay.
   The remote command's own stdout and stderr frames are passed through raw by
   design, like `ssh -T`: a hostile agent can therefore write any bytes to your
   terminal through them, so only use hosts you trust.
 - Each run lives in its own directory under `~/.cache/offload`, removed at the
-  end; a garbage collector removes stale ones and unused blobs.
+  end. A garbage collector, run when an agent starts, removes run directories
+  older than 24 hours and unused blobs, and caps `runs/` at 8 GiB by evicting
+  the oldest finished run directories first. A directory touched in the last
+  hour is treated as a live run and is never evicted, so the cap can be
+  exceeded while runs are live; growth inside one live run is not capped (it is
+  that command's own output).
+- `offload setup` building the agent on the host takes the agent's
+  `install.lock` (needs `flock(1)` on the host); the cache trim skips while it
+  is held, so it never cuts the module cache under an install.
 
 ## Behaviour notes (v0.2.0)
 

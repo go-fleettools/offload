@@ -97,3 +97,60 @@ func TestTrimRemovesAnOldVCSRepositoryWhole(t *testing.T) {
 		t.Error("expired repository kept")
 	}
 }
+
+// GC bounds the size of runs/ by evicting the oldest finished run directories,
+// and never one touched recently enough to be a live run.
+func TestGCBoundsTheSizeOfRunsAndSparesALiveRun(t *testing.T) {
+	base := t.TempDir()
+	now := time.Now()
+	mk := func(name string, age time.Duration, size int) string {
+		dir := filepath.Join(base, "runs", name)
+		write(t, filepath.Join(dir, "tmp", "blob"), make([]byte, size), now.Add(-age))
+		if err := os.Chtimes(dir, now.Add(-age), now.Add(-age)); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	oldest := mk("oldest", 5*time.Hour, 400)
+	older := mk("older", 4*time.Hour, 400)
+	newer := mk("newer", 3*time.Hour, 400)
+	live := mk("live", time.Minute, 4000) // alone above the cap, but live
+	t.Cleanup(func() { _ = removeWritable(filepath.Join(base, "runs")) })
+
+	p := DefaultGC
+	p.RunMax = 1000
+	if err := GC(base, now, p); err != nil {
+		t.Fatal(err)
+	}
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+	if !exists(live) {
+		t.Error("a live run directory was evicted")
+	}
+	if exists(oldest) || exists(older) || exists(newer) {
+		t.Errorf("finished runs kept over the cap: oldest=%v older=%v newer=%v", exists(oldest), exists(older), exists(newer))
+	}
+
+	// Within the cap nothing goes, and a zero cap disables the bound.
+	a := mk("a", 5*time.Hour, 300)
+	b := mk("b", 4*time.Hour, 300)
+	p.RunMax = 10000
+	if err := GC(base, now, p); err != nil || !exists(a) || !exists(b) {
+		t.Errorf("runs under the cap were evicted: %v", err)
+	}
+	p.RunMax = 0
+	if err := GC(base, now, p); err != nil || !exists(a) || !exists(b) {
+		t.Errorf("a zero cap evicted runs: %v", err)
+	}
+
+	// The oldest go first: room for one of the two leaves the newer.
+	if err := removeWritable(live); err != nil {
+		t.Fatal(err)
+	}
+	p.RunMax = 400
+	if err := GC(base, now, p); err != nil {
+		t.Fatal(err)
+	}
+	if exists(a) || !exists(b) {
+		t.Errorf("eviction order wrong: a=%v b=%v", exists(a), exists(b))
+	}
+}

@@ -124,6 +124,34 @@ func TestWhileIdleHoldsTheCoresAgainstANewRun(t *testing.T) {
 	lease.release()
 }
 
+// An agent install (go install on the host) holds install.lock, not a core: a
+// trim must not cut the module cache under it.
+func TestWhileIdleSkipsWhileAnInstallHoldsItsLock(t *testing.T) {
+	cfg := fakeConfig(t)
+	cfg.Reserve = 0
+	if err := os.MkdirAll(filepath.Join(cfg.Base, "locks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	inst, err := tryLock(filepath.Join(cfg.Base, "locks", installLockName))
+	if err != nil || inst == nil {
+		t.Fatalf("cannot hold the install lock: %v %v", inst, err)
+	}
+	ran := false
+	if err := whileIdle(&cfg, func() error { ran = true; return nil }); err != nil || ran {
+		t.Fatalf("the trim ran under an install: ran=%v err=%v", ran, err)
+	}
+	// The skip must not leave a core held: a run is still admitted.
+	l, code, err := acquire(bounded(t), cfg, &wire.Hello{Cores: 1}, func(string) {})
+	if err != nil {
+		t.Fatalf("cores left locked by the skipped trim: %d %v", code, err)
+	}
+	l.release()
+	inst.release()
+	if err := whileIdle(&cfg, func() error { ran = true; return nil }); err != nil || !ran {
+		t.Fatalf("the trim did not run once the install ended: ran=%v err=%v", ran, err)
+	}
+}
+
 func TestWhileIdleSkipsWhenItCannotProveTheMachineIdle(t *testing.T) {
 	ran := func() error { t.Error("the trim ran without proof that no run is live"); return nil }
 
