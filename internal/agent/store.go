@@ -139,11 +139,14 @@ func lockOrRemove(path string, limit time.Duration) (*lock, error) {
 func runHeld(dir string, mod, now time.Time) (held bool, release func()) {
 	nop := func() {}
 	f, err := openLockFile(filepath.Join(dir, runLockName))
-	if err != nil {
-		return now.Sub(mod) <= runLive, nop
+	var fi os.FileInfo
+	if err == nil {
+		fi, err = f.Stat()
 	}
-	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
-		f.Close() // a planted FIFO or device is not a lock: mtime rule
+	if err != nil || !fi.Mode().IsRegular() {
+		if f != nil {
+			f.Close() // a planted FIFO or device is not a lock either
+		}
 		return now.Sub(mod) <= runLive, nop
 	}
 	if err := tryFlock(f); err != nil {
