@@ -7,9 +7,53 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
+
+// notADir names the failures that mean "no longer the directory it was listed
+// as", and nothing else.
+func TestNotADir(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want bool
+	}{
+		{&os.PathError{Op: "open", Path: "p", Err: syscall.ENOTDIR}, true},
+		{&os.PathError{Op: "open", Path: "p", Err: syscall.ELOOP}, true},
+		{&os.PathError{Op: "open", Path: "p", Err: syscall.EACCES}, false},
+		{&os.PathError{Op: "open", Path: "p", Err: syscall.EIO}, false},
+		{nil, false},
+	} {
+		if got := notADir(c.err); got != c.want {
+			t.Errorf("notADir(%v) = %v, want %v", c.err, got, c.want)
+		}
+	}
+}
+
+// The entry bound is the one the README states (more than four million
+// entries count as over any cap), and it is exact: a tree of exactly the bound
+// is measured, one entry more saturates.
+func TestMaxTreeEntries(t *testing.T) {
+	if maxTreeEntries != 1<<22 {
+		t.Errorf("maxTreeEntries = %d, want 4194304", maxTreeEntries)
+	}
+	old := maxTreeEntries
+	defer func() { maxTreeEntries = old }()
+	dir := t.TempDir()
+	for _, n := range []string{"a", "b", "c"} {
+		write(t, filepath.Join(dir, n), []byte("x"), time.Now())
+	}
+	// The root counts: 4 entries.
+	maxTreeEntries = 4
+	if n, _ := treeSize(dir); n == math.MaxInt64 {
+		t.Error("a tree of exactly the bound saturated")
+	}
+	maxTreeEntries = 3
+	if n, _ := treeSize(dir); n != math.MaxInt64 {
+		t.Error("a tree over the bound did not saturate")
+	}
+}
 
 // A FIFO swapped in for a directory after it was listed must not block the
 // walk (a plain open of a FIFO with no writer waits for ever, and the agent's

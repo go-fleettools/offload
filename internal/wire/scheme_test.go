@@ -13,6 +13,7 @@ func TestHasUserinfoSchemes(t *testing.T) {
 		{"SSH" + sep + "git@host/x", false}, // the scheme is read case-insensitively
 		{"Git+SSH" + sep + "git@host/x", false},
 		{"svn+ssh" + sep + "git@host/x", false},
+		{"ssh+git" + sep + "git@host/x", false},
 		{"sftp" + sep + "git@host/x", false},
 		{"https" + sep + "tok@host/x", true},
 		{"HTTPS" + sep + "tok@host/x", true},

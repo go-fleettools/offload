@@ -129,8 +129,11 @@ failure) is reported as 75.
   more than four million entries, or 128 or more nested directory levels,
   counts as over any cap, and so does an entry the system cannot measure (a
   path longer than it accepts). A directory removed during the walk counts
-  nothing, and a directory is opened without following a symlink and without
-  blocking on a FIFO swapped in for it. Limit: a directory the walk may not
+  nothing, and a directory is opened without following a symlink in its last
+  path component and without blocking on a FIFO swapped in for it. Limit: a
+  symlink swapped in for a parent directory while the walk is under way is
+  followed (the walk is a size estimate for the cap, not a security boundary);
+  another limit: a directory the walk may not
   list (a run that chmods a subdirectory to 000), or may list but not search
   (0400), is counted by its own blocks only, so a run can hide files from the
   run-directory cap that way. The agent writes a line for it on its own stderr
