@@ -128,6 +128,28 @@ func TestOpenReadRefusesWhatIsNotARegularFile(t *testing.T) {
 	f.Close()
 }
 
+// A descriptor that cannot be judged is refused and closed, never returned.
+func TestSafeOpenRefusesWhenFstatFails(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("fstat failed")
+	old := fstat
+	fstat = func(f *os.File) (os.FileInfo, error) { return nil, boom }
+	defer func() { fstat = old }()
+	for name, open := range map[string]func(string) (*os.File, error){
+		"openRead": openRead, "openLockFile": openLockFile, "createLockFile": createLockFile,
+	} {
+		if f, err := open(p); !errors.Is(err, boom) || f != nil {
+			t.Errorf("%s: %v %v; a descriptor that cannot be judged must be refused", name, f, err)
+		}
+	}
+	if f, fi, err := openReadInfo(p); !errors.Is(err, boom) || f != nil || fi != nil {
+		t.Errorf("openReadInfo: %v %v %v", f, fi, err)
+	}
+}
+
 func TestOpenDirRefusesWhatIsNotADirectory(t *testing.T) {
 	bad, _ := badLocks(t, t.TempDir())
 	for _, name := range []string{"symlink", "dangling", "fifo", "hardlink"} {

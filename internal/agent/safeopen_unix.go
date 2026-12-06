@@ -30,6 +30,16 @@ var errNotSafe = errors.New("not a plain file of the expected kind")
 // nothing can be swapped in between a check and the use. O_NOFOLLOW says nothing
 // of the parent components: a parent swapped for a symlink is followed.
 func safeOpen(path string, flag int, w want) (*os.File, error) {
+	f, _, err := safeOpenInfo(path, flag, w)
+	return f, err
+}
+
+// fstat is f.Stat; a test substitutes one that fails.
+var fstat = func(f *os.File) (os.FileInfo, error) { return f.Stat() }
+
+// safeOpenInfo is safeOpen that also returns the descriptor's FileInfo, so a
+// caller never stats the path again.
+func safeOpenInfo(path string, flag int, w want) (*os.File, os.FileInfo, error) {
 	flag |= syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 	switch w {
 	case wantDir:
@@ -39,12 +49,12 @@ func safeOpen(path string, flag int, w want) (*os.File, error) {
 	}
 	f, err := os.OpenFile(path, flag, 0o600)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	fi, err := f.Stat()
+	fi, err := fstat(f)
 	if err != nil {
 		f.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	ok := fi.Mode().IsRegular()
 	if w == wantDir {
@@ -56,9 +66,9 @@ func safeOpen(path string, flag int, w want) (*os.File, error) {
 	}
 	if !ok {
 		f.Close()
-		return nil, fmt.Errorf("%s: %w", path, errNotSafe)
+		return nil, nil, fmt.Errorf("%s: %w", path, errNotSafe)
 	}
-	return f, nil
+	return f, fi, nil
 }
 
 // openLockFile opens an existing lock file: a regular file with one link.
@@ -73,6 +83,11 @@ func openDir(path string) (*os.File, error) { return safeOpen(path, os.O_RDONLY,
 
 // openRead opens a regular file to read it.
 func openRead(path string) (*os.File, error) { return safeOpen(path, os.O_RDONLY, wantFile) }
+
+// openReadInfo is openRead that also returns the descriptor's FileInfo.
+func openReadInfo(path string) (*os.File, os.FileInfo, error) {
+	return safeOpenInfo(path, os.O_RDONLY, wantFile)
+}
 
 // notADir reports an openDir failure that means the entry is no longer the
 // directory it was listed as (replaced by a file, a FIFO or a symlink).

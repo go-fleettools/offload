@@ -607,16 +607,11 @@ func sendArtifacts(o *out, h *wire.Hello, tr, outDir string) error {
 		full := filepath.Join(root, filepath.FromSlash(rel))
 		// One open, then every judgement on the descriptor: a path swapped for
 		// a symlink or a FIFO after it was listed is skipped, never read.
-		f, err := openRead(full)
+		f, fi, err := openReadInfo(full)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) || notADir(err) {
 				continue
 			}
-			return err
-		}
-		fi, err := f.Stat()
-		if err != nil {
-			f.Close()
 			return err
 		}
 		total = addSat(total, fi.Size())
