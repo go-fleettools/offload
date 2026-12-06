@@ -85,6 +85,9 @@ func acquire(ctx context.Context, cfg Config, h *wire.Hello, notify func(string)
 	if err := os.MkdirAll(locks, 0o700); err != nil {
 		return nil, wire.CodeProtocol, err
 	}
+	if err := CheckLocksDir(locks); err != nil {
+		return nil, wire.CodeProtocol, err
+	}
 	deadline := time.Now().Add(time.Duration(h.WaitSec) * time.Second)
 	notified := false
 	for {
@@ -204,7 +207,7 @@ func whileIdle(cfg *Config, fn func() error) error {
 		return nil
 	}
 	locks := filepath.Join(cfg.Base, "locks")
-	if os.MkdirAll(locks, 0o700) != nil {
+	if os.MkdirAll(locks, 0o700) != nil || CheckLocksDir(locks) != nil {
 		return nil
 	}
 	adm, err := lockBlocking(filepath.Join(locks, "admission.lock"), 10*time.Second)
@@ -244,6 +247,9 @@ func statusText(cfg Config) string {
 	busy, serr := cfg.sample()
 	locks := filepath.Join(cfg.Base, "locks")
 	_ = os.MkdirAll(locks, 0o700)
+	if err := CheckLocksDir(locks); err != nil {
+		return b.String() + "locks: " + err.Error() + "\n"
+	}
 	// Probing a core lock takes it for an instant: do it under the admission
 	// lock so an admission in progress never sees a core falsely held.
 	adm, aerr := lockBlocking(filepath.Join(locks, "admission.lock"), 10*time.Second)

@@ -9,6 +9,10 @@ import (
 
 var errNotSafe = errors.New("not a plain file of the expected kind")
 
+// CheckLocksDir accepts anything: the agent takes no lock on Windows (flockNB
+// is unsupported), so it never reaches a lock directory.
+func CheckLocksDir(string) error { return nil }
+
 func openLockFile(path string) (*os.File, error) { return os.OpenFile(path, os.O_RDWR, 0) }
 
 func createLockFile(path string) (*os.File, error) {

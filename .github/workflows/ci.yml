@@ -32,6 +32,13 @@ jobs:
         run: CGO_ENABLED=0 go build ./...
       - name: vet
         run: go vet ./...
+      # The install-lock tests run the script under every login shell the README
+      # declares (dash, bash, zsh, ksh, mksh, busybox sh, tcsh, fish) and need
+      # flock(1) and /dev/fd: they skip without them, and fail when CI is set.
+      - name: shells for the install-lock tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dash bash zsh ksh mksh busybox tcsh fish util-linux
       # The client tests drive the real agent in process through a real Go
       # toolchain; the test against the real host skips here (unreachable).
       - name: test

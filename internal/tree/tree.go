@@ -215,6 +215,10 @@ func HashFile(path string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
+// beforeOpen runs between SafeCreate's last check and its open; a test swaps the
+// path there (the window a same-uid process has).
+var beforeOpen = func(string) {}
+
 // SafeCreate creates (truncating) the regular file rel under dest, creating
 // parent directories, and refuses to pass through or replace a symlink.
 func SafeCreate(dest, rel string, mode fs.FileMode) (*os.File, error) {
@@ -241,9 +245,16 @@ func SafeCreate(dest, rel string, mode fs.FileMode) (*os.File, error) {
 	if fi, err := os.Lstat(full); err == nil && !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: %s exists and is not a regular file", ErrPath, full)
 	}
+	beforeOpen(full)
 	f, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|noFollow, mode)
 	if err != nil {
 		return nil, err
+	}
+	// The judgement is made on the descriptor: a FIFO or a device swapped in
+	// after the Lstat above is refused, not written to.
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("%w: %s is not a regular file", ErrPath, full)
 	}
 	return f, nil
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strings"
 	"sync"
 
 	"github.com/go-fleettools/offload/internal/tree"
@@ -183,7 +184,7 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 	} else {
 		script = buildScript(dir, goVersion, s.Agent)
 	}
-	args := append(s.base(), "--", s.Host, script)
+	args := append(s.base(), "--", s.Host, wrapPosix(script))
 	cmd := commandContext(ctx, s.prog(), args...)
 	var errBuf boundedBuf
 	cmd.Stderr, cmd.Stdout = &errBuf, &errBuf
@@ -199,7 +200,7 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 // mkdir of the install directory and the go install; the install lock tests
 // every one of its own steps.
 func buildScript(dir, goVersion, agent string) string {
-	return "set -e; mkdir -p " + dir + `; B="$HOME/.cache/offload"; ` + installLock +
+	return "set -e; ( umask 077; mkdir -p " + dir + ` ); B="$HOME/.cache/offload"; ` + installLock +
 		"GOBIN=" + dir + ` GOTOOLCHAIN=local GOENV=off GOMODCACHE="$B/gomod" GOCACHE="$B/gocache" GOPATH="$B/gopath" ` +
 		`"$HOME/sdk/go` + goVersion + `/bin/go" install github.com/go-fleettools/offload/cmd/offload@` + agent
 }
@@ -211,43 +212,66 @@ func buildScript(dir, goVersion, agent string) string {
 // held). Taking the same flock here means a trim never runs under an install,
 // and an install waits (at most ten minutes) for a trim that already started.
 // A host without flock(1), or whose flock(1) has no -w (BusyBox's), refuses
-// the install rather than running unlocked: a probe `flock -w 1 $L true` on the
-// directory tells them apart from a real timeout, and the message says which.
-// A wait that expires is an error too: the script says so on stderr (which the
-// client prints) and exits 1, it never goes on to install unlocked or fails
-// silently.
+// the install rather than running unlocked: a probe `flock -w 1 /dev/null true`
+// (a file nobody holds for long, so it never waits on another install) tells
+// them apart from a real timeout, and the message says which. A wait that
+// expires is an error too: the script says so on stderr (which the client
+// prints) and exits 1, it never goes on to install unlocked or fails silently.
 //
 // The script NEVER repairs a lock: it never renames, truncates, chmods or
-// removes an existing path (a check followed by a mv cannot be made atomic in
-// sh, and two installs that both repaired a bad file each ended up holding
-// their own inode). It creates the directory (mkdir -p under umask 077, so
-// 0700) and the lock file only when absent, the file with noclobber (set -C:
-// O_EXCL, so a concurrent creator or a file that appeared is never truncated),
-// then JUDGES them with one POSIX find each (-prune: the path itself, links
-// not followed): the directory must be a real directory of mode 0700 owned by
-// the caller (id -u), the file a regular file with one link owned by the caller.
-// A symlink, a FIFO, a directory, a hard-linked or foreign file, a wrong mode,
-// or any command that fails (id, find, the flock probe, the open, the flock)
-// REFUSES the install with exit 1, naming the path and saying to remove it by
-// hand. The agent (internal/agent safeOpen) refuses the same files, so a trim
-// and an install lock the same inode or neither runs. Nobody replaces the
-// file: it lives in a directory only its owner can write. Every step tests its
-// own status; the script does not rely on set -e. A test rewrites each guard
-// away (installlock_test.go, mutants) and requires a scenario to catch it.
+// removes an existing path. It creates the directory (mkdir -p under umask 077,
+// so 0700) and the lock file only when absent (`: <>` creates without
+// truncating and opens read-write, which flock(2) needs over NFSv4), then
+// JUDGES them with one POSIX find each (-prune: the path itself, links not
+// followed). The directory must be a real directory owned by the caller
+// (id -u) that neither group nor others can write: 0755, setgid or an ACL are
+// accepted, because v0.2.1 left 0755 and an upgrade must not lock out. The file
+// must be a regular file with one link owned by the caller. The agent
+// (internal/agent CheckLocksDir, safeOpen) applies the same predicate, so a trim
+// and an install lock the same inode or neither runs. A refusal names chmod
+// go-w for a writable directory and never advises removing the directory (it
+// holds the live lock files).
+//
+// Between the check and the open another process of the SAME uid can swap the
+// file. The script therefore judges the OPENED descriptor too (find -L
+// /dev/fd/9: regular, one link, owned by the caller; the path is still a
+// regular file; `-ef` says both are one file) and refuses what is not, before
+// it locks. A FIFO swapped in is not blocked on: the open check and the
+// descriptor are tried only after the path was found regular, and a swapped
+// dangling symlink can at worst create an empty file inside the locks
+// directory (which only its owner can write). Another uid cannot write there.
+// Every step tests its own status; the script does not rely on set -e. It runs
+// as `sh -c` whatever the login shell is (wrapPosix); a /bin/sh that closes
+// descriptor 9 on exec (ksh93, mksh) makes the final flock fail, which the
+// message says. A test rewrites each guard away (installlock_test.go, mutants)
+// and requires a scenario to catch it, under every login shell.
 const installLock = `L="$B/locks"; F="$L/install.lock"; ` +
 	`command -v flock >/dev/null || { echo "flock(1) is needed on the host to install the agent" >&2; exit 1; }; ` +
 	`U=$(id -u) || { echo "id(1) failed; refusing to install" >&2; exit 1; }; ` +
-	`( umask 077; mkdir -p "$L" ) || { echo "could not create $L; if something else is there, remove it by hand, then install again" >&2; exit 1; }; ` +
-	`D=$(find "$L" -prune -type d -perm 700 -user "$U") || { echo "find(1) with -type, -perm and -user is needed on the host to check the install lock; refusing to install" >&2; exit 1; }; ` +
-	`[ -n "$D" ] || { echo "$L is not a directory of mode 0700 owned by you (a symlink, a file or another mode); remove it by hand, then install again" >&2; exit 1; }; ` +
-	`flock -w 1 "$L" true || { echo "flock -w failed on $L: the host's flock(1) must support -w (BusyBox's does not); refusing to install" >&2; exit 1; }; ` +
+	`( umask 077; mkdir -p "$L" ) || { echo "could not create $L; if something else is there, move it aside while no offload run or install is live, then install again" >&2; exit 1; }; ` +
+	`D=$(find "$L" -prune -type d -user "$U" ! -perm -020 ! -perm -002) || { echo "find(1) with -type, -perm and -user is needed on the host to check the install lock; refusing to install" >&2; exit 1; }; ` +
+	`[ -n "$D" ] || { echo "$L is not a real directory owned by you, or group or others can write to it: if it is writable, run chmod go-w $L (never remove it, it holds the live lock files); if it is a symlink, a file or another user's, move it aside while no offload run or install is live; then install again" >&2; exit 1; }; ` +
 	`NR=$(find "$F" -prune ! -type f 2>/dev/null) || NR=; ` +
-	`[ -n "$NR" ] || ( umask 077; set -C; : > "$F" ) 2>/dev/null || :; ` +
+	`[ -n "$NR" ] || ( umask 077; : <>"$F" ) 2>/dev/null || :; ` +
 	`J=$(find "$F" -prune -type f -links 1 -user "$U") || { echo "find(1) failed on the install lock $F; refusing to install" >&2; exit 1; }; ` +
-	`[ -n "$J" ] || { echo "the install lock $F is not a regular file with one link owned by you (a symlink, a FIFO, a directory, a hard link, another user's file or missing); remove it by hand, then install again" >&2; exit 1; }; ` +
-	`( : <"$F" ) 2>/dev/null || { echo "could not open the install lock $F; refusing to install" >&2; exit 1; }; ` +
-	`exec 9<"$F"; ` +
-	`flock -w 600 9 || { echo "could not take the agent's install lock ($F) within 600 seconds: another install or a cache trim holds it; try again" >&2; exit 1; }; `
+	`[ -n "$J" ] || { echo "the install lock $F is not a regular file with one link owned by you (a symlink, a FIFO, a directory, a hard link, another user's file or missing): move it aside while no offload run or install is live, then install again" >&2; exit 1; }; ` +
+	`( : <>"$F" ) 2>/dev/null || { echo "could not open the install lock $F read-write; refusing to install" >&2; exit 1; }; ` +
+	`exec 9<>"$F"; ` +
+	`K=$(find -L /dev/fd/9 -prune -type f -links 1 -user "$U") || K=; ` +
+	`P=$(find "$F" -prune -type f 2>/dev/null) || P=; ` +
+	`[ -n "$K" ] && [ -n "$P" ] && [ "$F" -ef /dev/fd/9 ] || { echo "the file opened as the install lock $F is not a regular file with one link owned by you (it was swapped after the check); refusing to install" >&2; exit 1; }; ` +
+	`flock -w 1 /dev/null true || { echo "flock -w failed: the host's flock(1) must support -w (BusyBox's does not); refusing to install" >&2; exit 1; }; ` +
+	`flock -w 600 9 || { echo "could not take the agent's install lock ($F) within 600 seconds: another install or a cache trim holds it, or flock could not use descriptor 9 (a /bin/sh that closes it on exec: ksh93, mksh); try again" >&2; exit 1; }; `
+
+// shQuote quotes s as one POSIX word (also for fish and tcsh).
+func shQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// wrapPosix makes a script independent of the user's login shell: ssh hands the
+// command to that shell, which only has to run `exec sh -c '<script>'`, a
+// command line that fish, tcsh, csh, bash, zsh, dash and ksh all read the same.
+func wrapPosix(script string) string { return "exec sh -c " + shQuote(script) }
 
 // uploadScript is the remote script that stores stdin as the agent binary. The
 // temporary name is unique per install (two concurrent installs of one agent
@@ -256,7 +280,7 @@ func uploadScript(dir string) string {
 	var r [8]byte
 	rand.Read(r[:]) // never returns an error since Go 1.24 (it aborts the program instead)
 	part := dir[:len(dir)-1] + "/offload.part-" + hex.EncodeToString(r[:]) + `"`
-	return "set -e; mkdir -p " + dir + "; trap 'rm -f " + part + "' EXIT; cat > " + part +
+	return "set -e; ( umask 077; mkdir -p " + dir + " ); trap 'rm -f " + part + "' EXIT; cat > " + part +
 		"; chmod 755 " + part + "; mv " + part + " " + dir + "/offload"
 }
 
