@@ -178,7 +178,14 @@ func TestCheckEnvRefusesProxyNamesAndUserinfoValues(t *testing.T) {
 			t.Errorf("value %q was accepted", v)
 		}
 	}
-	for _, v := range []string{scheme + "host/path@x", scheme + "host?mail=a@b", "plain@text", scheme + "host:80", scheme + "tok@host", "ssh://git@host", scheme + "u@h?q=1"} {
+	// A login alone is a credential where it can be a token (https://TOKEN@host),
+	// and a password-less login is accepted only on the schemes naming an account.
+	for _, v := range []string{scheme + "tok@host", scheme + "u@h?q=1", "git://tok@host", "x HTTP://tok@host", "ssh://git:pw@host", "sftp://u:p@host"} {
+		if err := CheckEnv("MIRROR_URL", v); err == nil {
+			t.Errorf("value %q was accepted", v)
+		}
+	}
+	for _, v := range []string{scheme + "host/path@x", scheme + "host?mail=a@b", "plain@text", scheme + "host:80", "ssh://git@host", "sftp://git@host/x", "git+ssh://git@host"} {
 		if err := CheckEnv("MIRROR_URL", v); err != nil {
 			t.Errorf("value %q refused: %v", v, err)
 		}

@@ -122,9 +122,12 @@ failure) is reported as 75.
   bytes; the run was stopped`. A run can overshoot the cap by what it writes
   between two checks (about 10 seconds with the walk itself). Sizes are disk
   blocks (directories included), a hard-linked file counts once, and a tree of
-  more than four million entries, deeper than 128 levels, or holding a
-  directory that cannot be read counts as over any cap. The walk reads each directory in batches, so its memory does not grow
-  with the tree, and the sums saturate rather than wrap. After an agent crash, processes the run
+  more than four million entries, or deeper than 128 levels, counts as over any
+  cap. A directory removed during the walk counts nothing. Limit: a directory
+  the walk may not list (a run that chmods a subdirectory to 000) is counted by
+  its own blocks only and reported on stderr, so a run can hide files from the
+  run-directory cap that way. The walk reads each directory in batches, so its
+  memory does not grow with the tree, and the sums saturate rather than wrap. After an agent crash, processes the run
   started in their own process groups may survive it.
 - Installing the agent on the host by building it (`offload setup`, and the
   automatic install on the first command that finds no agent) takes the
@@ -136,10 +139,8 @@ failure) is reported as 75.
   cuts the module cache under an install. Uploading a binary with
   `--agent-binary` does not use the lock. The lock directory is mode 0700 and
   the file 0600 whatever the host's umask. The install script replaces a lock
-  file that is a symlink, not a regular file, or not owned by the user; it cannot
-  detect a hard-linked one, because a link-count test has no portable spelling
-  in `sh` (`stat -c %h` on Linux, `stat -f %l` on BSD and macOS), so that check
-  exists only for the run lock, which the agent itself reads.
+  file that is a symlink, not a regular file, not owned by the user, or with
+  more than one hard link (tested with POSIX `find -prune -links 1`).
 
 ## Behaviour notes (v0.2.2)
 

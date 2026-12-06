@@ -2,8 +2,10 @@ package agent
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"sort"
@@ -34,7 +36,7 @@ type cacheUnit struct {
 // error and keeps going.
 func trimUnits(units []cacheUnit, now time.Time, maxAge time.Duration, maxBytes int64) error {
 	var first error
-	var total int64
+	var total sizeSum
 	kept := units[:0:0]
 	for _, u := range units {
 		if maxAge > 0 && now.Sub(u.mod) > maxAge {
@@ -44,14 +46,14 @@ func trimUnits(units []cacheUnit, now time.Time, maxAge time.Duration, maxBytes 
 			continue
 		}
 		kept = append(kept, u)
-		total = addSat(total, u.size)
+		total.add(u.size)
 	}
-	if maxBytes <= 0 || total <= maxBytes {
+	if maxBytes <= 0 || !total.over(maxBytes) {
 		return first
 	}
-	sort.Slice(kept, func(i, j int) bool { return kept[i].mod.Before(kept[j].mod) })
+	sort.Slice(kept, func(i, j int) bool { return evictsBefore(kept[i].size, kept[i].mod, kept[j].size, kept[j].mod) })
 	for _, u := range kept {
-		if total <= maxBytes {
+		if !total.over(maxBytes) {
 			break
 		}
 		if err := removeTree(u.path); err != nil {
@@ -60,9 +62,51 @@ func trimUnits(units []cacheUnit, now time.Time, maxAge time.Duration, maxBytes 
 			}
 			continue
 		}
-		total -= u.size
+		total.sub(u.size)
 	}
 	return first
+}
+
+// sizeSum is a running total of sizes that neither wraps nor loses what an
+// eviction subtracts. A size of math.MaxInt64 is "unknown, over any cap"
+// (a tree the walk could not bound): it is counted apart, and the total is over
+// every cap until it is removed. The rest is summed exactly in 128 bits.
+type sizeSum struct {
+	hi, lo uint64
+	sat    int
+}
+
+func (s *sizeSum) add(size int64) {
+	if size == math.MaxInt64 {
+		s.sat++
+		return
+	}
+	var c uint64
+	s.lo, c = bits.Add64(s.lo, uint64(max(size, 0)), 0)
+	s.hi += c
+}
+
+func (s *sizeSum) sub(size int64) {
+	if size == math.MaxInt64 {
+		s.sat--
+		return
+	}
+	var b uint64
+	s.lo, b = bits.Sub64(s.lo, uint64(max(size, 0)), 0)
+	s.hi -= b
+}
+
+func (s *sizeSum) over(max int64) bool {
+	return s.sat > 0 || s.hi > 0 || s.lo > uint64(max)
+}
+
+// evictsBefore orders evictions: an unbounded tree first (it alone keeps the
+// total over the cap), then the oldest.
+func evictsBefore(sizeA int64, modA time.Time, sizeB int64, modB time.Time) bool {
+	if satA, satB := sizeA == math.MaxInt64, sizeB == math.MaxInt64; satA != satB {
+		return satA
+	}
+	return modA.Before(modB)
 }
 
 // removeTree is removeWritable; tests substitute one that fails or watches.
@@ -137,6 +181,12 @@ var (
 	maxTreeDepth = 128
 )
 
+// reportUnreadable records a directory the walk was not allowed to list; tests
+// substitute one that collects.
+var reportUnreadable = func(dir string) {
+	fmt.Fprintf(os.Stderr, "offload: cannot list %s: its contents are not counted\n", dir)
+}
+
 // walkDir calls visit on every entry under dir (not dir itself), in listing
 // batches. It returns false when visit does, or when the tree is deeper than
 // maxTreeDepth. Symbolic links are visited, not followed.
@@ -146,8 +196,21 @@ func walkDir(dir string, depth int, visit func(os.FileInfo) error) bool {
 	}
 	f, err := os.Open(dir)
 	if err != nil {
-		// A directory that cannot be read cannot be measured: it counts as
-		// over any cap (a run could otherwise hide a large tree behind chmod 000).
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			// Removed since it was listed (a build deletes its temporary
+			// directories while the walk runs): nothing is there to count.
+			return true
+		case errors.Is(err, fs.ErrPermission):
+			// Its own blocks were counted by the caller; what it holds cannot be
+			// listed, so it is not counted and the run is not killed for it. A
+			// run that chmods a subdirectory to 000 hides its content from the
+			// run-directory cap (README, "Limits").
+			reportUnreadable(dir)
+			return true
+		}
+		// Any other failure (descriptors, I/O): the tree cannot be measured and
+		// counts as over any cap.
 		return false
 	}
 	defer f.Close()
