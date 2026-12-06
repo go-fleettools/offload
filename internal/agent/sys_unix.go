@@ -32,6 +32,20 @@ func openLockFile(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }
 
+// openDir opens a directory to list it, refusing anything else: a FIFO or a
+// device swapped in for it after it was listed would block a plain open for
+// ever (O_NONBLOCK and O_DIRECTORY make that open fail at once), and a symlink
+// swapped in is not followed.
+func openDir(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_DIRECTORY, 0)
+}
+
+// notADir reports an openDir failure that means the entry is no longer the
+// directory it was listed as (replaced by a file, a FIFO or a symlink).
+func notADir(err error) bool {
+	return errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP)
+}
+
 func flockNB(f *os.File) error {
 	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {

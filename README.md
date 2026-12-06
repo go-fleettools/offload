@@ -79,8 +79,12 @@ failure) is reported as 75.
   (userinfo before the host) that would then be sent to the host, and because
   it names the workstation's network, not the host's. Any name containing
   `PROXY` is refused, and so is any value, under any name, that carries a URL
-  whose userinfo has a password (a colon between the user and the `@`). A
-  login alone (as in an `ssh` URL for `git@host`) is accepted. This is a heuristic, not a secret scanner:
+  whose userinfo has a password (a colon, or its `%3A` form, between the user
+  and the `@`). A login alone is refused too, since on `https` and the like it
+  is a token; only the account schemes `ssh`, `sftp`, `git+ssh`, `ssh+git` and
+  `svn+ssh` accept one (`ssh://git@host`). This is a heuristic, not a secret
+  scanner: a scheme-relative `//login@host`, or a URL hidden in another
+  shape, is not recognised, and
   a credential in another shape (a `MYSQL_DSN`-style `user:pass@tcp(host)`
   value, a bare token) is not recognised, so keep secrets out of what you
   forward. Your own proxy variables never reach `go` on the host: the agent
@@ -122,12 +126,18 @@ failure) is reported as 75.
   bytes; the run was stopped`. A run can overshoot the cap by what it writes
   between two checks (about 10 seconds with the walk itself). Sizes are disk
   blocks (directories included), a hard-linked file counts once, and a tree of
-  more than four million entries, or deeper than 128 levels, counts as over any
-  cap. A directory removed during the walk counts nothing. Limit: a directory
-  the walk may not list (a run that chmods a subdirectory to 000) is counted by
-  its own blocks only and reported on stderr, so a run can hide files from the
-  run-directory cap that way. The walk reads each directory in batches, so its
-  memory does not grow with the tree, and the sums saturate rather than wrap. After an agent crash, processes the run
+  more than four million entries, or 128 or more nested directory levels,
+  counts as over any cap, and so does an entry the system cannot measure (a
+  path longer than it accepts). A directory removed during the walk counts
+  nothing, and a directory is opened without following a symlink and without
+  blocking on a FIFO swapped in for it. Limit: a directory the walk may not
+  list (a run that chmods a subdirectory to 000), or may list but not search
+  (0400), is counted by its own blocks only, so a run can hide files from the
+  run-directory cap that way. The agent writes a line for it on its own stderr
+  on the host; the client shows the agent's stderr only when the agent fails
+  to start, so in a normal run that line stays on the host. The walk reads each
+  directory in batches, so its memory does not grow with the tree, and the sums
+  saturate rather than wrap. After an agent crash, processes the run
   started in their own process groups may survive it.
 - Installing the agent on the host by building it (`offload setup`, and the
   automatic install on the first command that finds no agent) takes the

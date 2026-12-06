@@ -211,11 +211,17 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 // symlink, a FIFO, another user's file) is unlinked and recreated, never
 // opened. A second hard link is detected with POSIX find (-prune -links 1
 // prints the path only for a link count of one) and the file is replaced too.
-// The umask of the rest of the script is the host's.
+// A find that is missing or rejects -links refuses the install: it never
+// unlinks a lock file it could not judge, since a replaced inode would break
+// the mutual exclusion with a trim that holds the old one. The umask of the rest of the script is the host's.
 const installLock = `L="$B/locks"; ` +
-	`( umask 077; mkdir -p "$L"; chmod 700 "$L"; ` +
-	`if [ -e "$L/install.lock" ] || [ -L "$L/install.lock" ]; then { [ -f "$L/install.lock" ] && [ ! -L "$L/install.lock" ] && [ -O "$L/install.lock" ] && [ -n "$(find "$L/install.lock" -prune -links 1)" ]; } || rm -f "$L/install.lock"; fi; ` +
-	`: >> "$L/install.lock"; chmod 600 "$L/install.lock" ); ` +
+	`( umask 077; mkdir -p "$L"; chmod 700 "$L"; F="$L/install.lock"; ` +
+	`if [ -e "$F" ] || [ -L "$F" ]; then ` +
+	`if [ -f "$F" ] && [ ! -L "$F" ] && [ -O "$F" ]; then ` +
+	`N=$(find "$F" -prune -links 1) || { echo "find(1) with -links is needed on the host to check the install lock; refusing to install" >&2; exit 1; }; ` +
+	`[ -n "$N" ] || rm -f "$F"; ` +
+	`else rm -f "$F"; fi; fi; ` +
+	`: >> "$F"; chmod 600 "$F" ) || exit 1; ` +
 	`command -v flock >/dev/null || { echo "flock(1) is needed on the host to install the agent" >&2; exit 1; }; ` +
 	`exec 9>>"$L/install.lock"; ` +
 	`flock -w 600 9 || { echo "could not take the agent's install lock ($L/install.lock) within 600 seconds: another install or a cache trim holds it; try again" >&2; exit 1; }; `

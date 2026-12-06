@@ -26,6 +26,10 @@ func openLockFile(path string) (*os.File, error) { return os.OpenFile(path, os.O
 
 func flockNB(*os.File) error { return errUnsupported }
 
+func openDir(path string) (*os.File, error) { return os.Open(path) }
+
+func notADir(error) bool { return false }
+
 type fileID struct{ dev, ino uint64 }
 
 func fileUsage(fi os.FileInfo) (int64, fileID, bool) { return fi.Size(), fileID{}, false }
