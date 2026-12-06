@@ -230,7 +230,9 @@ func TestNothingBlocksOnAFifo(t *testing.T) {
 // The stamp is renewed (its modification time moves) and created when missing.
 func TestTouchStampRenewsAndCreates(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "gc.stamp")
-	touchStamp(p)
+	if err := touchStamp(p); err != nil {
+		t.Fatal(err)
+	}
 	fi, err := os.Lstat(p)
 	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("%v %v", fi, err)
@@ -239,10 +241,40 @@ func TestTouchStampRenewsAndCreates(t *testing.T) {
 	if err := os.Chtimes(p, old, old); err != nil {
 		t.Fatal(err)
 	}
-	touchStamp(p)
+	if err := touchStamp(p); err != nil {
+		t.Fatal(err)
+	}
 	fi, err = os.Stat(p)
 	if err != nil || time.Since(fi.ModTime()) > time.Minute {
 		t.Errorf("the stamp was not renewed: %v %v", fi, err)
+	}
+}
+
+// A stamp that is not a plain file is refused with the safeOpen refusal itself
+// (not a later error on a nil file), and a walk's SkipDir and SkipAll end it
+// without an error wherever they come from.
+func TestTouchStampRefusalAndWalkSkips(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "l")
+	if err := os.Symlink(filepath.Join(dir, "target"), link); err != nil {
+		t.Skip(err)
+	}
+	if err := touchStamp(link); err == nil || errors.Is(err, os.ErrInvalid) {
+		t.Errorf("a symlink stamp: %v, want the open's own refusal (not an error on a nil file)", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "target")); err == nil {
+		t.Error("the stamp was written through a symlink")
+	}
+	file := filepath.Join(dir, "f")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, skip := range []error{filepath.SkipDir, filepath.SkipAll} {
+		for _, root := range []string{file, dir} {
+			if err := safeWalk(root, func(string, fs.DirEntry, error) error { return skip }); err != nil {
+				t.Errorf("safeWalk(%s) returning %v gave %v, want nil", root, skip, err)
+			}
+		}
 	}
 }
 

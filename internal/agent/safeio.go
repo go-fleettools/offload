@@ -80,12 +80,14 @@ func readSmallFile(path string) ([]byte, error) {
 // touchStamp makes the file's modification time now, creating it (0600) if it
 // is missing. It goes through createLockFile: a FIFO or a symlink at the path
 // is refused instead of blocking maybeGC (which holds gc.lock) or writing
-// through the link. A failure only means the stamp is not renewed.
-func touchStamp(path string) {
+// through the link. A failure only means the stamp is not renewed (the caller
+// ignores it); it is returned so a test can tell a refusal from a write.
+func touchStamp(path string) error {
 	f, err := createLockFile(path)
 	if err != nil {
-		return
+		return err
 	}
 	defer f.Close()
-	_, _ = f.WriteAt([]byte{'\n'}, 0)
+	_, err = f.WriteAt([]byte{'\n'}, 0)
+	return err
 }
