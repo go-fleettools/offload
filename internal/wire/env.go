@@ -75,7 +75,7 @@ func CheckEnv(name, value string) error {
 // hasUserinfo reports whether value contains a URL whose authority carries a
 // credential, whatever the variable is called: a password (a colon in the
 // userinfo) on any scheme, or a login alone on any scheme but the account
-// schemes (ssh, sftp, git+ssh, ssh+git), where the login can be a token.
+// schemes (ssh, sftp, git+ssh, ssh+git, svn+ssh), where the login can be a token.
 func hasUserinfo(value string) bool {
 	for rest := value; ; {
 		i := strings.Index(rest, "://")

@@ -35,7 +35,8 @@ func openLockFile(path string) (*os.File, error) {
 // openDir opens a directory to list it, refusing anything else: a FIFO or a
 // device swapped in for it after it was listed would block a plain open for
 // ever (O_NONBLOCK and O_DIRECTORY make that open fail at once), and a symlink
-// swapped in is not followed.
+// swapped in for the last path component is not followed. O_NOFOLLOW says
+// nothing of the parents: a parent swapped for a symlink is followed.
 func openDir(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_DIRECTORY, 0)
 }

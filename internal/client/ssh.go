@@ -213,7 +213,12 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 // prints the path only for a link count of one) and the file is replaced too.
 // A find that is missing or rejects -links refuses the install: it never
 // unlinks a lock file it could not judge, since a replaced inode would break
-// the mutual exclusion with a trim that holds the old one. The umask of the rest of the script is the host's.
+// the mutual exclusion with a trim that holds the old one. Limit: two installs
+// racing over a bad lock file can make one of them fail the find check (the
+// other unlinked the file between its test and its find) and print the find(1)
+// message though find works; the install is refused and a second try succeeds.
+// The subshell relies on set -e of the script (never `|| exit` after it: a
+// list context turns set -e off inside). The umask of the rest of the script is the host's.
 const installLock = `L="$B/locks"; ` +
 	`( umask 077; mkdir -p "$L"; chmod 700 "$L"; F="$L/install.lock"; ` +
 	`if [ -e "$F" ] || [ -L "$F" ]; then ` +
@@ -221,7 +226,7 @@ const installLock = `L="$B/locks"; ` +
 	`N=$(find "$F" -prune -links 1) || { echo "find(1) with -links is needed on the host to check the install lock; refusing to install" >&2; exit 1; }; ` +
 	`[ -n "$N" ] || rm -f "$F"; ` +
 	`else rm -f "$F"; fi; fi; ` +
-	`: >> "$F"; chmod 600 "$F" ) || exit 1; ` +
+	`: >> "$F"; chmod 600 "$F" ); ` +
 	`command -v flock >/dev/null || { echo "flock(1) is needed on the host to install the agent" >&2; exit 1; }; ` +
 	`exec 9>>"$L/install.lock"; ` +
 	`flock -w 600 9 || { echo "could not take the agent's install lock ($L/install.lock) within 600 seconds: another install or a cache trim holds it; try again" >&2; exit 1; }; `

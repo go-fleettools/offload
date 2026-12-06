@@ -41,7 +41,7 @@ func runInstallLock(t *testing.T, flockStatus string, wide bool) (b string, stde
 		}
 	}
 	marker := filepath.Join(t.TempDir(), "ran")
-	cmd := exec.Command("sh", "-c", "umask 022; B="+b+"; "+installLock+"touch "+marker)
+	cmd := exec.Command("sh", "-c", "set -e; umask 022; B="+b+"; "+installLock+"touch "+marker)
 	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
 	var se strings.Builder
 	cmd.Stderr = &se
@@ -116,7 +116,7 @@ func TestInstallLockReplacesANonRegularLockFile(t *testing.T) {
 		} else if err := mkfifo(lf); err != nil {
 			t.Skipf("no fifo: %v", err)
 		}
-		cmd := exec.Command("sh", "-c", "B="+b+"; "+installLock+"true")
+		cmd := exec.Command("sh", "-c", "set -e; B="+b+"; "+installLock+"true")
 		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%s: %v: %s", kind, err, out)
@@ -155,7 +155,7 @@ func TestInstallLockReplacesAHardLinkedLockFile(t *testing.T) {
 	if err := os.Link(other, lf); err != nil {
 		t.Skipf("no hard link: %v", err)
 	}
-	cmd := exec.Command("sh", "-c", "B="+b+"; "+installLock+"true")
+	cmd := exec.Command("sh", "-c", "set -e; B="+b+"; "+installLock+"true")
 	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
@@ -202,7 +202,7 @@ func runInstallLockOn(t *testing.T, fake map[string]string) (before os.FileInfo,
 	if serr != nil {
 		t.Fatal(serr)
 	}
-	cmd := exec.Command("sh", "-c", "B="+b+"; "+installLock+"touch "+filepath.Join(l, "ran"))
+	cmd := exec.Command("sh", "-c", "set -e; B="+b+"; "+installLock+"touch "+filepath.Join(l, "ran"))
 	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
 	var se strings.Builder
 	cmd.Stderr = &se
@@ -227,6 +227,48 @@ func TestInstallLockKeepsAHealthyLockFile(t *testing.T) {
 	}
 	if !os.SameFile(before, after) {
 		t.Error("a healthy install.lock was replaced by a new inode")
+	}
+}
+
+// A symlinked install.lock that cannot be removed (rm fails) refuses the
+// install and never reaches the file it points at: the lock subshell must obey
+// set -e, so a failed rm is not followed by `: >>` and chmod through the link.
+func TestInstallLockRefusesAnUnremovableSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	bin := t.TempDir()
+	for name, body := range map[string]string{"flock": "#!/bin/sh\nexit 0\n", "rm": "#!/bin/sh\nexit 1\n"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := filepath.Join(t.TempDir(), "offload")
+	l := filepath.Join(b, "locks")
+	if err := os.MkdirAll(l, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("v"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(l, "install.lock")); err != nil {
+		t.Skip(err)
+	}
+	cmd := exec.Command("sh", "-c", "set -e; B="+b+"; "+installLock+"touch "+filepath.Join(l, "ran"))
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+	if err := cmd.Run(); err == nil {
+		t.Error("the script went on past a lock file it could not remove")
+	}
+	if _, err := os.Stat(filepath.Join(l, "ran")); err == nil {
+		t.Error("the install ran")
+	}
+	fi, err := os.Stat(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o644 {
+		t.Errorf("the file behind the symlink was chmod'ed to %v", fi.Mode().Perm())
 	}
 }
 
