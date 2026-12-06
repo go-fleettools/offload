@@ -53,6 +53,7 @@ func TestWalkDirRecordsAListedButUnsearchableDirectory(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root searches a mode 0400 directory")
 	}
+	defer failOnPanic(t)
 	dir := t.TempDir()
 	ro := filepath.Join(dir, "ro")
 	for _, n := range []string{"a", "b", "c"} {

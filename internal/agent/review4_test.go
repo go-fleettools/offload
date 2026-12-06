@@ -45,6 +45,14 @@ func TestTreeSizeIsNotSaturatedByAVanishingDirectory(t *testing.T) {
 			_ = os.RemoveAll(filepath.Join(dir, string(rune('a'+i))))
 		}
 	}()
+	defer func() {
+		// An entry that vanished is skipped, not used: a nil FileInfo reaching the
+		// walk is a failure of this test, not a crash of the suite.
+		if r := recover(); r != nil {
+			<-done
+			t.Errorf("the walk used an entry that vanished: %v", r)
+		}
+	}()
 	for n := 0; n < 200; n++ {
 		if size, _ := treeSize(dir); size == math.MaxInt64 {
 			t.Fatal("a directory removed during the walk saturated the size")

@@ -8,6 +8,16 @@ import (
 	"testing"
 )
 
+// failOnPanic, deferred, turns a crash of the code under test (a nil FileInfo
+// used after a failed Info) into a failure of the test that reached it, so a
+// removed guard is caught by an assertion and not by luck.
+func failOnPanic(t *testing.T) {
+	t.Helper()
+	if r := recover(); r != nil {
+		t.Errorf("the code under test crashed: %v", r)
+	}
+}
+
 // The default depth bound is what the README states: 127 nested directories
 // below the root are measured, 128 are not (the tree counts as over any cap).
 func TestDefaultDepthBound(t *testing.T) {
