@@ -561,7 +561,9 @@ var mutants = []mutant{
 	skipGuard("the mkdir failure exit", `( umask 077; mkdir -p "$L" )`),
 	skipGuard("the directory find failure exit", `D=$(find "$L" -prune -type d -perm 700 -user "$U")`),
 	skipGuard("the lock find failure exit", `J=$(find "$F" -prune -type f -links 1 -user "$U")`),
-	skipGuard("the open failure exit", `exec 9<"$F"`),
+	// the open is tried in a subshell: a failed redirection of the special
+	// builtin exec ends a POSIX shell (dash) before any `||` could run
+	skipGuard("the open failure exit", `( : <"$F" ) 2>/dev/null`),
 	skipGuard("the flock wait failure exit", `flock -w 600 9`),
 	{"the directory refusal", `[ -n "$D" ] ||`, `true ||`},
 	{"the lock file refusal", `[ -n "$J" ] ||`, `true ||`},

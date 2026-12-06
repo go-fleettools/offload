@@ -245,7 +245,8 @@ const installLock = `L="$B/locks"; F="$L/install.lock"; ` +
 	`[ -n "$NR" ] || ( umask 077; set -C; : > "$F" ) 2>/dev/null || :; ` +
 	`J=$(find "$F" -prune -type f -links 1 -user "$U") || { echo "find(1) failed on the install lock $F; refusing to install" >&2; exit 1; }; ` +
 	`[ -n "$J" ] || { echo "the install lock $F is not a regular file with one link owned by you (a symlink, a FIFO, a directory, a hard link, another user's file or missing); remove it by hand, then install again" >&2; exit 1; }; ` +
-	`exec 9<"$F" || { echo "could not open the install lock $F; refusing to install" >&2; exit 1; }; ` +
+	`( : <"$F" ) 2>/dev/null || { echo "could not open the install lock $F; refusing to install" >&2; exit 1; }; ` +
+	`exec 9<"$F"; ` +
 	`flock -w 600 9 || { echo "could not take the agent's install lock ($F) within 600 seconds: another install or a cache trim holds it; try again" >&2; exit 1; }; `
 
 // uploadScript is the remote script that stores stdin as the agent binary. The
