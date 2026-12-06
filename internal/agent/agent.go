@@ -403,7 +403,7 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 }
 
 func readLoad(cfg Config) (float64, error) {
-	f, err := os.Open(cfg.LoadAvg)
+	f, err := openRead(cfg.LoadAvg)
 	if err != nil {
 		return 0, err
 	}
@@ -605,12 +605,23 @@ func sendArtifacts(o *out, h *wire.Hello, tr, outDir string) error {
 	var total int64
 	for _, rel := range rels {
 		full := filepath.Join(root, filepath.FromSlash(rel))
-		fi, err := os.Lstat(full)
-		if err != nil || !fi.Mode().IsRegular() {
-			continue
+		// One open, then every judgement on the descriptor: a path swapped for
+		// a symlink or a FIFO after it was listed is skipped, never read.
+		f, err := openRead(full)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) || notADir(err) {
+				continue
+			}
+			return err
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return err
 		}
 		total = addSat(total, fi.Size())
 		if total > maxArtifact {
+			f.Close()
 			return fmt.Errorf("results exceed %d bytes", int64(maxArtifact))
 		}
 		mode := int64(0o644)
@@ -618,13 +629,10 @@ func sendArtifacts(o *out, h *wire.Hello, tr, outDir string) error {
 			mode = 0o755
 		}
 		if err := tw.WriteHeader(&tar.Header{Name: rel, Mode: mode, Size: fi.Size(), Typeflag: tar.TypeReg}); err != nil {
+			f.Close()
 			return err
 		}
-		f, err := openArtifact(full)
-		if err != nil {
-			return err
-		}
-		_, err = io.Copy(tw, io.LimitReader(f, fi.Size()))
+		_, err = io.Copy(tw, io.LimitReader(artifactReader(f), fi.Size()))
 		f.Close()
 		if err != nil {
 			return err
@@ -639,8 +647,9 @@ func sendArtifacts(o *out, h *wire.Hello, tr, outDir string) error {
 	return o.frame(wire.TArtifactEnd, nil)
 }
 
-// openArtifact opens a result file; a variable so a test can make reads fail.
-var openArtifact = func(p string) (io.ReadCloser, error) { return os.Open(p) }
+// artifactReader is what a result file is read through; a variable so a test
+// can make reads fail.
+var artifactReader = func(f *os.File) io.Reader { return f }
 
 // chunker turns a byte stream into artifact frames of at most chunk bytes.
 type chunker struct {

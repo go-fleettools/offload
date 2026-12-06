@@ -181,9 +181,7 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 		stdin = f
 		script = uploadScript(dir)
 	} else {
-		script = "set -e; mkdir -p " + dir + `; B="$HOME/.cache/offload"; ` + installLock +
-			"GOBIN=" + dir + ` GOTOOLCHAIN=local GOENV=off GOMODCACHE="$B/gomod" GOCACHE="$B/gocache" GOPATH="$B/gopath" ` +
-			`"$HOME/sdk/go` + goVersion + `/bin/go" install github.com/go-fleettools/offload/cmd/offload@` + s.Agent
+		script = buildScript(dir, goVersion, s.Agent)
 	}
 	args := append(s.base(), "--", s.Host, script)
 	cmd := commandContext(ctx, s.prog(), args...)
@@ -194,6 +192,15 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 		return &Error{wire.CodeSetup, "installing the agent failed: " + clean(err.Error()) + ": " + trimMsg(errBuf.String())}
 	}
 	return nil
+}
+
+// buildScript is the whole remote script of a build-on-the-host install,
+// exactly as it is sent (a test runs it as built). Its `set -e` is load-bearing:
+// the install lock's subshell relies on it.
+func buildScript(dir, goVersion, agent string) string {
+	return "set -e; mkdir -p " + dir + `; B="$HOME/.cache/offload"; ` + installLock +
+		"GOBIN=" + dir + ` GOTOOLCHAIN=local GOENV=off GOMODCACHE="$B/gomod" GOCACHE="$B/gocache" GOPATH="$B/gopath" ` +
+		`"$HOME/sdk/go` + goVersion + `/bin/go" install github.com/go-fleettools/offload/cmd/offload@` + agent
 }
 
 // installLock is the start of the remote script of a build-on-the-host
@@ -208,28 +215,41 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 // silently. The directory and the lock file are created in a subshell under
 // umask 077 (0700 and 0600, and chmod'ed so a pre-existing wider mode is
 // narrowed). A lock file that is not a regular file owned by the caller (a
-// symlink, a FIFO, another user's file) is unlinked and recreated, never
-// opened. A second hard link is detected with POSIX find (-prune -links 1
-// prints the path only for a link count of one) and the file is replaced too.
-// A find that is missing or rejects -links refuses the install: it never
-// unlinks a lock file it could not judge, since a replaced inode would break
-// the mutual exclusion with a trim that holds the old one. Limit: two installs
-// racing over a bad lock file can make one of them fail the find check (the
-// other unlinked the file between its test and its find) and print the find(1)
-// message though find works; the install is refused and a second try succeeds.
-// The subshell relies on set -e of the script (never `|| exit` after it: a
-// list context turns set -e off inside). The umask of the rest of the script is the host's.
-const installLock = `L="$B/locks"; ` +
-	`( umask 077; mkdir -p "$L"; chmod 700 "$L"; F="$L/install.lock"; ` +
+// symlink, a FIFO, another user's file) or that has a second hard link
+// (detected with POSIX find: -prune -links 1 prints the path only for a link
+// count of one) is REPLACED by a new file renamed over it (rename(2) is atomic:
+// the path always names a file, and the old inode is never opened). A find that
+// is missing or rejects -links refuses the install, since a lock file that
+// cannot be judged is left as it is. The agent (internal/agent tryLock) refuses
+// such a file too, so it never locks one the install is about to replace.
+// After flock the script checks that the path still names the inode it opened
+// (regular, not a symlink, one link; the inode from ls -di is the same before
+// the open, after it and after the flock, so the open reached that inode) and
+// starts again if not, up to five times: two installs repairing one bad file at once, or a
+// file replaced under a waiting install, end with every holder on the SAME
+// inode or a refusal, never two installs (or a trim and an install) each
+// holding its own. The subshell relies on set -e of the script (never `|| exit`
+// after it: a list context turns set -e off inside). The umask of the rest of
+// the script is the host's.
+const installLock = `L="$B/locks"; F="$L/install.lock"; ` +
+	`command -v flock >/dev/null || { echo "flock(1) is needed on the host to install the agent" >&2; exit 1; }; ` +
+	`( umask 077; mkdir -p "$L"; chmod 700 "$L" ); ` +
+	`n=0; while :; do ` +
+	`( umask 077; R=; ` +
 	`if [ -e "$F" ] || [ -L "$F" ]; then ` +
+	`if [ -d "$F" ] && [ ! -L "$F" ]; then echo "the install lock $F is a directory; refusing to install" >&2; exit 1; fi; ` +
 	`if [ -f "$F" ] && [ ! -L "$F" ] && [ -O "$F" ]; then ` +
 	`N=$(find "$F" -prune -links 1) || { echo "find(1) with -links is needed on the host to check the install lock; refusing to install" >&2; exit 1; }; ` +
-	`[ -n "$N" ] || rm -f "$F"; ` +
-	`else rm -f "$F"; fi; fi; ` +
-	`: >> "$F"; chmod 600 "$F" ); ` +
-	`command -v flock >/dev/null || { echo "flock(1) is needed on the host to install the agent" >&2; exit 1; }; ` +
-	`exec 9>>"$L/install.lock"; ` +
-	`flock -w 600 9 || { echo "could not take the agent's install lock ($L/install.lock) within 600 seconds: another install or a cache trim holds it; try again" >&2; exit 1; }; `
+	`[ -n "$N" ] || R=1; ` +
+	`else R=1; fi; fi; ` +
+	`if [ -n "$R" ]; then T="$F.new.$$"; : > "$T"; chmod 600 "$T"; mv -f "$T" "$F"; ` +
+	`else : >> "$F"; chmod 600 "$F"; fi ); ` +
+	`X=$(ls -di "$F" 2>/dev/null || :); exec 9>>"$F"; Y=$(ls -di "$F" 2>/dev/null || :); ` +
+	`flock -w 600 9 || { echo "could not take the agent's install lock ($F) within 600 seconds: another install or a cache trim holds it; try again" >&2; exit 1; }; ` +
+	`Z=$(ls -di "$F" 2>/dev/null || :); ` +
+	`if [ -f "$F" ] && [ ! -L "$F" ] && [ "$X" = "$Y" ] && [ "$Y" = "$Z" ] && [ -n "$(find "$F" -prune -links 1)" ]; then break; fi; ` +
+	`n=$((n+1)); [ "$n" -lt 5 ] || { echo "the install lock $F keeps being replaced; refusing to install" >&2; exit 1; }; ` +
+	`exec 9>&-; done; `
 
 // uploadScript is the remote script that stores stdin as the agent binary. The
 // temporary name is unique per install (two concurrent installs of one agent

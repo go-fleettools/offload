@@ -238,7 +238,7 @@ func TestInstallLockRefusesAnUnremovableSymlink(t *testing.T) {
 		t.Skip("needs sh")
 	}
 	bin := t.TempDir()
-	for name, body := range map[string]string{"flock": "#!/bin/sh\nexit 0\n", "rm": "#!/bin/sh\nexit 1\n"} {
+	for name, body := range map[string]string{"flock": "#!/bin/sh\nexit 0\n", "mv": "#!/bin/sh\nexit 1\n"} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -269,6 +269,81 @@ func TestInstallLockRefusesAnUnremovableSymlink(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o644 {
 		t.Errorf("the file behind the symlink was chmod'ed to %v", fi.Mode().Perm())
+	}
+}
+
+// The script is run exactly as Install sends it, with no `set -e` of the test's
+// own: the lock's subshell relies on the script's `set -e`, so a failing step
+// (chmod of the locks directory here) must stop it before the install runs.
+// Deleting `set -e;` from buildScript makes this test red.
+func TestBuildScriptStopsWhenTheLockSetupFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	home := t.TempDir()
+	bin := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "installed")
+	realChmod, err := exec.LookPath("chmod")
+	if err != nil {
+		t.Skip(err)
+	}
+	fakes := map[string]string{
+		"flock": "#!/bin/sh\nexit 0\n",
+		"chmod": "#!/bin/sh\n[ \"$1\" = 700 ] && exit 1\nexec " + realChmod + " \"$@\"\n",
+	}
+	for name, body := range fakes {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	goBin := filepath.Join(home, "sdk", "go1.99.9", "bin")
+	if err := os.MkdirAll(goBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goBin, "go"), []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", buildScript(`"$HOME/.cache/offload/bin/v1"`, "1.99.9", "v1.0.0"))
+	cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+bin+":"+os.Getenv("PATH"))
+	if err := cmd.Run(); err == nil {
+		t.Error("the script went on after the lock setup failed")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the install ran without its lock")
+	}
+}
+
+// A lock file replaced while an install waited for flock (another install
+// repairing the same bad file, or anything else) leaves this install holding an
+// unlinked inode: the script must notice and take the lock again. The fake flock
+// replaces the file during its first call and logs every call.
+func TestInstallLockRetakesAReplacedLockFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	bin := t.TempDir()
+	b := filepath.Join(t.TempDir(), "offload")
+	l := filepath.Join(b, "locks")
+	if err := os.MkdirAll(l, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(t.TempDir(), "calls")
+	lf := filepath.Join(l, "install.lock")
+	flock := "#!/bin/sh\necho x >> " + log + "\nif [ ! -e " + log + ".done ]; then : > " + log + ".done; : > " + lf + ".other; mv -f " + lf + ".other " + lf + "; fi\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(bin, "flock"), []byte(flock), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", "set -e; B="+b+"; "+installLock+"true")
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	calls, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(calls), "x"); got != 2 {
+		t.Errorf("flock was called %d times, want 2 (a replaced lock file must be locked again)", got)
 	}
 }
 

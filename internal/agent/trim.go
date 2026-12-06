@@ -211,8 +211,9 @@ func walkDir(dir string, depth int, visit func(os.FileInfo) error) bool {
 			reportUnreadable(dir)
 			return true
 		}
-		// Any other failure (descriptors, I/O): the tree cannot be measured and
-		// counts as over any cap.
+		// Any other failure to OPEN (descriptors, I/O): the tree cannot be
+		// measured and counts as over any cap. A failure while LISTING an open
+		// directory is different: see the end of the loop.
 		return false
 	}
 	defer f.Close()
@@ -245,7 +246,7 @@ func walkDir(dir string, depth int, visit func(os.FileInfo) error) bool {
 				return false
 			}
 		}
-		if err != nil { // io.EOF, or a read error: what was listed counts
+		if err != nil { // io.EOF, or a read error (EIO): what was listed counts; the rest of that directory is not counted, as for an unlistable one (README, "Limits")
 			return true
 		}
 		if len(ents) == 0 {

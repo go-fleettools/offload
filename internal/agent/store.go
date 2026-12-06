@@ -219,7 +219,7 @@ func keepFresh(dir string, period time.Duration) (stop func()) {
 func (s store) materialize(m []wire.Entry, dest string) error {
 	now := time.Now()
 	for _, e := range m {
-		src, err := os.Open(s.path(e.Hash))
+		src, err := openRead(s.path(e.Hash))
 		if err != nil {
 			return fmt.Errorf("object for %s: %w", e.Path, err)
 		}
