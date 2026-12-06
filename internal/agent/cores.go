@@ -107,7 +107,7 @@ func ReadTopology(sysCPU string) ([][]int, error) {
 	seen := map[int]bool{}
 	var groups [][]int
 	for n := 0; ; n++ {
-		b, err := os.ReadFile(filepath.Join(sysCPU, fmt.Sprintf("cpu%d", n), "topology", "thread_siblings_list"))
+		b, err := readSmallFile(filepath.Join(sysCPU, fmt.Sprintf("cpu%d", n), "topology", "thread_siblings_list"))
 		if err != nil {
 			if n == 0 {
 				return nil, err

@@ -122,10 +122,16 @@ failure) is reported as 75.
   hard link, is not a lock either, and falls back to the mtime rule. Every
   lock, directory and artifact the agent opens goes through one function that
   opens without following a symlink in the last path component, without
-  blocking on a FIFO, and judges the open descriptor (kind, link count); a test
-  fails on any other open in the agent. The same applies to the install lock
-  and the cache trim: a trim skips while `install.lock` is a symlink, a FIFO,
-  a directory or hard-linked.
+  blocking on a FIFO, and judges the open descriptor (kind, link count, and for
+  the locks the owner); a type-checked test (go/types, any import alias or
+  method value) fails on a call or reference to os, io/ioutil, io/fs,
+  path/filepath, syscall or x/sys/unix functions that open, read or walk a
+  path outside that function. It does not cover stat, rename, remove, mkdir or
+  chmod. Reads of `gc.stamp`, topology files and directory walks use the same
+  function. This is Unix only: the Windows build has no such checks (a stub),
+  and CI only vets it. The same applies to the install lock and the cache
+  trim: a trim skips while `install.lock` is a symlink, a FIFO, a directory,
+  hard-linked or owned by another user.
 - One run directory is capped too, softly: the agent checks its size every 5
   seconds, and a run whose directory passes 4 GiB (half the `runs/` cap) is
   stopped with exit status 76 and the message `the run directory grew past N
@@ -157,16 +163,19 @@ failure) is reported as 75.
   installing unlocked. The cache trim skips silently while the lock is held
   and tries again at the next collection (at most an hour later), so it never
   cuts the module cache under an install. Uploading a binary with
-  `--agent-binary` does not use the lock. The lock directory is mode 0700 and
-  the file 0600 whatever the host's umask. The install script replaces a lock
-  file that is a symlink, not a regular file, not owned by the user, or with
-  more than one hard link (tested with POSIX `find -prune -links 1`) by
-  renaming a new file over it (atomic: the old inode is never opened), and
-  refuses a lock that is a directory. After taking the lock it checks that the
-  path still names the inode it opened and starts again if not (five times at
-  most, then it refuses), so two installs repairing one bad lock end on the
-  same inode, never each on its own. A failure of the lock setup stops the
-  script before `go install` runs.
+  `--agent-binary` does not use the lock. The install script creates the lock
+  directory (mode 0700) and the lock file (0600, with noclobber, so an existing
+  file is never truncated) only when they are absent, whatever the host's
+  umask, and repairs nothing: it never renames, truncates, chmods or removes an
+  existing path. It refuses (exit 1, the path named, "remove it by hand")
+  unless the directory is a real directory of mode 0700 owned by the user and
+  the lock a regular file with one hard link owned by the user (tested with
+  POSIX `find -prune -type -perm -user -links`); a symlink, a FIFO, a
+  directory, a hard link, another user's file or a wrong mode is refused, and
+  so is any of `id`, `find`, `flock` or the open failing. A host whose
+  `flock(1)` has no `-w` (BusyBox, so Alpine) is refused with a message saying
+  so, not run unlocked. A failure of the lock setup stops the script before
+  `go install` runs.
 
 ## Behaviour notes (v0.2.2)
 

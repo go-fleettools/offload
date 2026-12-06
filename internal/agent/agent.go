@@ -428,7 +428,7 @@ func maybeGC(base string, quiesce func(trim func() error) error) {
 		return
 	}
 	defer l.release()
-	_ = os.WriteFile(stamp, nil, 0o600)
+	touchStamp(stamp)
 	p := DefaultGC
 	p.Quiesce = quiesce
 	_ = GC(base, time.Now(), p)
@@ -566,7 +566,7 @@ func sendArtifacts(o *out, h *wire.Hello, tr, outDir string) error {
 		for _, e := range h.Manifest {
 			known[e.Path] = true
 		}
-		_ = filepath.WalkDir(tr, func(p string, d fs.DirEntry, err error) error {
+		_ = safeWalk(tr, func(p string, d fs.DirEntry, err error) error {
 			if err != nil || !d.Type().IsRegular() {
 				return nil
 			}
@@ -581,7 +581,7 @@ func sendArtifacts(o *out, h *wire.Hello, tr, outDir string) error {
 		})
 	case h.Op == "build" && h.BuildOut:
 		root = outDir
-		ents, err := os.ReadDir(outDir)
+		ents, err := safeReadDir(outDir)
 		if err != nil {
 			return err
 		}

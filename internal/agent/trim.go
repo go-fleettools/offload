@@ -115,7 +115,7 @@ var removeTree = removeWritable
 // removeWritable removes a tree whose directories may be read-only (the module
 // cache is created 0555).
 func removeWritable(path string) error {
-	_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+	_ = safeWalk(path, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && d.IsDir() {
 			_ = os.Chmod(p, 0o700)
 		}
@@ -264,7 +264,7 @@ var listBatch = func(f *os.File, n int) ([]os.DirEntry, error) { return f.ReadDi
 // fileUnits lists every regular file under root.
 func fileUnits(root string) []cacheUnit {
 	var us []cacheUnit
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	_ = safeWalk(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
@@ -291,7 +291,7 @@ func modUnits(root string) []cacheUnit {
 	// Each cache/vcs/<hash> is one bare git repository: cutting single packs or
 	// objects out of it corrupts it, so it goes whole or stays. The tiny
 	// <hash>.info and <hash>.lock files beside it are left alone.
-	if ents, err := os.ReadDir(vcsDir); err == nil {
+	if ents, err := safeReadDir(vcsDir); err == nil {
 		for _, e := range ents {
 			if ext := filepath.Ext(e.Name()); ext == ".lock" || ext == ".info" {
 				continue
@@ -301,7 +301,7 @@ func modUnits(root string) []cacheUnit {
 			us = append(us, cacheUnit{p, mod, size})
 		}
 	}
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	_ = safeWalk(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() || p == root {
 			return nil
 		}

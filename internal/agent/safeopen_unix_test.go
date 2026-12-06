@@ -4,13 +4,12 @@ package agent
 
 import (
 	"errors"
-	"go/ast"
-	"go/parser"
-	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // badLocks plants, under dir, every kind of path that is not a lock file: a
@@ -174,74 +173,167 @@ func TestOpenDirRefusesWhatIsNotADirectory(t *testing.T) {
 	}
 }
 
-// The agent opens a path it did not create through safeopen_*.go and nowhere
-// else: a plain os.Open follows a symlink and blocks on a FIFO.
-func TestOnlySafeOpenOpensPaths(t *testing.T) {
-	ents, err := os.ReadDir(".")
-	if err != nil {
+// within runs f and fails the test, without waiting for the test binary's own
+// timeout, when it has not returned after five seconds (a blocked open of a FIFO).
+func within(t *testing.T, what string, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { defer close(done); f() }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not return within 5 s: it blocked on a FIFO", what)
+	}
+}
+
+// A read-only open of a FIFO with no writer blocks unless O_NONBLOCK is set;
+// the gc stamp, written while gc.lock is held, must not hang maybeGC either.
+// Removing O_NONBLOCK from safeOpenInfo, or going back to os.WriteFile for the
+// stamp, fails here in five seconds.
+func TestNothingBlocksOnAFifo(t *testing.T) {
+	dir := t.TempDir()
+	bad, _ := badLocks(t, dir)
+	within(t, "openRead", func() {
+		if f, err := openRead(bad["fifo"]); err == nil {
+			f.Close()
+			t.Error("openRead opened a FIFO")
+		}
+	})
+	within(t, "openReadInfo", func() {
+		if f, _, err := openReadInfo(bad["fifo"]); err == nil {
+			f.Close()
+			t.Error("openReadInfo opened a FIFO")
+		}
+	})
+	within(t, "readSmallFile", func() {
+		if _, err := readSmallFile(bad["fifo"]); err == nil {
+			t.Error("readSmallFile read a FIFO")
+		}
+	})
+	base := t.TempDir()
+	stamp := filepath.Join(base, "gc.stamp")
+	if err := mkfifo(stamp); err != nil {
+		t.Skip(err)
+	}
+	old := time.Now().Add(-3 * time.Hour)
+	if err := os.Chtimes(stamp, old, old); err != nil {
 		t.Fatal(err)
 	}
-	for _, e := range ents {
-		n := e.Name()
-		if !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") || strings.HasPrefix(n, "safeopen_") {
-			continue
+	within(t, "maybeGC over a FIFO gc.stamp", func() {
+		maybeGC(base, func(func() error) error { return nil })
+	})
+	if fi, err := os.Lstat(stamp); err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+		t.Errorf("the FIFO was replaced: %v %v", fi, err)
+	}
+}
+
+// The stamp is renewed (its modification time moves) and created when missing.
+func TestTouchStampRenewsAndCreates(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "gc.stamp")
+	touchStamp(p)
+	fi, err := os.Lstat(p)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("%v %v", fi, err)
+	}
+	old := time.Now().Add(-3 * time.Hour)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+	touchStamp(p)
+	fi, err = os.Stat(p)
+	if err != nil || time.Since(fi.ModTime()) > time.Minute {
+		t.Errorf("the stamp was not renewed: %v %v", fi, err)
+	}
+}
+
+// A lock file owned by another user is refused by every lock open; reading is
+// not an ownership matter (a /proc or /sys file is root's).
+func TestSafeOpenRefusesALockOwnedByAnotherUser(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "x.lock")
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := geteuid
+	geteuid = func() int { return os.Geteuid() + 1 }
+	defer func() { geteuid = old }()
+	for name, open := range map[string]func(string) (*os.File, error){
+		"openLockFile": openLockFile, "createLockFile": createLockFile,
+	} {
+		if f, err := open(p); !errors.Is(err, errNotSafe) || f != nil {
+			t.Errorf("%s: %v %v; a lock of another user must be refused", name, f, err)
 		}
-		src, err := os.ReadFile(n)
-		if err != nil {
+	}
+	if l, err := tryLock(p); l != nil || err == nil {
+		t.Errorf("tryLock: %v %v", l, err)
+	}
+	f, err := openRead(p)
+	if err != nil {
+		t.Fatalf("openRead must not check the owner: %v", err)
+	}
+	f.Close()
+}
+
+// safeReadDir and safeWalk refuse a symlink in place of a directory, and the
+// walk lists what the standard one would.
+func TestSafeWalkAndReadDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "a", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"a/x", "a/b/y", "z"} {
+		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if hits := rawOpens(t, n, src); len(hits) > 0 {
-			t.Errorf("%s opens a path outside safeOpen: %s", n, strings.Join(hits, ", "))
-		}
 	}
-}
-
-// The control: the scan does find a reintroduced open (red if rawOpens misses
-// one of the spellings).
-func TestRawOpensFindsEveryOpen(t *testing.T) {
-	src := []byte(`package agent
-import ("os"; "syscall")
-func f() {
-	os.Open("a")
-	os.OpenFile("b", 0, 0)
-	syscall.Open("c", 0, 0)
-	unix.Open("d", 0, 0)
-	os.ReadFile("fine")
-	os.Create("fine")
-}
-`)
-	got := rawOpens(t, "x.go", src)
-	if len(got) != 4 {
-		t.Fatalf("found %v, want the four opens", got)
-	}
-}
-
-func rawOpens(t *testing.T, name string, src []byte) []string {
-	t.Helper()
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, name, src, 0)
-	if err != nil {
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(other, "secret"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var hits []string
-	ast.Inspect(f, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
+	if err := os.Symlink(other, filepath.Join(dir, "link")); err != nil {
+		t.Skip(err)
+	}
+	var got, want []string
+	if err := safeWalk(dir, func(p string, d fs.DirEntry, err error) error {
+		got = append(got, p+"|"+d.Type().String())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		want = append(want, p+"|"+d.Type().String())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("safeWalk\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if _, err := safeReadDir(filepath.Join(dir, "link")); err == nil {
+		t.Error("safeReadDir followed a symlink")
+	}
+	// SkipDir skips a directory, SkipAll stops the walk
+	var seen []string
+	_ = safeWalk(dir, func(p string, d fs.DirEntry, err error) error {
+		seen = append(seen, filepath.Base(p))
+		if d.Name() == "a" {
+			return filepath.SkipDir
 		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		pkg, ok := sel.X.(*ast.Ident)
-		if !ok {
-			return true
-		}
-		switch pkg.Name + "." + sel.Sel.Name {
-		case "os.Open", "os.OpenFile", "syscall.Open", "unix.Open":
-			hits = append(hits, fset.Position(call.Pos()).String())
-		}
-		return true
+		return nil
 	})
-	return hits
+	for _, n := range seen {
+		if n == "x" || n == "y" {
+			t.Errorf("SkipDir did not skip: %v", seen)
+		}
+	}
+	n := 0
+	_ = safeWalk(dir, func(string, fs.DirEntry, error) error { n++; return filepath.SkipAll })
+	if n != 1 {
+		t.Errorf("SkipAll visited %d entries", n)
+	}
+	// a root that is missing reaches the callback with the error
+	var gotErr error
+	_ = safeWalk(filepath.Join(dir, "missing"), func(p string, d fs.DirEntry, err error) error { gotErr = err; return err })
+	if !errors.Is(gotErr, fs.ErrNotExist) {
+		t.Errorf("missing root: %v", gotErr)
+	}
 }

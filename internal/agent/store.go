@@ -277,7 +277,7 @@ func GC(base string, now time.Time, p GCPolicy) error {
 		}
 	}
 	runs := filepath.Join(base, "runs")
-	ents, err := os.ReadDir(runs)
+	ents, err := safeReadDir(runs)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		note(err)
 	}
@@ -343,7 +343,7 @@ func GC(base string, now time.Time, p GCPolicy) error {
 	var objs []obj
 	var total sizeSum
 	root := filepath.Join(base, "objects")
-	note(filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	note(safeWalk(root, func(path string, d fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
