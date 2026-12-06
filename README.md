@@ -123,15 +123,25 @@ failure) is reported as 75.
   lock, directory and artifact the agent opens goes through one function that
   opens without following a symlink in the last path component, without
   blocking on a FIFO, and judges the open descriptor (kind, link count, and for
-  the locks the owner); a type-checked test (go/types, any import alias or
-  method value) fails on a call or reference to os, io/ioutil, io/fs,
-  path/filepath, syscall or x/sys/unix functions that open, read or walk a
-  path outside that function. It does not cover stat, rename, remove, mkdir or
-  chmod. Reads of `gc.stamp`, topology files and directory walks use the same
-  function. This is Unix only: the Windows build has no such checks (a stub),
-  and CI only vets it. The same applies to the install lock and the cache
-  trim: a trim skips while `install.lock` is a symlink, a FIFO, a directory,
-  hard-linked or owned by another user.
+  the locks the owner). A type-checked test (go/types: any import alias, dot
+  import or method value) scans every package of the module, for the host,
+  linux, darwin and windows, and fails on a reference to ANY function of os,
+  syscall, io/ioutil, io/fs, path/filepath, os/exec, archive/zip, archive/tar,
+  net, net/http, plugin or debug/*, or any method of `os.Root` or an `fs.FS`,
+  unless it is in a table that names the package directory, the symbol and the
+  reason (a row nothing uses fails too), or is a pure string/process function
+  (`filepath.Join`, `os.Getenv`...). Methods of an open `*os.File`, `FileInfo`
+  and `DirEntry` are not flagged: they act on a descriptor. It also fails on
+  an import of `golang.org/x/sys`, of cgo, and on `//go:linkname`. The table
+  allows stat, lstat, rename, remove, mkdir and the like, which act on a name
+  and never follow a link; it does not make them safe against a swapped parent
+  directory. Reads of `gc.stamp`, topology files and directory walks use the
+  safe function. The agent is Unix only: it does not run on Windows at all
+  (taking the run lock returns "unsupported"), the Windows build has no such
+  checks (a stub), and CI only vets it. The same applies to the install lock and the
+  cache trim: a trim skips while `install.lock` is a symlink, a FIFO, a
+  directory, hard-linked or owned by another user, or while the locks
+  directory is not safe (see below).
 - One run directory is capped too, softly: the agent checks its size every 5
   seconds, and a run whose directory passes 4 GiB (half the `runs/` cap) is
   stopped with exit status 76 and the message `the run directory grew past N
@@ -167,15 +177,34 @@ failure) is reported as 75.
   directory (mode 0700) and the lock file (0600, with noclobber, so an existing
   file is never truncated) only when they are absent, whatever the host's
   umask, and repairs nothing: it never renames, truncates, chmods or removes an
-  existing path. It refuses (exit 1, the path named, "remove it by hand")
-  unless the directory is a real directory of mode 0700 owned by the user and
-  the lock a regular file with one hard link owned by the user (tested with
-  POSIX `find -prune -type -perm -user -links`); a symlink, a FIFO, a
-  directory, a hard link, another user's file or a wrong mode is refused, and
-  so is any of `id`, `find`, `flock` or the open failing. A host whose
-  `flock(1)` has no `-w` (BusyBox, so Alpine) is refused with a message saying
-  so, not run unlocked. A failure of the lock setup stops the script before
-  `go install` runs.
+  existing path. It refuses (exit 1, the path named) unless the directory is a
+  real directory owned by the user that nobody else can write to (no group or
+  other write bit: 0700, 0755, 0750 and setgid 02755 are accepted, and a
+  directory with an ACL too), and the lock a regular file with one hard link
+  owned by the user (tested with POSIX `find -prune -type -perm -user -links`);
+  a symlink, a FIFO, a directory, a hard link, another user's file or a
+  group- or world-writable directory is refused, and so is any of `id`,
+  `find`, `flock` or the open failing. The agent applies the same predicate
+  (a test compares the two on eleven shapes).
+  **Upgrading from v0.2.1**: a locks directory made by v0.2.1 under a umask of
+  022 (mode 0755) is accepted as it is. If a host refuses with a writable
+  directory, run `chmod go-w` on the locks directory the message names; never
+  remove it, since another install may hold the lock in it. The lock is opened
+  read-write (`<>`), because NFSv4 refuses a lock on a read-only descriptor,
+  and a probe (`flock -w 1 /dev/null true`) refuses a host whose `flock(1)` has
+  no `-w` (BusyBox, so Alpine), with a message saying so, not run unlocked. A
+  failure of the lock setup stops the script before `go install` runs.
+  The script is sent as `exec sh -c '<script>'`, so the user's login shell only
+  has to parse that one line: it is tested under dash, bash, zsh, ksh, mksh,
+  busybox sh, tcsh and fish (the `'\''` quoting reads the same in all eight;
+  CI installs them). One caveat: where `sh` is ksh93 or mksh, `exec 9<>` is
+  close-on-exec, which is fine here since `flock` and the build run in the
+  same shell. A same-user process that swaps the directory or the lock between
+  the check and the open is not a boundary (it could write the module cache
+  anyway); the open is done first, the descriptor judged (`-ef /dev/fd/9`),
+  so a swapped link is refused, and a dangling symlink swapped in can at most
+  create an empty file inside the locks directory. The lock tests need Linux
+  (`/dev/fd`, `flock(1)`); they skip elsewhere and fail under `CI`.
 
 ## Behaviour notes (v0.2.2)
 

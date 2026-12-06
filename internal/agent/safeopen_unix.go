@@ -23,11 +23,11 @@ const (
 var errNotSafe = errors.New("not a plain file of the expected kind")
 
 // safeOpen is the only way the agent opens a path it did not create itself. A
-// type-checked scan (TestOnlySafeOpenOpensPaths) refuses every reference, by
-// any import alias or as a function value, to the open, read-file, read-dir and
-// walk functions of os, io/fs, path/filepath, io/ioutil, syscall and x/sys/unix
-// outside safeopen_*.go; stat, rename, remove, mkdir and chmod are not covered.
-// The
+// type-checked scan of every package of the module (TestEveryPathFunctionIsNamed)
+// refuses any reference, by any import alias or as a function value, to a
+// function of os, syscall, io/fs, io/ioutil, path/filepath, os/exec and the
+// other packages that take a path, unless a named table allows it with a
+// reason; the opens are allowed in safeopen_*.go only. The
 // last path component is never followed (O_NOFOLLOW: a symlink fails with ELOOP,
 // a dangling one too, even when creating), the open never blocks on a FIFO or a
 // device (O_NONBLOCK), and every judgement is made on the descriptor (fstat), so
@@ -79,6 +79,31 @@ func safeOpenInfo(path string, flag int, w want) (*os.File, os.FileInfo, error) 
 		return nil, nil, fmt.Errorf("%s: %w", path, errNotSafe)
 	}
 	return f, fi, nil
+}
+
+// CheckLocksDir judges the directory that holds the lock files, the one way the
+// install script and the agent both do (a test runs the script and this function
+// over the same shapes and requires the same verdict): a real directory (not a
+// symlink or a file), owned by the caller, that neither group nor others can
+// write to. Nothing else is asked, so a directory a v0.2.1 install left at
+// 0755, or one that carries a setgid bit or an inherited ACL, is accepted.
+// The message never advises removing it: it holds the live core locks, and
+// removing them lets two runs share a core.
+func CheckLocksDir(path string) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	st, isStat := fi.Sys().(*syscall.Stat_t)
+	switch {
+	case !fi.IsDir():
+		return fmt.Errorf("%s is not a real directory (a symlink or a file): the lock files live there, so move it aside only while no offload run or install is live", path)
+	case !isStat || int(st.Uid) != geteuid():
+		return fmt.Errorf("%s is not owned by the user the agent runs as: the lock files live there, so do not remove it; have its owner or root fix the owner", path)
+	case fi.Mode().Perm()&0o022 != 0:
+		return fmt.Errorf("%s is writable by group or others (mode %04o): run chmod go-w on it, do not remove it, it holds the live lock files", path, fi.Mode().Perm())
+	}
+	return nil
 }
 
 // openLockFile opens an existing lock file: a regular file with one link.

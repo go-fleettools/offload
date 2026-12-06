@@ -7,149 +7,350 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io/fs"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 )
 
-// forbiddenPathFuncs are the functions that open, read, write or walk a path
-// they are given, and so follow a symlink in the last component or block on a
-// FIFO: only safeopen_*.go may reach them. Stat, rename, remove, mkdir and
-// chmod are not in the list.
-var forbiddenPathFuncs = map[string][]string{
-	"os":                    {"Open", "OpenFile", "ReadFile", "WriteFile", "Create", "ReadDir", "OpenRoot", "OpenInRoot"},
-	"io/ioutil":             {"ReadFile", "WriteFile", "ReadDir"},
-	"io/fs":                 {"WalkDir", "ReadFile", "ReadDir", "Glob"},
-	"path/filepath":         {"Walk", "WalkDir", "Glob"},
-	"syscall":               {"Open", "Openat"},
-	"golang.org/x/sys/unix": {"Open", "Openat", "Openat2"},
+// The scan is a deny-list turned inside out: EVERY function of the packages that
+// take a path (or run a program, or open a connection) is a finding, except the
+// ones named in allowedPathFuncs below, each with the reason it is safe where it
+// is. A new function of the standard library that opens a path is therefore
+// caught the day it is used, not the day someone remembers to list it.
+var trackedPkgs = []string{
+	"os", "syscall", "io/ioutil", "io/fs", "path/filepath", "os/exec", "archive/zip",
+	"archive/tar", "plugin", "net", "net/http",
 }
 
-// forbiddenRoot are the methods of os.Root that open a path.
-var forbiddenRoot = []string{"Open", "OpenFile", "OpenRoot", "Create", "ReadFile", "WriteFile"}
+// trackedPrefixes are packages by prefix (debug/elf, debug/macho, ...).
+var trackedPrefixes = []string{"debug/"}
 
-func in(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
+// methodTypes are the types whose methods take a path (a Root and the file
+// systems): every method of them is a finding. Methods of *os.File, FileInfo
+// and DirEntry are not: they act on a descriptor that is already open.
+var methodTypes = []string{
+	"os.Root", "io/fs.FS", "io/fs.ReadFileFS", "io/fs.ReadDirFS", "io/fs.GlobFS",
+	"io/fs.StatFS", "io/fs.SubFS",
+}
+
+func tracked(path string) bool {
+	if slices.Contains(trackedPkgs, path) {
+		return true
+	}
+	for _, p := range trackedPrefixes {
+		if strings.HasPrefix(path, p) {
 			return true
 		}
 	}
 	return false
 }
 
-// forbiddenRefs type-checks files and returns every reference (a call, a
-// function value, through any import alias or a dot import) to a forbidden
-// function, with how many references to the os package it resolved: a scan that
-// resolved none was blind.
-func forbiddenRefs(fset *token.FileSet, files []*ast.File) (hits []string, osUses int) {
+// allowedPathFuncs names what the module may call, by package directory (from
+// the module root) and symbol. Every entry says why it cannot be used to follow
+// a symlink onto, or to block on, a file someone else controls. The files
+// internal/agent/safeopen_*.go are the safe path itself and are not scanned.
+var allowedPathFuncs = map[string]string{
+	// metadata: nothing is opened, so a swapped file changes the answer and never
+	// what is read, written or blocked on
+	"internal/agent os.Lstat":  "metadata of the path itself; links are not followed",
+	"internal/agent os.Stat":   "metadata only; nothing is opened, a FIFO is not blocked on",
+	"internal/tree os.Lstat":   "metadata of the path itself; links are not followed",
+	"internal/tree os.Stat":    "metadata only; nothing is opened",
+	"internal/client os.Stat":  "metadata only; nothing is opened",
+	"internal/client os.Lstat": "metadata of the path itself; links are not followed",
+	// names acted on, never followed
+	"internal/agent os.Remove":     "unlink acts on the name, never follows a link",
+	"internal/agent os.Rename":     "renames the name, never follows a link",
+	"internal/client os.Rename":    "renames a name of the user's own run, never follows a link",
+	"internal/agent os.Chtimes":    "times of names the agent itself created in its own directories",
+	"internal/agent os.Mkdir":      "creates a directory; fails on anything that exists",
+	"internal/tree os.Mkdir":       "creates a directory; fails on anything that exists",
+	"internal/agent os.MkdirAll":   "directories of the agent's own tree; the locks directory is judged after (CheckLocksDir)",
+	"internal/agent os.RemoveAll":  "removes names (never follows a link) under the agent's own cache",
+	"internal/agent os.CreateTemp": "creates a fresh file (O_EXCL) in the agent's own directory",
+	"internal/client os.MkdirAll":  "local directories of the user's own run",
+	"internal/client os.MkdirTemp": "creates a fresh 0700 directory (O_EXCL)",
+	"internal/client os.RemoveAll": "removes names, never follows a link",
+	// opens
+	"internal/tree os.OpenFile":   "SafeCreate opens O_NOFOLLOW|O_NONBLOCK and then fstat-checks a regular file",
+	"internal/tree os.Open":       "client side: HashFile of the user's own tree, regular by Lstat just before; the user is not the adversary of their own machine",
+	"internal/client os.Open":     "a local file the user named (the client is not the trust boundary)",
+	"internal/client os.ReadFile": "a local file the user named",
+	// the program, the flock and the formats: no path is opened by them
+	"internal/agent os/exec.CommandContext":   "runs the job's argv in the agent's own run directory",
+	"internal/client os/exec.CommandContext":  "runs ssh/scp of the user's own machine",
+	"internal/tree os/exec.Command":           "runs git -C <root> of the user's own tree",
+	"internal/agent syscall.Flock":            "locks a descriptor that safeOpen already opened",
+	"internal/agent archive/tar.NewWriter":    "writes to a pipe, opens nothing",
+	"internal/tree archive/tar.NewReader":     "reads an open stream; every entry goes through CleanRel and SafeCreate",
+	"internal/agent io/fs.FileInfoToDirEntry": "wraps a FileInfo already read",
+	"internal/cli debug/elf.Open":             "reads the header of the binary the user named",
+	"internal/client debug/pe.NewFile":        "parses an open file",
+}
+
+// pureFuncs are functions of the tracked packages that never touch a file: they
+// work on the text of a name, on the process, or on an error. They are not
+// findings. (filepath.Abs asks the working directory, not the path.)
+var pureFuncs = map[string]bool{
+	"path/filepath.Join": true, "path/filepath.Base": true, "path/filepath.Dir": true,
+	"path/filepath.Clean": true, "path/filepath.Ext": true, "path/filepath.Split": true,
+	"path/filepath.Rel": true, "path/filepath.IsAbs": true, "path/filepath.ToSlash": true,
+	"path/filepath.FromSlash": true, "path/filepath.VolumeName": true, "path/filepath.Match": true,
+	"path/filepath.SplitList": true, "path/filepath.IsLocal": true, "path/filepath.Abs": true,
+	"os.Getenv": true, "os.Exit": true, "os.Getpid": true, "os.Getuid": true, "os.Getgid": true,
+	"os.IsNotExist": true, "os.IsExist": true, "os.IsPermission": true, "os.Environ": true,
+	"os.LookupEnv": true, "os.Getwd": true, "os.Hostname": true, "os.UserHomeDir": true,
+	"os.UserConfigDir": true, "os.UserCacheDir": true, "os.Executable": true,
+	"os.NewSyscallError": true, "os.NewFile": true, "os.Expand": true, "os.ExpandEnv": true,
+	"os.Setenv": true, "os.Unsetenv": true,
+	"syscall.Getpid": true, "syscall.Getuid": true, "syscall.Umask": true, "syscall.Kill": true,
+	"syscall.Exit": true, "syscall.Getenv": true,
+}
+
+// ref is one finding of the scan.
+type ref struct{ pos, sym string }
+
+// pathRefs type-checks files and returns every reference (a call, a function
+// value, through any import alias or a dot import, a method value) to a function
+// of a tracked package, and how many references to tracked packages it
+// resolved: a scan that resolved none of a file set that imports one was blind.
+func pathRefs(fset *token.FileSet, files []*ast.File, imp types.Importer) (refs []ref, resolved int, importErrs []string) {
 	info := &types.Info{Uses: map[*ast.Ident]types.Object{}}
 	conf := types.Config{
-		Importer:    importer.ForCompiler(fset, "source", nil),
-		Error:       func(error) {}, // the other platform's files do not all type-check here
+		Importer: imp,
+		// the other platform's files do not all type-check here, but a package
+		// that cannot be IMPORTED leaves its uses unresolved: that is blindness
+		Error: func(err error) {
+			if strings.Contains(err.Error(), "could not import") {
+				importErrs = append(importErrs, err.Error())
+			}
+		},
 		FakeImportC: true,
 	}
-	_, _ = conf.Check("agent", fset, files, info)
+	_, _ = conf.Check("pkg", fset, files, info)
 	for id, obj := range info.Uses {
 		fn, ok := obj.(*types.Func)
 		if !ok || fn.Pkg() == nil {
 			continue
 		}
 		path := fn.Pkg().Path()
-		if path == "os" {
-			osUses++
-		}
-		bad := false
+		sym := path + "." + fn.Name()
 		if recv := fn.Type().(*types.Signature).Recv(); recv != nil {
 			t := recv.Type()
 			if p, ok := t.(*types.Pointer); ok {
 				t = p.Elem()
 			}
-			if n, ok := t.(*types.Named); ok && path == "os" && n.Obj().Name() == "Root" {
-				bad = in(forbiddenRoot, fn.Name())
-			}
-		} else {
-			bad = in(forbiddenPathFuncs[path], fn.Name())
-		}
-		if bad {
-			hits = append(hits, fset.Position(id.Pos()).String()+" "+path+"."+fn.Name())
-		}
-	}
-	return hits, osUses
-}
-
-// The agent opens, reads and walks a path it did not create through
-// safeopen_*.go and nowhere else (the helpers of safeio.go are built on them): a
-// plain os.Open follows a symlink and blocks on a FIFO. The scan resolves
-// identifiers with go/types, so an aliased import, a dot import and a method
-// value are found as well as a plain call.
-func TestOnlySafeOpenOpensPaths(t *testing.T) {
-	for _, goos := range []string{runtime.GOOS, "windows"} {
-		ctx := build.Default
-		ctx.GOOS = goos
-		ctx.CgoEnabled = false
-		pkg, err := ctx.ImportDir(".", 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fset := token.NewFileSet()
-		var files []*ast.File
-		for _, n := range pkg.GoFiles {
-			if strings.HasPrefix(n, "safeopen_") {
+			n, ok := t.(*types.Named)
+			if !ok || n.Obj().Pkg() == nil {
 				continue
 			}
-			f, err := parser.ParseFile(fset, filepath.Join(".", n), nil, 0)
+			tn := n.Obj().Pkg().Path() + "." + n.Obj().Name()
+			if !slices.Contains(methodTypes, tn) {
+				continue // a method of an open descriptor, of FileInfo, of DirEntry
+			}
+			sym = tn + "." + fn.Name()
+			resolved++
+		} else if tracked(path) {
+			resolved++
+			if pureFuncs[sym] {
+				continue
+			}
+		} else {
+			continue
+		}
+		refs = append(refs, ref{fset.Position(id.Pos()).String(), sym})
+	}
+	return refs, resolved, importErrs
+}
+
+// importsTracked reports whether a file imports a tracked package.
+func importsTracked(files []*ast.File) bool {
+	for _, f := range files {
+		for _, s := range f.Imports {
+			if tracked(strings.Trim(s.Path.Value, `"`)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// forbiddenImports lists what a file must not import or declare at all: the x/sys
+// packages (a path opened through them is outside every list here), cgo, and a
+// go:linkname.
+func forbiddenImports(fset *token.FileSet, files []*ast.File) []string {
+	var out []string
+	for _, f := range files {
+		for _, s := range f.Imports {
+			p := strings.Trim(s.Path.Value, `"`)
+			if p == "C" || strings.HasPrefix(p, "golang.org/x/sys") {
+				out = append(out, fset.Position(s.Pos()).String()+" imports "+p)
+			}
+		}
+		for _, cg := range f.Comments {
+			for _, c := range cg.List {
+				if strings.HasPrefix(c.Text, "//go:linkname") {
+					out = append(out, fset.Position(c.Pos()).String()+" "+c.Text)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// modulePackages lists the directories of the module (from its root) that hold
+// non-test Go files.
+func modulePackages(t *testing.T) (root string, dirs []string) {
+	t.Helper()
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if n := d.Name(); p != root && (n == "testdata" || n == "vendor" || strings.HasPrefix(n, ".")) {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, "_test.go") {
+			if dir, _ := filepath.Rel(root, filepath.Dir(p)); !slices.Contains(dirs, dir) {
+				dirs = append(dirs, dir)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root, dirs
+}
+
+// Every package of the module, on every platform it builds for, calls a function
+// that takes a path only through safeopen_*.go or a row of allowedPathFuncs. A
+// plain os.Open follows a symlink and blocks on a FIFO. The scan resolves
+// identifiers with go/types, so an aliased import, a dot import and a method
+// value are found as well as a plain call. A row that nothing uses is a failure
+// too, so the table cannot rot into a list of permissions nobody exercises.
+func TestEveryPathFunctionIsNamed(t *testing.T) {
+	// the source importer reads build.Default: without cgo it never needs a C
+	// compiler to import os/user (a dependency of archive/tar)
+	cgo := build.Default.CgoEnabled
+	build.Default.CgoEnabled = false
+	t.Cleanup(func() { build.Default.CgoEnabled = cgo })
+	root, dirs := modulePackages(t)
+	if len(dirs) < 4 {
+		t.Fatalf("found only %v: the scan is blind", dirs)
+	}
+	used := map[string]bool{}
+	var bad []string
+	for _, goos := range []string{runtime.GOOS, "windows", "linux", "darwin"} {
+		for _, dir := range dirs {
+			ctx := build.Default
+			ctx.GOOS = goos
+			ctx.CgoEnabled = false
+			pkg, err := ctx.ImportDir(filepath.Join(root, dir), 0)
 			if err != nil {
+				if _, none := err.(*build.NoGoError); none {
+					continue
+				}
 				t.Fatal(err)
 			}
-			files = append(files, f)
+			fset := token.NewFileSet()
+			var files []*ast.File
+			for _, n := range pkg.GoFiles {
+				if dir == "internal/agent" && strings.HasPrefix(n, "safeopen_") {
+					continue
+				}
+				f, err := parser.ParseFile(fset, filepath.Join(root, dir, n), nil, parser.ParseComments)
+				if err != nil {
+					t.Fatal(err)
+				}
+				files = append(files, f)
+			}
+			bad = append(bad, forbiddenImports(fset, files)...)
+			refs, resolved, importErrs := pathRefs(fset, files, importer.ForCompiler(fset, "source", nil))
+			if len(importErrs) > 0 {
+				t.Fatalf("%s/%s: the scan could not import a package, so its uses are unresolved: %v", goos, dir, importErrs)
+			}
+			if resolved == 0 && importsTracked(files) {
+				t.Fatalf("%s/%s: the scan resolved no use of a tracked package: it is blind", goos, dir)
+			}
+			for _, r := range refs {
+				key := dir + " " + r.sym
+				if _, ok := allowedPathFuncs[key]; ok {
+					used[key] = true
+					continue
+				}
+				bad = append(bad, goos+": "+r.pos+" "+r.sym+" (add "+`"`+key+`"`+" with its reason, or use safeOpen)")
+			}
 		}
-		hits, osUses := forbiddenRefs(fset, files)
-		if osUses == 0 {
-			t.Fatalf("%s: the scan resolved no use of package os: it is blind", goos)
-		}
-		if len(hits) > 0 {
-			t.Errorf("%s: a path is opened outside safeOpen: %s", goos, strings.Join(hits, ", "))
+	}
+	sort.Strings(bad)
+	bad = slices.Compact(bad)
+	if len(bad) > 0 {
+		t.Errorf("a function that takes a path is not named:\n%s", strings.Join(bad, "\n"))
+	}
+	for k := range allowedPathFuncs {
+		if !used[k] {
+			t.Errorf("allowedPathFuncs has a row nothing uses: %q", k)
 		}
 	}
 }
 
-// The control: each spelling of a forbidden reference is found (red if
-// forbiddenRefs stops resolving aliases, dot imports, function values, the
-// os.Root methods or any listed package), and allowed ones are not.
-func TestForbiddenRefsFindsEverySpelling(t *testing.T) {
-	src := `package agent
+// The control: each spelling of a path function is found (red if pathRefs stops
+// resolving aliases, dot imports, function values, os.Root, fs.FS, the program
+// and network packages or any tracked package), and what acts on an open
+// descriptor is not.
+func TestPathRefsFindsEverySpelling(t *testing.T) {
+	src := `package pkg
 
 import (
+	"archive/zip"
 	"io/fs"
 	"io/ioutil"
 	. "os"
 	o "os"
+	"os/exec"
 	"path/filepath"
+	"syscall"
 )
 
-func f(root *o.Root) {
-	_, _ = o.Open("a")                       // aliased import
-	_, _ = Open("b")                         // dot import
-	g := o.ReadFile                          // function value
+func f(root *o.Root, fsys fs.FS) {
+	_, _ = o.Open("a")             // aliased import
+	_, _ = Open("b")               // dot import
+	g := o.ReadFile                // function value
 	_ = g
-	_, _ = root.Open("c")                    // method of os.Root
-	open := root.OpenFile                    // method value
+	_, _ = root.Open("c")          // method of os.Root
+	open := root.OpenFile          // method value
 	_ = open
-	_, _ = o.ReadDir("d")
-	_ = o.WriteFile("e", nil, 0)
-	_, _ = o.Create("f")
-	_ = filepath.WalkDir("g", nil)
-	_ = filepath.Walk("h", nil)
-	_, _ = filepath.Glob("i")
-	_ = fs.WalkDir(nil, "j", nil)
-	_, _ = fs.ReadFile(nil, "k")
-	_, _ = ioutil.ReadFile("l")
-	_, _ = o.Stat("allowed")
-	_ = o.Remove("allowed")
-	_ = filepath.Join("allowed")
-	var file *o.File
+	_, _ = fsys.Open("d")          // method of an fs.FS
+	_, _ = o.DirFS("e").(fs.ReadFileFS)
+	_ = o.Truncate("f", 0)
+	_ = o.Chtimes("g", o.ModePerm, o.ModePerm)
+	_ = o.Chmod("h", 0)
+	_ = exec.Command("i")
+	_, _ = syscall.Open("j", 0, 0)
+	_ = syscall.Mkfifo("k", 0)
+	_, _ = zip.OpenReader("l")
+	_ = filepath.WalkDir("m", nil)
+	_, _ = filepath.Glob("n")
+	_, _ = ioutil.ReadFile("o")
+	_ = o.Stat
+}
+
+func ok(file *o.File, fi o.FileInfo, de o.DirEntry) {
 	_, _ = file.ReadDir(-1) // reading an open descriptor is not a path
+	_ = file.Chmod(0)
+	_ = fi.Name()
+	_ = de.IsDir()
 }
 `
 	fset := token.NewFileSet()
@@ -157,26 +358,50 @@ func f(root *o.Root) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hits, _ := forbiddenRefs(fset, []*ast.File{f})
-	want := []string{
-		"os.Open", "os.Open", "os.ReadFile", "os.Open", "os.OpenFile", "os.ReadDir", "os.WriteFile",
-		"os.Create", "path/filepath.WalkDir", "path/filepath.Walk", "path/filepath.Glob",
-		"io/fs.WalkDir", "io/fs.ReadFile", "io/ioutil.ReadFile",
+	refs, _, importErrs := pathRefs(fset, []*ast.File{f}, importer.ForCompiler(fset, "source", nil))
+	if len(importErrs) > 0 {
+		t.Fatalf("the control could not import: %v", importErrs)
 	}
 	got := map[string]int{}
-	for _, h := range hits {
-		got[h[strings.LastIndex(h, " ")+1:]]++
+	for _, r := range refs {
+		got[r.sym]++
 	}
-	need := map[string]int{}
-	for _, w := range want {
-		need[w]++
+	want := map[string]int{
+		"os.Open": 2, "os.ReadFile": 1, "os.Root.Open": 1, "os.Root.OpenFile": 1,
+		"io/fs.FS.Open": 1, "os.DirFS": 1, "os.Truncate": 1, "os.Chtimes": 1, "os.Chmod": 1,
+		"os/exec.Command": 1, "syscall.Open": 1, "syscall.Mkfifo": 1, "archive/zip.OpenReader": 1,
+		"path/filepath.WalkDir": 1, "path/filepath.Glob": 1, "io/ioutil.ReadFile": 1, "os.Stat": 1,
 	}
-	for k, n := range need {
+	for k, n := range want {
 		if got[k] != n {
-			t.Errorf("%s found %d times, want %d (hits: %v)", k, got[k], n, hits)
+			t.Errorf("%s found %d times, want %d (found: %v)", k, got[k], n, got)
 		}
 	}
-	if len(hits) != len(want) {
-		t.Errorf("%d hits, want %d: %v", len(hits), len(want), hits)
+	for k := range got {
+		if _, ok := want[k]; !ok {
+			t.Errorf("%s found, which acts on an open descriptor or is not a path", k)
+		}
+	}
+	// the other findings of the scan
+	src2 := "package pkg\n\nimport _ \"golang.org/x/sys/unix\"\n\n//go:linkname x runtime.x\nvar x int\n"
+	f2, err := parser.ParseFile(fset, "y.go", src2, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := forbiddenImports(fset, []*ast.File{f2}); len(got) != 2 {
+		t.Errorf("x/sys import and go:linkname: found %v, want both", got)
+	}
+}
+
+// A row of the allowed table is exercised: the control above has no entry in the
+// table, so a table that allowed everything would still fail it.
+func TestAllowedTableHasReasons(t *testing.T) {
+	for k, why := range allowedPathFuncs {
+		if len(strings.Fields(why)) < 2 {
+			t.Errorf("%q has no reason", k)
+		}
+		if i := strings.IndexByte(k, ' '); i < 0 || strings.Contains(k[i+1:], " ") {
+			t.Errorf("%q is not \"<dir> <package>.<Func>\"", k)
+		}
 	}
 }
