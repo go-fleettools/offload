@@ -70,39 +70,68 @@ func main() {
 }
 `
 
-// buildFlock compiles flockSource into a directory and returns it.
-func buildFlock(t *testing.T) string {
+var (
+	flockOnce sync.Once
+	flockPath string
+	flockErr  error
+)
+
+// realFlock builds the test flock once per test binary (under sharedBase, which
+// TestMain removes) and returns its path.
+func realFlock(t *testing.T) string {
 	t.Helper()
-	src := t.TempDir()
-	if err := os.WriteFile(filepath.Join(src, "main.go"), []byte(flockSource), 0o644); err != nil {
-		t.Fatal(err)
+	flockOnce.Do(func() {
+		src := filepath.Join(sharedBase, "flocksrc")
+		if flockErr = os.MkdirAll(src, 0o755); flockErr != nil {
+			return
+		}
+		if flockErr = os.WriteFile(filepath.Join(src, "main.go"), []byte(flockSource), 0o644); flockErr != nil {
+			return
+		}
+		if flockErr = os.WriteFile(filepath.Join(src, "go.mod"), []byte("module flock\n\ngo 1.21\n"), 0o644); flockErr != nil {
+			return
+		}
+		flockPath = filepath.Join(sharedBase, "flock")
+		cmd := exec.Command("go", "build", "-o", flockPath, ".")
+		cmd.Dir = src
+		if out, err := cmd.CombinedOutput(); err != nil {
+			flockErr = &runErr{err, string(out)}
+		}
+	})
+	if flockErr != nil {
+		t.Fatalf("building the test flock: %v", flockErr)
 	}
-	if err := os.WriteFile(filepath.Join(src, "go.mod"), []byte("module flock\n\ngo 1.21\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	bin := t.TempDir()
-	cmd := exec.Command("go", "build", "-o", filepath.Join(bin, "flock"), ".")
-	cmd.Dir = src
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("building the test flock: %v: %s", err, out)
-	}
-	return bin
+	return flockPath
 }
 
-// env is one installLock run: a fresh HOME-less offload directory B and a PATH
-// whose front holds the real flock and any fake programs.
+// env is one installLock run: an offload directory B and a PATH whose front
+// holds the real flock and any fake programs.
 type env struct {
-	t   *testing.T
-	bin string
-	b   string
-	l   string
-	lf  string
+	t       *testing.T
+	bin     string
+	b       string
+	l       string
+	lf      string
+	mut     func(string) string // rewrites the whole script (a mutant)
+	noFlock bool                // PATH holds no flock at all
 }
 
 func newEnv(t *testing.T, fakes map[string]string) *env {
 	t.Helper()
-	e := &env{t: t, bin: buildFlock(t), b: filepath.Join(t.TempDir(), "offload")}
-	if err := os.MkdirAll(e.b, 0o755); err != nil {
+	// Under sharedBase with a plain name: a test name with a space or a
+	// parenthesis in the path would break the unquoted B= of the script.
+	root, err := os.MkdirTemp(sharedBase, "env-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "offload", "locks"), 0o700); _ = os.RemoveAll(root) })
+	e := &env{t: t, bin: filepath.Join(root, "bin"), b: filepath.Join(root, "offload")}
+	for _, d := range []string{e.bin, e.b} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(realFlock(t), filepath.Join(e.bin, "flock")); err != nil {
 		t.Fatal(err)
 	}
 	e.l = filepath.Join(e.b, "locks")
@@ -116,47 +145,75 @@ func newEnv(t *testing.T, fakes map[string]string) *env {
 // fake writes (or replaces) a program in the front of PATH.
 func (e *env) fake(name, body string) {
 	e.t.Helper()
-	if err := os.WriteFile(filepath.Join(e.bin, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+	p := filepath.Join(e.bin, name)
+	_ = os.Remove(p) // never write through the flock link
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
 		e.t.Fatal(err)
 	}
 }
 
 // script is the installLock prefix as run by `set -e` sh, then tail.
 func (e *env) script(tail string) string {
-	return "set -e; umask 022; B=" + e.b + "; " + installLock + tail
-}
-
-// run runs the script with a deadline (a refusal that blocked on a FIFO is a
-// failure, not a hang) and returns stderr and the error. The tail command
-// writes a marker: it must have run exactly when the script succeeded.
-func (e *env) run(tail string) (stderr string, err error) {
-	e.t.Helper()
-	marker := filepath.Join(e.t.TempDir(), "ran")
-	cmd := e.command(context.Background(), e.script(tail+"touch "+marker))
-	var se strings.Builder
-	cmd.Stderr = &se
-	done := make(chan error, 1)
-	if err := cmd.Start(); err != nil {
-		e.t.Fatal(err)
+	s := "set -e; umask 022; B=" + e.b + "; " + installLock + tail
+	if e.mut != nil {
+		s = e.mut(s)
 	}
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err = <-done:
-	case <-time.After(20 * time.Second):
-		_ = cmd.Process.Kill()
-		e.t.Fatalf("the script did not finish in 20 s (blocked on the lock file?): %s", se.String())
-	}
-	_, serr := os.Stat(marker)
-	if (serr == nil) != (err == nil) {
-		e.t.Errorf("later command ran=%v but script err=%v", serr == nil, err)
-	}
-	return se.String(), err
+	return s
 }
 
 func (e *env) command(ctx context.Context, script string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "sh", "-c", script)
-	cmd.Env = append(os.Environ(), "PATH="+e.bin+":"+os.Getenv("PATH"))
+	path := e.bin + ":" + os.Getenv("PATH")
+	if e.noFlock {
+		_ = os.Remove(filepath.Join(e.bin, "flock"))
+		path = e.bin + ":" + toolsOnly(e.t)
+	}
+	cmd.Env = append(os.Environ(), "PATH="+path)
 	return cmd
+}
+
+type result struct {
+	se   string
+	err  error
+	hung bool
+}
+
+// exec runs the script and waits at most limit: a refusal that blocked (on a
+// FIFO) is a hung result, the process is killed.
+func (e *env) exec(script string, limit time.Duration) result {
+	e.t.Helper()
+	cmd := e.command(context.Background(), script)
+	var se strings.Builder
+	cmd.Stderr = &se
+	if err := cmd.Start(); err != nil {
+		e.t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return result{se: se.String(), err: err}
+	case <-time.After(limit):
+		_ = cmd.Process.Kill()
+		<-done
+		return result{se: se.String(), hung: true}
+	}
+}
+
+// run runs the script with a tail that writes a marker: the marker must exist
+// exactly when the script succeeded.
+func (e *env) run(tail string) (stderr string, err error) {
+	e.t.Helper()
+	marker := filepath.Join(e.t.TempDir(), "ran")
+	r := e.exec(e.script(tail+"touch "+marker), 20*time.Second)
+	if r.hung {
+		e.t.Fatalf("the script did not finish in 20 s (blocked on the lock file?): %s", r.se)
+	}
+	_, serr := os.Stat(marker)
+	if (serr == nil) != (r.err == nil) {
+		e.t.Errorf("later command ran=%v but script err=%v", serr == nil, r.err)
+	}
+	return r.se, r.err
 }
 
 // lockDir creates the locks directory with the mode.
@@ -167,96 +224,6 @@ func (e *env) lockDir(mode os.FileMode) {
 	}
 	if err := os.Chmod(e.l, mode); err != nil {
 		e.t.Fatal(err)
-	}
-}
-
-func names(t *testing.T, dir string) []string {
-	t.Helper()
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var n []string
-	for _, e := range ents {
-		n = append(n, e.Name())
-	}
-	return n
-}
-
-func TestInstallLockCreatesWhatIsAbsentNarrow(t *testing.T) {
-	e := newEnv(t, nil)
-	if se, err := e.run(""); err != nil {
-		t.Fatalf("%v: %s", err, se)
-	}
-	for p, want := range map[string]os.FileMode{e.l: 0o700, e.lf: 0o600} {
-		fi, err := os.Stat(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if fi.Mode().Perm() != want {
-			t.Errorf("%s is %v, want %v (the script runs under umask 022)", p, fi.Mode().Perm(), want)
-		}
-	}
-}
-
-// A healthy lock file is kept as it is: same inode, same content (noclobber:
-// removing set -C truncates it), same mode.
-func TestInstallLockKeepsAHealthyLockFile(t *testing.T) {
-	e := newEnv(t, nil)
-	e.lockDir(0o700)
-	if err := os.WriteFile(e.lf, []byte("keep"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	before, _ := os.Lstat(e.lf)
-	if se, err := e.run(""); err != nil {
-		t.Fatalf("%v: %s", err, se)
-	}
-	after, err := os.Lstat(e.lf)
-	if err != nil || !os.SameFile(before, after) || after.Size() != 4 || after.Mode().Perm() != 0o600 {
-		t.Errorf("the lock file was replaced, truncated or chmod'ed: %v %v", after, err)
-	}
-}
-
-func TestInstallLockTimeoutIsAnExplicitFailure(t *testing.T) {
-	// the -w 1 probe passes, the real wait times out
-	e := newEnv(t, map[string]string{"flock": "case \"$*\" in \"-w 600 9\") exit 1;; esac\nexit 0\n"})
-	se, err := e.run("")
-	if err == nil {
-		t.Fatal("a flock that times out must fail the script")
-	}
-	if !strings.Contains(se, "could not take the agent's install lock") {
-		t.Errorf("no explicit message on stderr: %q", se)
-	}
-}
-
-// A flock(1) without -w (BusyBox) is refused with its own message, not with a
-// wrong "600 seconds".
-func TestInstallLockRefusesAFlockWithoutW(t *testing.T) {
-	e := newEnv(t, map[string]string{"flock": "echo 'flock: unrecognized option: w' >&2\nexit 1\n"})
-	se, err := e.run("")
-	if err == nil {
-		t.Fatal("the script went on with a flock that has no -w")
-	}
-	if !strings.Contains(se, "must support -w") || strings.Contains(se, "600 seconds") {
-		t.Errorf("wrong message: %q", se)
-	}
-}
-
-func TestInstallLockRefusesWithoutFlock(t *testing.T) {
-	e := newEnv(t, nil)
-	if err := os.Remove(filepath.Join(e.bin, "flock")); err != nil {
-		t.Fatal(err)
-	}
-	// a PATH with only sh's own tools: no flock anywhere
-	cmd := exec.Command("sh", "-c", "set -e; B="+e.b+"; "+installLock+"touch "+filepath.Join(e.b, "ran"))
-	cmd.Env = append(os.Environ(), "PATH="+e.bin+":"+toolsOnly(t))
-	var se strings.Builder
-	cmd.Stderr = &se
-	if err := cmd.Run(); err == nil || !strings.Contains(se.String(), "flock(1) is needed") {
-		t.Errorf("err=%v stderr=%q", err, se.String())
-	}
-	if _, err := os.Stat(filepath.Join(e.b, "ran")); err == nil {
-		t.Error("the install ran without flock")
 	}
 }
 
@@ -277,117 +244,10 @@ func toolsOnly(t *testing.T) string {
 	return d
 }
 
-// Every shape that is not a plain lock refuses the install under set -e, on a
-// real flock, and nothing is renamed, truncated, chmod'ed, removed or created
-// (not the lock, not what a link leads to, not the directory).
-func TestInstallLockRefusesEveryBadShape(t *testing.T) {
-	type shape struct {
-		name  string
-		setup func(e *env, victim string)
-		fakes map[string]string
-		check string // part of the message on stderr
-	}
-	shapes := []shape{
-		{name: "symlink to a file", setup: func(e *env, victim string) { e.lockDir(0o700); mustSymlink(t, victim, e.lf) }},
-		{name: "symlink to a directory", setup: func(e *env, victim string) {
-			e.lockDir(0o700)
-			d := filepath.Join(filepath.Dir(victim), "vdir")
-			if err := os.Mkdir(d, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			mustSymlink(t, d, e.lf)
-		}},
-		{name: "dangling symlink", setup: func(e *env, victim string) {
-			e.lockDir(0o700)
-			mustSymlink(t, victim+".nowhere", e.lf)
-		}},
-		{name: "hard link", setup: func(e *env, victim string) {
-			e.lockDir(0o700)
-			if err := os.Link(victim, e.lf); err != nil {
-				t.Skip(err)
-			}
-		}},
-		{name: "FIFO", setup: func(e *env, victim string) {
-			e.lockDir(0o700)
-			if err := mkfifo(e.lf); err != nil {
-				t.Skip(err)
-			}
-		}},
-		{name: "directory", setup: func(e *env, victim string) {
-			e.lockDir(0o700)
-			if err := os.Mkdir(e.lf, 0o700); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "locks directory mode 0755", setup: func(e *env, victim string) { e.lockDir(0o755) }, check: "mode 0700"},
-		{name: "locks directory mode 0770", setup: func(e *env, victim string) { e.lockDir(0o770) }, check: "mode 0700"},
-		{name: "locks directory is a symlink", setup: func(e *env, victim string) {
-			d := filepath.Join(filepath.Dir(victim), "realdir")
-			if err := os.Mkdir(d, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			mustSymlink(t, d, e.l)
-		}, check: "mode 0700"},
-		{name: "locks directory is a file", setup: func(e *env, victim string) {
-			if err := os.WriteFile(e.l, nil, 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "another owner", setup: func(e *env, victim string) {
-			e.lockDir(0o700)
-			if err := os.WriteFile(e.lf, nil, 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}, fakes: map[string]string{"id": "echo 4242424\n"}, check: "owned by you"},
-	}
-	for _, s := range shapes {
-		t.Run(s.name, func(t *testing.T) {
-			e := newEnv(t, s.fakes)
-			victim := filepath.Join(t.TempDir(), "victim")
-			if err := os.WriteFile(victim, []byte("keep"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			s.setup(e, victim)
-			beforeL, _ := os.Lstat(e.l)
-			beforeF, _ := os.Lstat(e.lf)
-			var ents []string
-			if beforeL != nil && beforeL.IsDir() {
-				ents = names(t, e.l)
-			}
-			se, err := e.run("")
-			if err == nil {
-				t.Fatalf("the install went on over a bad lock: %s", se)
-			}
-			if !strings.Contains(se, e.l) {
-				t.Errorf("the message does not name the path: %q", se)
-			}
-			if !strings.Contains(se, "by hand") {
-				t.Errorf("the message does not say to remove it by hand: %q", se)
-			}
-			if s.check != "" && !strings.Contains(se, s.check) {
-				t.Errorf("message %q lacks %q", se, s.check)
-			}
-			afterL, _ := os.Lstat(e.l)
-			afterF, _ := os.Lstat(e.lf)
-			if !sameLstat(beforeL, afterL) || !sameLstat(beforeF, afterF) {
-				t.Errorf("a path was replaced, removed or created: %v/%v -> %v/%v", beforeL, beforeF, afterL, afterF)
-			}
-			if beforeL != nil && afterL != nil && beforeL.Mode() != afterL.Mode() {
-				t.Errorf("the locks directory was chmod'ed: %v -> %v", beforeL.Mode(), afterL.Mode())
-			}
-			if beforeF != nil && afterF != nil && beforeF.Mode() != afterF.Mode() {
-				t.Errorf("the lock was chmod'ed: %v -> %v", beforeF.Mode(), afterF.Mode())
-			}
-			if ents != nil && !slices.Equal(ents, names(t, e.l)) {
-				t.Errorf("the locks directory changed: %v -> %v", ents, names(t, e.l))
-			}
-			if fi, err := os.Stat(victim); err != nil || fi.Size() != 4 || fi.Mode().Perm() != 0o644 {
-				t.Errorf("the victim was touched: %v %v", fi, err)
-			}
-			if _, err := os.Lstat(victim + ".nowhere"); err == nil {
-				t.Error("a dangling symlink was written through")
-			}
-		})
+func mustSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip(err)
 	}
 }
 
@@ -398,41 +258,338 @@ func sameLstat(a, b os.FileInfo) bool {
 	return os.SameFile(a, b)
 }
 
-func mustSymlink(t *testing.T, target, link string) {
-	t.Helper()
-	if err := os.Symlink(target, link); err != nil {
-		t.Skip(err)
+// scen is one situation the install lock must judge. ok: the script must
+// succeed (keep: the lock file must be the same, untruncated; modes: the
+// directory 0700 and the file 0600 under umask 022). Otherwise it must refuse
+// (non-zero exit, not hung) with every msgs on stderr ({L} and {F} stand for the
+// paths), and leave every path, mode and victim as it was.
+type scen struct {
+	name    string
+	setup   func(t *testing.T, e *env, victim string)
+	fakes   func(realFind string) map[string]string
+	noFlock bool
+	msgs    []string
+	ok      bool
+	keep    bool
+	modes   bool
+	creates bool // the refusal comes after the script made the absent paths
+}
+
+const otherUID = "4242424"
+
+// asOtherOwner is a find that tests -user against another uid for the paths
+// selected by the case pattern, so ONE of the two owner checks sees a stranger.
+func asOtherOwner(realFind, pattern string) string {
+	return `case "$1" in ` + pattern + `) ;; *) exec ` + realFind + ` "$@";; esac
+p=; for a in "$@"; do shift; if [ "$p" = -user ]; then set -- "$@" ` + otherUID + `; else set -- "$@" "$a"; fi; p=$a; done
+exec ` + realFind + ` "$@"
+`
+}
+
+func scenarios() []scen {
+	byHand := []string{"{F}", "by hand"}
+	return []scen{
+		{name: "fresh install", ok: true, modes: true},
+		{name: "healthy lock kept", ok: true, keep: true, setup: func(t *testing.T, e *env, victim string) {
+			e.lockDir(0o700)
+			if err := os.WriteFile(e.lf, []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "symlink to a file", msgs: byHand, setup: func(t *testing.T, e *env, victim string) {
+			e.lockDir(0o700)
+			mustSymlink(t, victim, e.lf)
+		}},
+		{name: "symlink to a directory", msgs: byHand, setup: func(t *testing.T, e *env, victim string) {
+			e.lockDir(0o700)
+			d := filepath.Join(filepath.Dir(victim), "vdir")
+			if err := os.Mkdir(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			mustSymlink(t, d, e.lf)
+		}},
+		{name: "dangling symlink", msgs: byHand, setup: func(t *testing.T, e *env, victim string) {
+			e.lockDir(0o700)
+			mustSymlink(t, victim+".nowhere", e.lf)
+		}},
+		{name: "hard link", msgs: byHand, setup: func(t *testing.T, e *env, victim string) {
+			e.lockDir(0o700)
+			if err := os.Link(victim, e.lf); err != nil {
+				t.Skip(err)
+			}
+		}},
+		{name: "FIFO", msgs: byHand, setup: func(t *testing.T, e *env, victim string) {
+			e.lockDir(0o700)
+			if err := mkfifo(e.lf); err != nil {
+				t.Skip(err)
+			}
+		}},
+		{name: "directory", msgs: byHand, setup: func(t *testing.T, e *env, victim string) {
+			e.lockDir(0o700)
+			if err := os.Mkdir(e.lf, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "locks directory mode 0755", msgs: []string{"{L}", "by hand", "mode 0700"}, setup: func(t *testing.T, e *env, victim string) { e.lockDir(0o755) }},
+		{name: "locks directory mode 0770", msgs: []string{"{L}", "by hand", "mode 0700"}, setup: func(t *testing.T, e *env, victim string) { e.lockDir(0o770) }},
+		{name: "locks directory is a symlink", msgs: []string{"{L}", "by hand", "mode 0700"}, setup: func(t *testing.T, e *env, victim string) {
+			d := filepath.Join(filepath.Dir(victim), "realdir")
+			if err := os.Mkdir(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			mustSymlink(t, d, e.l)
+		}},
+		{name: "locks directory is a file", msgs: []string{"{L}", "by hand"}, setup: func(t *testing.T, e *env, victim string) {
+			if err := os.WriteFile(e.l, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		// mode 0700 and ours, and a mkdir that does not object: only -type d
+		// can tell it from a directory
+		{name: "locks directory is a 0700 file", msgs: []string{"{L}", "is not a directory of mode 0700"},
+			setup: func(t *testing.T, e *env, victim string) {
+				if err := os.WriteFile(e.l, nil, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			},
+			fakes: func(string) map[string]string { return map[string]string{"mkdir": "exit 0\n"} }},
+		{name: "lock file of another owner", msgs: []string{"{F}", "by hand", "owned by you"},
+			setup: func(t *testing.T, e *env, victim string) {
+				e.lockDir(0o700)
+				if err := os.WriteFile(e.lf, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			fakes: func(f string) map[string]string {
+				return map[string]string{"find": asOtherOwner(f, "*install.lock") + "\n"}
+			}},
+		{name: "locks directory of another owner", msgs: []string{"{L}", "by hand", "owned by you"},
+			setup: func(t *testing.T, e *env, victim string) { e.lockDir(0o700) },
+			fakes: func(f string) map[string]string { return map[string]string{"find": asOtherOwner(f, "*locks") + "\n"} }},
+		{name: "lock file unreadable", msgs: []string{"could not open", "{F}"}, setup: func(t *testing.T, e *env, victim string) {
+			if os.Geteuid() == 0 {
+				t.Skip("root reads everything")
+			}
+			e.lockDir(0o700)
+			if err := os.WriteFile(e.lf, nil, 0o000); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "id fails", msgs: []string{"id(1) failed"}, fakes: func(string) map[string]string { return map[string]string{"id": "exit 1\n"} }},
+		{name: "find missing", creates: true, msgs: []string{"find(1)"}, fakes: func(string) map[string]string { return map[string]string{"find": "exit 127\n"} }},
+		{name: "find rejects its predicates", creates: true, msgs: []string{"find(1)"}, fakes: func(string) map[string]string { return map[string]string{"find": "exit 1\n"} }},
+		{name: "find fails on the lock file", msgs: []string{"find(1) failed on the install lock"},
+			setup: func(t *testing.T, e *env, victim string) {
+				e.lockDir(0o700)
+				if err := os.WriteFile(e.lf, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			fakes: func(f string) map[string]string {
+				return map[string]string{"find": "case \"$1\" in *install.lock) exit 1;; esac\nexec " + f + " \"$@\"\n"}
+			}},
+		{name: "mkdir fails", msgs: []string{"could not create"}, fakes: func(string) map[string]string { return map[string]string{"mkdir": "exit 1\n"} }},
+		{name: "no flock", msgs: []string{"flock(1) is needed"}, noFlock: true},
+		{name: "flock without -w", creates: true, msgs: []string{"must support -w"}, fakes: func(string) map[string]string {
+			return map[string]string{"flock": "echo 'flock: unrecognized option: w' >&2\nexit 1\n"}
+		}},
+		{name: "flock wait times out", creates: true, msgs: []string{"could not take the agent's install lock"}, fakes: func(string) map[string]string {
+			return map[string]string{"flock": "case \"$*\" in \"-w 600 9\") exit 1;; esac\nexit 0\n"}
+		}},
 	}
 }
 
-// A find that is missing (127) or rejects its predicates (1), an id that fails,
-// or a mkdir that fails refuses the install with its own message: what cannot be
-// judged is not accepted.
-func TestInstallLockRefusesWhenAToolFails(t *testing.T) {
-	for _, c := range []struct{ prog, status, msg string }{
-		{"find", "1", "find(1)"}, {"find", "127", "find(1)"},
-		{"id", "1", "id(1) failed"},
-		{"mkdir", "1", "could not create"},
-	} {
-		e := newEnv(t, map[string]string{c.prog: "exit " + c.status + "\n"})
-		se, err := e.run("")
-		if err == nil || !strings.Contains(se, c.msg) {
-			t.Errorf("%s exit %s: err=%v stderr=%q, want a refusal naming %q", c.prog, c.status, err, se, c.msg)
-		}
-	}
-	// the find of the lock FILE fails while the directory's passes
+// judge runs the scenario against the script as rewritten by mut (nil: as it is)
+// and returns why it went wrong, or "".
+func judge(t *testing.T, s scen, mut func(string) string, limit time.Duration) string {
+	t.Helper()
 	realFind, err := exec.LookPath("find")
 	if err != nil {
 		t.Skip(err)
 	}
-	e := newEnv(t, map[string]string{"find": "case \"$*\" in *install.lock*) exit 1;; esac\nexec " + realFind + " \"$@\"\n"})
-	e.lockDir(0o700)
-	if err := os.WriteFile(e.lf, nil, 0o600); err != nil {
+	var fakes map[string]string
+	if s.fakes != nil {
+		fakes = s.fakes(realFind)
+	}
+	e := newEnv(t, fakes)
+	e.mut, e.noFlock = mut, s.noFlock
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	se, err := e.run("")
-	if err == nil || !strings.Contains(se, "find(1) failed on the install lock") {
-		t.Errorf("err=%v stderr=%q", err, se)
+	if s.setup != nil {
+		s.setup(t, e, victim)
+	}
+	beforeL, _ := os.Lstat(e.l)
+	beforeF, _ := os.Lstat(e.lf)
+	var ents []string
+	if beforeL != nil && beforeL.IsDir() {
+		ents = dirNames(t, e.l)
+	}
+	r := e.exec(e.script("touch "+filepath.Join(e.b, "ran")), limit)
+	_, ranErr := os.Stat(filepath.Join(e.b, "ran"))
+	if r.hung {
+		return "the script hung"
+	}
+	if (ranErr == nil) != (r.err == nil) {
+		return "the later command ran=" + boolStr(ranErr == nil) + " but the script's status is " + errStr(r.err)
+	}
+	if s.ok {
+		if r.err != nil {
+			return "refused a good lock: " + r.se
+		}
+		fi, err := os.Lstat(e.lf)
+		if err != nil {
+			return "the lock file is missing"
+		}
+		if s.keep {
+			if b, _ := os.ReadFile(e.lf); string(b) != "keep" || !sameLstat(beforeF, fi) {
+				return "the lock file was truncated or replaced"
+			}
+		}
+		if s.modes {
+			di, _ := os.Stat(e.l)
+			if di == nil || di.Mode().Perm() != 0o700 || fi.Mode().Perm() != 0o600 {
+				return "the created modes are not 0700/0600 under umask 022"
+			}
+		}
+		return ""
+	}
+	if r.err == nil {
+		return "went on over a bad lock"
+	}
+	for _, m := range s.msgs {
+		m = strings.NewReplacer("{L}", e.l, "{F}", e.lf).Replace(m)
+		if !strings.Contains(r.se, m) {
+			return "the message lacks " + m + ": " + r.se
+		}
+	}
+	afterL, _ := os.Lstat(e.l)
+	afterF, _ := os.Lstat(e.lf)
+	if s.creates {
+		afterL, afterF, ents = beforeL, beforeF, nil
+	}
+	if !sameLstat(beforeL, afterL) || !sameLstat(beforeF, afterF) {
+		return "a path was replaced, removed or created"
+	}
+	if beforeL != nil && afterL != nil && beforeL.Mode() != afterL.Mode() {
+		return "the locks directory was chmod'ed"
+	}
+	if beforeF != nil && afterF != nil && beforeF.Mode() != afterF.Mode() {
+		return "the lock was chmod'ed"
+	}
+	if ents != nil && !slices.Equal(ents, dirNames(t, e.l)) {
+		return "the locks directory changed"
+	}
+	if fi, err := os.Stat(victim); err != nil || fi.Size() != 4 || fi.Mode().Perm() != 0o644 {
+		return "the victim was touched"
+	}
+	if _, err := os.Lstat(victim + ".nowhere"); err == nil {
+		return "a dangling symlink was written through"
+	}
+	return ""
+}
+
+func boolStr(b bool) string {
+	if b {
+		return "true"
+	}
+	return "false"
+}
+
+func errStr(err error) string {
+	if err == nil {
+		return "success"
+	}
+	return err.Error()
+}
+
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n []string
+	for _, e := range ents {
+		n = append(n, e.Name())
+	}
+	return n
+}
+
+// Every scenario goes as stated against the script as it is: a good lock is
+// taken and kept, every other shape (and every failing tool) refuses under
+// `set -e` on a real flock, and nothing is renamed, truncated, chmod'ed,
+// removed or created.
+func TestInstallLockScenarios(t *testing.T) {
+	for _, s := range scenarios() {
+		t.Run(s.name, func(t *testing.T) {
+			if why := judge(t, s, nil, 20*time.Second); why != "" {
+				t.Error(why)
+			}
+		})
+	}
+}
+
+// mutant is a rewrite of the script that removes one guard. Each must make at
+// least one scenario go wrong (shell mutation coverage: the guards of the
+// install script are not seen by mutsweep, which reads Go). A target that is not
+// in the script is a failure: the table would be stale.
+type mutant struct {
+	name, from, to string
+}
+
+// skipGuard turns `CMD || { ...; }` into `CMD || :; true || { ...; }`: the
+// command still runs, its failure is ignored, the refusal never fires.
+func skipGuard(name, cmd string) mutant {
+	return mutant{name, cmd + " ||", cmd + " || :; true ||"}
+}
+
+var mutants = []mutant{
+	{"find -user on the directory", `-perm 700 -user "$U"`, `-perm 700`},
+	{"find -user on the lock file", `-links 1 -user "$U"`, `-links 1`},
+	{"find -perm 700", ` -perm 700`, ``},
+	{"find -links 1", ` -links 1`, ``},
+	{"find -type f on the lock file", `-prune -type f -links 1`, `-prune -links 1`},
+	{"find -type d on the directory", `-prune -type d -perm 700`, `-prune -perm 700`},
+	{"the non-regular test before creating", `[ -n "$NR" ] ||`, `false ||`},
+	{"set -C (noclobber)", `set -C; `, ``},
+	{"umask 077 of the directory", `( umask 077; mkdir -p "$L" )`, `( mkdir -p "$L" )`},
+	{"umask 077 of the file", `( umask 077; set -C; : > "$F" )`, `( set -C; : > "$F" )`},
+	{"the flock -w probe", `flock -w 1 "$L" true ||`, `true ||`},
+	skipGuard("the id failure exit", `U=$(id -u)`),
+	skipGuard("the mkdir failure exit", `( umask 077; mkdir -p "$L" )`),
+	skipGuard("the directory find failure exit", `D=$(find "$L" -prune -type d -perm 700 -user "$U")`),
+	skipGuard("the lock find failure exit", `J=$(find "$F" -prune -type f -links 1 -user "$U")`),
+	skipGuard("the open failure exit", `exec 9<"$F"`),
+	skipGuard("the flock wait failure exit", `flock -w 600 9`),
+	{"the directory refusal", `[ -n "$D" ] ||`, `true ||`},
+	{"the lock file refusal", `[ -n "$J" ] ||`, `true ||`},
+	{"command -v flock", `command -v flock >/dev/null ||`, `true ||`},
+	{"the flock before the open", `flock -w 600 9 ||`, `true ||`},
+}
+
+// `set -e` is deliberately not a mutant: every step of the lock tests its own
+// status, so removing it from the prefix changes nothing (an equivalent mutant,
+// which no scenario can kill and none is claimed to).
+
+func TestInstallLockMutantsAreAllCaught(t *testing.T) {
+	scens := scenarios()
+	for _, m := range mutants {
+		t.Run(m.name, func(t *testing.T) {
+			t.Parallel()
+			if !strings.Contains("set -e; umask 022; B=x; "+installLock, m.from) {
+				t.Fatalf("the script no longer contains %q: update the table", m.from)
+			}
+			mut := func(s string) string { return strings.Replace(s, m.from, m.to, 1) }
+			for _, s := range scens {
+				if why := judge(t, s, mut, 4*time.Second); why != "" {
+					t.Logf("caught by %q: %s", s.name, strings.TrimSpace(why))
+					return
+				}
+			}
+			t.Errorf("the mutant %q -> %q survives every scenario: add one that kills it", m.from, m.to)
+		})
 	}
 }
 
