@@ -172,3 +172,78 @@ func TestInstallLockReplacesAHardLinkedLockFile(t *testing.T) {
 		t.Errorf("the other link was touched: %v size %d", v.Mode().Perm(), v.Size())
 	}
 }
+
+// runInstallLockOn runs the installLock prefix over an existing, healthy
+// install.lock, with the extra fake programs written into the front of PATH.
+// It returns the lock's file before the run, its path, the script's error and
+// stderr.
+func runInstallLockOn(t *testing.T, fake map[string]string) (before os.FileInfo, lf, stderr string, err error) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	bin := t.TempDir()
+	fake["flock"] = "#!/bin/sh\nexit 0\n"
+	for name, body := range fake {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := filepath.Join(t.TempDir(), "offload")
+	l := filepath.Join(b, "locks")
+	if err := os.MkdirAll(l, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lf = filepath.Join(l, "install.lock")
+	if err := os.WriteFile(lf, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, serr := os.Stat(lf)
+	if serr != nil {
+		t.Fatal(serr)
+	}
+	cmd := exec.Command("sh", "-c", "B="+b+"; "+installLock+"touch "+filepath.Join(l, "ran"))
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+	var se strings.Builder
+	cmd.Stderr = &se
+	err = cmd.Run()
+	_, ranErr := os.Stat(filepath.Join(l, "ran"))
+	if (ranErr == nil) != (err == nil) {
+		t.Errorf("later command ran=%v but script err=%v", ranErr == nil, err)
+	}
+	return before, lf, se.String(), err
+}
+
+// A healthy install.lock keeps its inode: the script must not unlink it, or a
+// trim holding the old inode and an install holding the new one would both run.
+func TestInstallLockKeepsAHealthyLockFile(t *testing.T) {
+	before, lf, se, err := runInstallLockOn(t, map[string]string{})
+	if err != nil {
+		t.Fatalf("%v: %s", err, se)
+	}
+	after, err := os.Stat(lf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Error("a healthy install.lock was replaced by a new inode")
+	}
+}
+
+// A find that is missing (127) or rejects -links (1) refuses the install and
+// leaves the lock file as it was: a file that cannot be judged is never unlinked.
+func TestInstallLockRefusesWhenFindCannotJudge(t *testing.T) {
+	for _, status := range []string{"1", "127"} {
+		before, lf, se, err := runInstallLockOn(t, map[string]string{"find": "#!/bin/sh\nexit " + status + "\n"})
+		if err == nil {
+			t.Errorf("find exit %s: the script went on", status)
+		}
+		if !strings.Contains(se, "find(1)") {
+			t.Errorf("find exit %s: no explicit message on stderr: %q", status, se)
+		}
+		after, serr := os.Stat(lf)
+		if serr != nil || !os.SameFile(before, after) {
+			t.Errorf("find exit %s: the lock file was unlinked (%v)", status, serr)
+		}
+	}
+}

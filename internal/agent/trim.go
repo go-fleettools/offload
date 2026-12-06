@@ -194,12 +194,14 @@ func walkDir(dir string, depth int, visit func(os.FileInfo) error) bool {
 	if depth >= maxTreeDepth {
 		return false
 	}
-	f, err := os.Open(dir)
+	f, err := openDir(dir)
 	if err != nil {
 		switch {
-		case errors.Is(err, fs.ErrNotExist):
+		case errors.Is(err, fs.ErrNotExist), notADir(err):
 			// Removed since it was listed (a build deletes its temporary
-			// directories while the walk runs): nothing is there to count.
+			// directories while the walk runs), or replaced by a file, a FIFO
+			// or a symlink: nothing is there to count, and nothing is opened
+			// that could block.
 			return true
 		case errors.Is(err, fs.ErrPermission):
 			// Its own blocks were counted by the caller; what it holds cannot be
@@ -214,12 +216,27 @@ func walkDir(dir string, depth int, visit func(os.FileInfo) error) bool {
 		return false
 	}
 	defer f.Close()
+	denied := false
 	for {
 		ents, err := listBatch(f, treeBatch)
 		for _, e := range ents {
 			fi, ierr := e.Info()
 			if ierr != nil {
-				continue
+				switch {
+				case errors.Is(ierr, fs.ErrNotExist), notADir(ierr):
+					continue // removed since it was listed
+				case errors.Is(ierr, fs.ErrPermission):
+					// Listed but not searchable (mode 0400): the entries cannot be
+					// measured. Same limit as an unlistable directory; recorded once.
+					if !denied {
+						denied = true
+						reportUnreadable(dir)
+					}
+					continue
+				}
+				// Any other failure (a path too long for the system, I/O): the
+				// entry cannot be measured, so the tree counts as over any cap.
+				return false
 			}
 			if visit(fi) != nil {
 				return false
