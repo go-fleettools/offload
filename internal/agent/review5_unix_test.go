@@ -80,6 +80,11 @@ func TestWalkDirRecordsAListedButUnsearchableDirectory(t *testing.T) {
 // than the entry counting as nothing.
 func TestTreeSizeSaturatesOnAPathTheSystemRefuses(t *testing.T) {
 	root := tooLongTree(t)
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("the walk used an entry it could not describe: %v", r)
+		}
+	}()
 	if n, _ := treeSize(root); n != math.MaxInt64 {
 		t.Errorf("size = %d, want the maximum for an unmeasurable entry", n)
 	}
