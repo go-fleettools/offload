@@ -119,7 +119,13 @@ failure) is reported as 75.
   live run) is only the fallback, for a directory with no lock file (a run of
   an older agent) or whose lock cannot be taken. A `.run.lock` that is a
   symlink, a FIFO or any non-regular file, or a regular file with more than one
-  hard link, is not a lock either, and falls back to the mtime rule.
+  hard link, is not a lock either, and falls back to the mtime rule. Every
+  lock, directory and artifact the agent opens goes through one function that
+  opens without following a symlink in the last path component, without
+  blocking on a FIFO, and judges the open descriptor (kind, link count); a test
+  fails on any other open in the agent. The same applies to the install lock
+  and the cache trim: a trim skips while `install.lock` is a symlink, a FIFO,
+  a directory or hard-linked.
 - One run directory is capped too, softly: the agent checks its size every 5
   seconds, and a run whose directory passes 4 GiB (half the `runs/` cap) is
   stopped with exit status 76 and the message `the run directory grew past N
@@ -133,7 +139,8 @@ failure) is reported as 75.
   path component and without blocking on a FIFO swapped in for it. Limit: a
   symlink swapped in for a parent directory while the walk is under way is
   followed (the walk is a size estimate for the cap, not a security boundary);
-  another limit: a directory the walk may not
+  another limit: a directory whose listing fails midway (EIO) counts what was
+  listed, not the rest; another limit: a directory the walk may not
   list (a run that chmods a subdirectory to 000), or may list but not search
   (0400), is counted by its own blocks only, so a run can hide files from the
   run-directory cap that way. The agent writes a line for it on its own stderr
@@ -153,7 +160,13 @@ failure) is reported as 75.
   `--agent-binary` does not use the lock. The lock directory is mode 0700 and
   the file 0600 whatever the host's umask. The install script replaces a lock
   file that is a symlink, not a regular file, not owned by the user, or with
-  more than one hard link (tested with POSIX `find -prune -links 1`).
+  more than one hard link (tested with POSIX `find -prune -links 1`) by
+  renaming a new file over it (atomic: the old inode is never opened), and
+  refuses a lock that is a directory. After taking the lock it checks that the
+  path still names the inode it opened and starts again if not (five times at
+  most, then it refuses), so two installs repairing one bad lock end on the
+  same inode, never each on its own. A failure of the lock setup stops the
+  script before `go install` runs.
 
 ## Behaviour notes (v0.2.2)
 

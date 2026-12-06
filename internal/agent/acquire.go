@@ -42,7 +42,7 @@ func (c *Config) sample() (map[int]float64, error) {
 		if c.Stat != nil {
 			return c.Stat()
 		}
-		f, err := os.Open(c.ProcStat)
+		f, err := openRead(c.ProcStat)
 		if err != nil {
 			return nil, err
 		}

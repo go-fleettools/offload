@@ -179,8 +179,13 @@ func idleCores(topo [][]int, cand []int, busy map[int]float64, below float64) []
 // lock is an exclusive flock on a file; the kernel drops it if the process dies.
 type lock struct{ f *os.File }
 
+// tryLock takes the lock file at path without blocking, creating it if it is
+// missing. The file must be a regular file with one link, opened without
+// following a symlink (createLockFile): the install script keeps the same
+// condition, so a trim and an install always lock one inode. A file that is
+// not is an error, never a lock.
 func tryLock(path string) (*lock, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := createLockFile(path)
 	if err != nil {
 		return nil, err
 	}
