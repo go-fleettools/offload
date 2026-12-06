@@ -148,17 +148,8 @@ func openRegularLock(path string) *os.File {
 	if err != nil {
 		return nil
 	}
-	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
-		f.Close()
-		return nil
-	}
-	// A second hard link means the file is shared with another path (a link
-	// planted to a file the agent should not hold open for writing).
-	if _, _, linked := fileUsage(fi); linked {
-		f.Close()
-		return nil
-	}
+	// The regular-file and single-link judgements are made once, on the
+	// descriptor, by safeOpen (wantSole).
 	return f
 }
 

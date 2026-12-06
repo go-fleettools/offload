@@ -19,4 +19,17 @@ func openDir(path string) (*os.File, error) { return os.Open(path) }
 
 func openRead(path string) (*os.File, error) { return os.Open(path) }
 
+func openReadInfo(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, fi, nil
+}
+
 func notADir(error) bool { return false }
