@@ -1450,6 +1450,24 @@ func TestSendArtifactsReadFailure(t *testing.T) {
 	}
 }
 
+// An open that fails for a reason other than "no longer there" is an error of
+// the run, not a skipped file (the stand-in returns a usable file with its
+// error, so ignoring the error would not crash but send the file).
+func TestSendArtifactsOpenFailure(t *testing.T) {
+	d := t.TempDir()
+	write(t, filepath.Join(d, "a"), make([]byte, 100), time.Time{})
+	orig := openArtifact
+	t.Cleanup(func() { openArtifact = orig })
+	openArtifact = func(p string) (*os.File, os.FileInfo, error) {
+		f, fi, _ := orig(p)
+		return f, fi, errBoom
+	}
+	err := sendArtifacts(&out{w: io.Discard}, &wire.Hello{Op: "build", BuildOut: true}, t.TempDir(), d)
+	if !errors.Is(err, errBoom) {
+		t.Fatalf("an open failure must surface as itself: %v", err)
+	}
+}
+
 func TestChunker(t *testing.T) {
 	var buf bytes.Buffer
 	c := &chunker{o: &out{w: &buf}}
