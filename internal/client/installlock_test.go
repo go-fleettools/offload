@@ -130,3 +130,45 @@ func TestInstallLockReplacesANonRegularLockFile(t *testing.T) {
 		}
 	}
 }
+
+// A second hard link to install.lock (an attacker's path to the same inode) is
+// unlinked and replaced by a fresh file; the other link is neither written nor
+// chmod'ed.
+func TestInstallLockReplacesAHardLinkedLockFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "flock"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b := filepath.Join(t.TempDir(), "offload")
+	l := filepath.Join(b, "locks")
+	if err := os.MkdirAll(l, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(other, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lf := filepath.Join(l, "install.lock")
+	if err := os.Link(other, lf); err != nil {
+		t.Skipf("no hard link: %v", err)
+	}
+	cmd := exec.Command("sh", "-c", "B="+b+"; "+installLock+"true")
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	a, err1 := os.Lstat(lf)
+	v, err2 := os.Lstat(other)
+	if err1 != nil || err2 != nil {
+		t.Fatal(err1, err2)
+	}
+	if os.SameFile(a, v) {
+		t.Error("install.lock is still the hard-linked file")
+	}
+	if v.Mode().Perm() != 0o644 || v.Size() != 4 {
+		t.Errorf("the other link was touched: %v size %d", v.Mode().Perm(), v.Size())
+	}
+}

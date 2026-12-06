@@ -80,13 +80,16 @@ func hasUserinfo(value string) bool {
 		if i < 0 {
 			return false
 		}
+		scheme := schemeBefore(rest[:i])
 		rest = rest[i+3:]
 		end := strings.IndexAny(rest, "/?# \t\r\n")
 		if end < 0 {
 			end = len(rest)
 		}
-		// Only user:password@ is a credential; ssh://git@host names a user.
-		if at := strings.LastIndex(rest[:end], "@"); at >= 0 && strings.Contains(rest[:at], ":") {
+		// user:password@ is a credential on any scheme. A login alone is one
+		// too wherever the login can be a token (https://TOKEN@host); only
+		// the schemes that name an account (ssh://git@host) may carry it.
+		if at := strings.LastIndex(rest[:end], "@"); at >= 0 && (strings.Contains(rest[:at], ":") || !accountSchemes[scheme]) {
 			return true
 		}
 	}

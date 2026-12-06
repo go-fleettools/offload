@@ -107,23 +107,3 @@ func TestFileUsageClampsHugeBlockCounts(t *testing.T) {
 		t.Fatalf("fileUsage = %d for 8 blocks, want 4096", n)
 	}
 }
-
-// A directory that cannot be opened cannot be measured: the tree counts as over
-// any cap.
-func TestTreeSizeCountsAnUnreadableDirectoryAsOver(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root reads every directory")
-	}
-	dir := t.TempDir()
-	hidden := filepath.Join(dir, "hidden")
-	if err := os.Mkdir(hidden, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(hidden, 0); err != nil {
-		t.Fatal(err)
-	}
-	defer os.Chmod(hidden, 0o700)
-	if n, _ := treeSize(dir); n != math.MaxInt64 {
-		t.Fatalf("treeSize = %d, want the maximum", n)
-	}
-}

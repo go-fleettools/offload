@@ -55,12 +55,12 @@ func TestSizesAreSummedWithAddSat(t *testing.T) {
 				if !ok || len(a.Lhs) != 1 || !sized(a.Lhs[0]) {
 					return true
 				}
-				plain := a.Tok == token.ADD_ASSIGN
-				if b, ok := a.Rhs[0].(*ast.BinaryExpr); ok && a.Tok == token.ASSIGN && b.Op == token.ADD {
+				plain := a.Tok == token.ADD_ASSIGN || a.Tok == token.SUB_ASSIGN
+				if b, ok := a.Rhs[0].(*ast.BinaryExpr); ok && a.Tok == token.ASSIGN && (b.Op == token.ADD || b.Op == token.SUB) {
 					plain = true
 				}
 				if plain {
-					t.Errorf("%s: a size is summed without addSat", fset.Position(a.Pos()))
+					t.Errorf("%s: a size is summed or subtracted without sizeSum/addSat", fset.Position(a.Pos()))
 				}
 				return true
 			})

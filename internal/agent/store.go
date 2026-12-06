@@ -321,14 +321,14 @@ func GC(base string, now time.Time, p GCPolicy) error {
 	// directory whose run holds its lock (see runHeld) is skipped and never
 	// evicted, so the cap can be exceeded while runs are live, never at the
 	// cost of one of them.
-	var runTotal int64
+	var runTotal sizeSum
 	for _, r := range kept {
-		runTotal = addSat(runTotal, r.size)
+		runTotal.add(r.size)
 	}
-	if runTotal > p.RunMax {
-		sort.Slice(kept, func(i, j int) bool { return kept[i].mod.Before(kept[j].mod) })
+	if runTotal.over(p.RunMax) {
+		sort.Slice(kept, func(i, j int) bool { return evictsBefore(kept[i].size, kept[i].mod, kept[j].size, kept[j].mod) })
 		for _, r := range kept {
-			if runTotal <= p.RunMax {
+			if !runTotal.over(p.RunMax) {
 				break
 			}
 			held, release := runHeld(r.path, r.mod, now)
@@ -341,7 +341,7 @@ func GC(base string, now time.Time, p GCPolicy) error {
 				note(err)
 				continue
 			}
-			runTotal -= r.size
+			runTotal.sub(r.size)
 		}
 	}
 	type obj struct {
@@ -350,7 +350,7 @@ func GC(base string, now time.Time, p GCPolicy) error {
 		size int64
 	}
 	var objs []obj
-	var total int64
+	var total sizeSum
 	root := filepath.Join(base, "objects")
 	note(filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -369,19 +369,19 @@ func GC(base string, now time.Time, p GCPolicy) error {
 				note(os.Remove(path))
 			} else {
 				objs = append(objs, obj{path, fi.ModTime(), fi.Size()})
-				total = addSat(total, fi.Size())
+				total.add(fi.Size())
 			}
 		}
 		return nil
 	}))
-	if total > p.ObjectMax {
-		sort.Slice(objs, func(i, j int) bool { return objs[i].mod.Before(objs[j].mod) })
+	if total.over(p.ObjectMax) {
+		sort.Slice(objs, func(i, j int) bool { return evictsBefore(objs[i].size, objs[i].mod, objs[j].size, objs[j].mod) })
 		for _, o := range objs {
-			if total <= p.ObjectMax {
+			if !total.over(p.ObjectMax) {
 				break
 			}
 			if os.Remove(o.path) == nil {
-				total -= o.size
+				total.sub(o.size)
 			}
 		}
 	}
