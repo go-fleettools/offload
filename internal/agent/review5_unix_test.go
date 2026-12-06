@@ -90,6 +90,13 @@ func TestTreeSizeSaturatesOnAPathTheSystemRefuses(t *testing.T) {
 func TestWalkDirNeverVisitsAnUnmeasurableEntry(t *testing.T) {
 	root := tooLongTree(t)
 	sawNil := false
+	defer func() {
+		// Without the guard the walk dereferences the nil FileInfo: report that
+		// as a failure of this assertion, not as a crash of the suite.
+		if r := recover(); r != nil {
+			t.Errorf("the walk used a nil FileInfo: %v", r)
+		}
+	}()
 	ok := walkDir(root, 0, func(fi os.FileInfo) error {
 		if fi == nil {
 			sawNil = true
