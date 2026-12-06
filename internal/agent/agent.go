@@ -607,7 +607,7 @@ func sendArtifacts(o *out, h *wire.Hello, tr, outDir string) error {
 		full := filepath.Join(root, filepath.FromSlash(rel))
 		// One open, then every judgement on the descriptor: a path swapped for
 		// a symlink or a FIFO after it was listed is skipped, never read.
-		f, fi, err := openReadInfo(full)
+		f, fi, err := openArtifact(full)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) || notADir(err) {
 				continue
@@ -642,8 +642,10 @@ func sendArtifacts(o *out, h *wire.Hello, tr, outDir string) error {
 	return o.frame(wire.TArtifactEnd, nil)
 }
 
-// artifactReader is what a result file is read through; a variable so a test
-// can make reads fail.
+// openArtifact opens a result file and artifactReader is what it is read
+// through; variables so a test can make the open or the reads fail.
+var openArtifact = openReadInfo
+
 var artifactReader = func(f *os.File) io.Reader { return f }
 
 // chunker turns a byte stream into artifact frames of at most chunk bytes.

@@ -136,7 +136,8 @@ func TestSafeOpenRefusesWhenFstatFails(t *testing.T) {
 	}
 	boom := errors.New("fstat failed")
 	old := fstat
-	fstat = func(f *os.File) (os.FileInfo, error) { return nil, boom }
+	// a usable FileInfo with the error: ignoring the error would hand back the file
+	fstat = func(f *os.File) (os.FileInfo, error) { fi, _ := f.Stat(); return fi, boom }
 	defer func() { fstat = old }()
 	for name, open := range map[string]func(string) (*os.File, error){
 		"openRead": openRead, "openLockFile": openLockFile, "createLockFile": createLockFile,
