@@ -195,8 +195,9 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 }
 
 // buildScript is the whole remote script of a build-on-the-host install,
-// exactly as it is sent (a test runs it as built). Its `set -e` is load-bearing:
-// the install lock's subshell relies on it.
+// exactly as it is sent (a test runs it as built). Its `set -e` stops the
+// mkdir of the install directory and the go install; the install lock tests
+// every one of its own steps.
 func buildScript(dir, goVersion, agent string) string {
 	return "set -e; mkdir -p " + dir + `; B="$HOME/.cache/offload"; ` + installLock +
 		"GOBIN=" + dir + ` GOTOOLCHAIN=local GOENV=off GOMODCACHE="$B/gomod" GOCACHE="$B/gocache" GOPATH="$B/gopath" ` +
@@ -230,9 +231,9 @@ func buildScript(dir, goVersion, agent string) string {
 // REFUSES the install with exit 1, naming the path and saying to remove it by
 // hand. The agent (internal/agent safeOpen) refuses the same files, so a trim
 // and an install lock the same inode or neither runs. Nobody replaces the
-// file: it lives in a directory only its owner can write. The script relies
-// on set -e of buildScript only for the mkdir; every other step tests its own
-// status.
+// file: it lives in a directory only its owner can write. Every step tests its
+// own status; the script does not rely on set -e. A test rewrites each guard
+// away (installlock_test.go, mutants) and requires a scenario to catch it.
 const installLock = `L="$B/locks"; F="$L/install.lock"; ` +
 	`command -v flock >/dev/null || { echo "flock(1) is needed on the host to install the agent" >&2; exit 1; }; ` +
 	`U=$(id -u) || { echo "id(1) failed; refusing to install" >&2; exit 1; }; ` +
