@@ -132,7 +132,15 @@ failure) is reported as 75.
   reason (a row nothing uses fails too), or is a pure string/process function
   (`filepath.Join`, `os.Getenv`...). Methods of an open `*os.File`, `FileInfo`
   and `DirEntry` are not flagged: they act on a descriptor. It also fails on
-  an import of `golang.org/x/sys`, of cgo, and on `//go:linkname`. The table
+  an import of `golang.org/x/sys`, `unsafe`, `text/template` or
+  `html/template`, on `//go:linkname`, on an `exec.Cmd{}` literal, and on any
+  cgo, C or assembly file in a package (they are listed, never read). This is
+  a gate against a mistake, not a proof: it is a list of the packages above,
+  so a path opened through another package is not seen; a table row is keyed
+  by package directory and symbol, not by caller; the `safeopen_*.go` files of
+  `internal/agent` are not scanned (they are the safe path, reviewed by hand
+  and by mutation tests); only the default build tags of the four GOOS are
+  read; and type errors other than a failed import are ignored. The table
   allows stat, lstat, rename, remove, mkdir and the like, which act on a name
   and never follow a link; it does not make them safe against a swapped parent
   directory. Reads of `gc.stamp`, topology files and directory walks use the
@@ -174,36 +182,45 @@ failure) is reported as 75.
   and tries again at the next collection (at most an hour later), so it never
   cuts the module cache under an install. Uploading a binary with
   `--agent-binary` does not use the lock. The install script creates the lock
-  directory (mode 0700) and the lock file (0600, with noclobber, so an existing
-  file is never truncated) only when they are absent, whatever the host's
+  directory (mode 0700) and the lock file (0600, created with `<>`, which never truncates an
+  existing file) only when they are absent, whatever the host's
   umask, and repairs nothing: it never renames, truncates, chmods or removes an
   existing path. It refuses (exit 1, the path named) unless the directory is a
-  real directory owned by the user that nobody else can write to (no group or
-  other write bit: 0700, 0755, 0750 and setgid 02755 are accepted, and a
-  directory with an ACL too), and the lock a regular file with one hard link
-  owned by the user (tested with POSIX `find -prune -type -perm -user -links`);
-  a symlink, a FIFO, a directory, a hard link, another user's file or a
-  group- or world-writable directory is refused, and so is any of `id`,
-  `find`, `flock` or the open failing. The agent applies the same predicate
-  (a test compares the two on eleven shapes).
+  real directory owned by the user that others cannot write to and that group
+  can write to only when the group is the user's own (0700, 0755, 0750, 0775,
+  0770 and setgid 02755 are accepted, and a directory with an ACL too), and the
+  lock a regular file with one hard link owned by the user (tested with POSIX
+  `find -prune -type -perm -user -group -links`); a symlink, a FIFO, a
+  directory, a hard link, another user's file or directory, a world-writable
+  directory or one writable by a foreign group is refused, and so is any of
+  `id`, `find`, `flock` or the open failing. The agent applies the same
+  predicate (a test compares the two on fifteen shapes, the other-owner and
+  foreign-group ones where the test may chown).
   **Upgrading from v0.2.1**: a locks directory made by v0.2.1 under a umask of
-  022 (mode 0755) is accepted as it is. If a host refuses with a writable
+  022 (0755), 002 (0775), 027 or 077 is accepted as it is (each is tested). If
+  a host refuses with a writable
   directory, run `chmod go-w` on the locks directory the message names; never
   remove it, since another install may hold the lock in it. The lock is opened
   read-write (`<>`), because NFSv4 refuses a lock on a read-only descriptor,
-  and a probe (`flock -w 1 /dev/null true`) refuses a host whose `flock(1)` has
-  no `-w` (BusyBox, so Alpine), with a message saying so, not run unlocked. A
-  failure of the lock setup stops the script before `go install` runs.
+  a host whose `flock(1)` has no `-w` (BusyBox, so Alpine) is refused by the
+  lock itself, and the message names that as one possible cause, not run
+  unlocked. A failure of the lock setup stops the script before `go install` runs.
   The script is sent as `exec sh -c '<script>'`, so the user's login shell only
   has to parse that one line: it is tested under dash, bash, zsh, ksh, mksh,
   busybox sh, tcsh and fish (the `'\''` quoting reads the same in all eight;
-  CI installs them). One caveat: where `sh` is ksh93 or mksh, `exec 9<>` is
-  close-on-exec, which is fine here since `flock` and the build run in the
-  same shell. A same-user process that swaps the directory or the lock between
+  CI installs them). Where `sh` is mksh, descriptor 9 is closed when another
+  program runs, so `find` and `flock` run with `9<&9`, which keeps it open for
+  that command only; `go install` runs with `9>&-`, so its children never hold
+  the lock after the script ends. The scripts contain no backslash (fish and
+  tcsh read one inside single quotes differently; a test guards it).
+  `tree.SafeCreate` opens without truncating, judges the descriptor (regular
+  file, one link) and only then truncates, so a hard link is refused untouched. A same-user process that swaps the directory or the lock between
   the check and the open is not a boundary (it could write the module cache
   anyway); the open is done first, the descriptor judged (`-ef /dev/fd/9`),
-  so a swapped link is refused, and a dangling symlink swapped in can at most
-  create an empty file inside the locks directory. The lock tests need Linux
+  so a swapped link to an existing file is refused. A dangling symlink swapped
+  in IS followed by the open (`<>` creates), so an empty file can appear
+  wherever that link points; the script then refuses, but does not undo it.
+  The lock is opened with `<>`, not noclobber. The lock tests need Linux
   (`/dev/fd`, `flock(1)`); they skip elsewhere and fail under `CI`.
 
 ## Behaviour notes (v0.2.2)

@@ -35,6 +35,14 @@ func TestSafeCreateRefusesWhatIsSwappedInBeforeTheOpen(t *testing.T) {
 			}
 			return func() { r.Close() }
 		}},
+		// a hard link passes the regular-file test: only the link count refuses it,
+		// and the truncation must come after that judgement (the victim keeps "keep")
+		{"hard link to a file", func(t *testing.T, full, victim string) func() {
+			if err := os.Link(victim, full); err != nil {
+				t.Skip(err)
+			}
+			return func() {}
+		}},
 		{"symlink to a file", func(t *testing.T, full, victim string) func() {
 			if err := os.Symlink(victim, full); err != nil {
 				t.Skip(err)

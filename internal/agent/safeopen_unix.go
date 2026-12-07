@@ -46,6 +46,11 @@ var fstat = func(f *os.File) (os.FileInfo, error) { return f.Stat() }
 // not own, and the agent never locks a file another user planted.
 var geteuid = os.Geteuid
 
+// getegid is os.Getegid: a locks directory that group can write is accepted only
+// when that group is the caller's own (what a v0.2.1 install made under umask
+// 002 leaves, with a private user group).
+var getegid = os.Getegid
+
 // safeOpenInfo is safeOpen that also returns the descriptor's FileInfo, so a
 // caller never stats the path again.
 func safeOpenInfo(path string, flag int, w want) (*os.File, os.FileInfo, error) {
@@ -84,9 +89,11 @@ func safeOpenInfo(path string, flag int, w want) (*os.File, os.FileInfo, error) 
 // CheckLocksDir judges the directory that holds the lock files, the one way the
 // install script and the agent both do (a test runs the script and this function
 // over the same shapes and requires the same verdict): a real directory (not a
-// symlink or a file), owned by the caller, that neither group nor others can
-// write to. Nothing else is asked, so a directory a v0.2.1 install left at
-// 0755, or one that carries a setgid bit or an inherited ACL, is accepted.
+// symlink or a file), owned by the caller, that others cannot write to and that
+// group can write to only when the group is the caller's own (a v0.2.1 tree made
+// under umask 002 is 0775 of the user's private group). Nothing else is asked,
+// so a directory left at 0755, or one that carries a setgid bit or an inherited
+// ACL, is accepted.
 // The message never advises removing it: it holds the live core locks, and
 // removing them lets two runs share a core.
 func CheckLocksDir(path string) error {
@@ -100,8 +107,8 @@ func CheckLocksDir(path string) error {
 		return fmt.Errorf("%s is not a real directory (a symlink or a file): the lock files live there, so move it aside only while no offload run or install is live", path)
 	case !isStat || int(st.Uid) != geteuid():
 		return fmt.Errorf("%s is not owned by the user the agent runs as: the lock files live there, so do not remove it; have its owner or root fix the owner", path)
-	case fi.Mode().Perm()&0o022 != 0:
-		return fmt.Errorf("%s is writable by group or others (mode %04o): run chmod go-w on it, do not remove it, it holds the live lock files", path, fi.Mode().Perm())
+	case fi.Mode().Perm()&0o002 != 0, fi.Mode().Perm()&0o020 != 0 && int(st.Gid) != getegid():
+		return fmt.Errorf("%s is writable by others, or by a group that is not yours (mode %04o): run chmod go-w on it, do not remove it, it holds the live lock files", path, fi.Mode().Perm())
 	}
 	return nil
 }

@@ -25,8 +25,9 @@ func TestCheckLocksDir(t *testing.T) {
 		{"0711", 0o711, ""},
 		{"setgid 02700", 0o700 | os.ModeSetgid, ""},
 		{"setgid 02755", 0o755 | os.ModeSetgid, ""},
-		{"group writable 0770", 0o770, "chmod go-w"},
-		{"group writable 0720", 0o720, "chmod go-w"},
+		{"own group writable 0775 (v0.2.1 under umask 002)", 0o775, ""},
+		{"own group writable 0770", 0o770, ""},
+		{"own group writable 0720", 0o720, ""},
 		{"others writable 0702", 0o702, "chmod go-w"},
 		{"world writable 0777", 0o777, "chmod go-w"},
 	}
@@ -84,6 +85,36 @@ func TestCheckLocksDir(t *testing.T) {
 		err := CheckLocksDir(d)
 		if err == nil || !strings.Contains(err.Error(), "not owned") {
 			t.Errorf("got %v, want the ownership refusal", err)
+		}
+	})
+	t.Run("group writable, group not the caller's", func(t *testing.T) {
+		for _, mode := range []os.FileMode{0o775, 0o770, 0o720} {
+			d := filepath.Join(t.TempDir(), "locks")
+			if err := os.Mkdir(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(d, mode); err != nil {
+				t.Fatal(err)
+			}
+			old := getegid
+			getegid = func() int { return os.Getegid() + 1 }
+			err := CheckLocksDir(d)
+			getegid = old
+			if err == nil || !strings.Contains(err.Error(), "chmod go-w") {
+				t.Errorf("mode %04o of a foreign group: got %v, want a refusal", mode, err)
+			}
+		}
+	})
+	t.Run("other-write is refused even in the caller's group", func(t *testing.T) {
+		d := filepath.Join(t.TempDir(), "locks")
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(d, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckLocksDir(d); err == nil {
+			t.Error("a world-writable directory was accepted")
 		}
 	})
 	t.Run("missing", func(t *testing.T) {
