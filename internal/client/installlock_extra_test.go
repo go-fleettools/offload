@@ -34,6 +34,7 @@ func TestScriptsHaveNoBackslash(t *testing.T) {
 // go install must not inherit the lock descriptor (its children would hold the
 // lock after the script), while the script keeps the lock until it ends.
 func TestGoInstallDoesNotInheritTheLockDescriptor(t *testing.T) {
+	requireDevFd(t)
 	for _, mutate := range []bool{false, true} {
 		home := t.TempDir()
 		e := newEnv(t, nil)
