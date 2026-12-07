@@ -4,6 +4,7 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -170,6 +171,11 @@ func requireDevFd(t *testing.T) {
 	}
 }
 
+// testSh, when set, makes the `sh` that runs the script (the one `exec sh -c`
+// finds first in PATH) that program, whatever the login shell is: mksh and ksh93
+// close descriptor 9 when they run another program. Set only by sequential tests.
+var testSh string
+
 func newEnv(t *testing.T, fakes map[string]string) *env {
 	t.Helper()
 	// Under sharedBase with a plain name: a test name with a space or a
@@ -187,6 +193,18 @@ func newEnv(t *testing.T, fakes map[string]string) *env {
 	}
 	if err := os.Symlink(realFlock(t), filepath.Join(e.bin, "flock")); err != nil {
 		t.Fatal(err)
+	}
+	if testSh != "" {
+		p, err := exec.LookPath(testSh)
+		if err != nil {
+			if os.Getenv("CI") != "" {
+				t.Fatalf("%s is not installed: %v", testSh, err)
+			}
+			t.Skip(err)
+		}
+		if err := os.Symlink(p, filepath.Join(e.bin, "sh")); err != nil {
+			t.Fatal(err)
+		}
 	}
 	e.l = filepath.Join(e.b, "locks")
 	e.lf = filepath.Join(e.l, "install.lock")
@@ -342,6 +360,28 @@ const v021InstallLock = `L="$B/locks"; mkdir -p "$L"; ` +
 	`command -v flock >/dev/null || { echo "flock(1) is needed on the host to install the agent" >&2; exit 1; }; ` +
 	`exec 9>>"$L/install.lock"; flock -w 600 9; `
 
+// leftByV021 runs the v0.2.1 script under the umask and requires the locks
+// directory mode it leaves. The old script has no `9<&9`, so it runs under the
+// system sh whatever sh the test under way substitutes for the new one.
+func (e *env) leftByV021(umask, wantMode os.FileMode) {
+	e.t.Helper()
+	sh := filepath.Join(e.bin, "sh")
+	hidden := sh + ".hidden"
+	if err := os.Rename(sh, hidden); err == nil {
+		defer func() { _ = os.Rename(hidden, sh) }()
+	}
+	cmd := e.command(context.Background(), fmt.Sprintf("set -e; umask %03o; B=%s; %strue", umask, e.b, v021InstallLock))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		e.t.Fatalf("v0.2.1 script: %v: %s", err, out)
+	}
+	if di, err := os.Stat(e.l); err != nil || di.Mode().Perm() != wantMode {
+		e.t.Fatalf("v0.2.1 under umask %03o did not leave mode %04o: %v %v", umask, wantMode, di, err)
+	}
+	if err := os.WriteFile(e.lf, []byte("keep"), 0o644); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
 // swapAfterOpen is a find that replaces the lock file right after the script
 // opened it (the check of the descriptor, find -L /dev/fd/9). The fake lives
 // in <root>/bin and the lock file in <root>/offload/locks.
@@ -429,22 +469,30 @@ func scenarios() []scen {
 			}
 		}},
 		// refused, with the command that fixes it, never "remove"
-		{name: "locks directory mode 0770", msgs: []string{"{L}", "chmod go-w"}, setup: func(t *testing.T, e *env, victim string) { e.lockDir(0o770) }},
-		{name: "locks directory mode 0720", msgs: []string{"{L}", "chmod go-w"}, setup: func(t *testing.T, e *env, victim string) { e.lockDir(0o720) }},
+		// group-writable is accepted when the group is the caller's own (umask 002)
+		{name: "locks directory mode 0770 own group", ok: true, setup: func(t *testing.T, e *env, victim string) { e.lockDir(0o770) }},
+		{name: "locks directory mode 0775 own group", ok: true, setup: func(t *testing.T, e *env, victim string) { e.lockDir(0o775) }},
+		{name: "locks directory mode 0775 foreign group", msgs: []string{"{L}", "chmod go-w"}, setup: func(t *testing.T, e *env, victim string) {
+			e.lockDir(0o775)
+			chgrpForeign(t, e.l)
+		}},
 		{name: "locks directory mode 0707", msgs: []string{"{L}", "chmod go-w"}, setup: func(t *testing.T, e *env, victim string) { e.lockDir(0o707) }},
 		{name: "locks directory mode 0777", msgs: []string{"{L}", "chmod go-w"}, setup: func(t *testing.T, e *env, victim string) { e.lockDir(0o777) }},
 		{name: "state left by v0.2.1", ok: true, keep: true, setup: func(t *testing.T, e *env, victim string) {
 			// the v0.2.1 script itself, under the umask of a default login
-			cmd := e.command(context.Background(), "set -e; umask 022; B="+e.b+"; "+v021InstallLock+"true")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("v0.2.1 script: %v: %s", err, out)
-			}
-			if di, err := os.Stat(e.l); err != nil || di.Mode().Perm() != 0o755 {
-				t.Fatalf("v0.2.1 did not leave a 0755 directory: %v %v", di, err)
-			}
+			e.leftByV021(0o022, 0o755)
 			if err := os.WriteFile(e.lf, []byte("keep"), 0o644); err != nil {
 				t.Fatal(err)
 			}
+		}},
+		{name: "state left by v0.2.1 under umask 002", ok: true, keep: true, setup: func(t *testing.T, e *env, victim string) {
+			e.leftByV021(0o002, 0o775)
+		}},
+		{name: "state left by v0.2.1 under umask 027", ok: true, keep: true, setup: func(t *testing.T, e *env, victim string) {
+			e.leftByV021(0o027, 0o750)
+		}},
+		{name: "state left by v0.2.1 under umask 077", ok: true, keep: true, setup: func(t *testing.T, e *env, victim string) {
+			e.leftByV021(0o077, 0o700)
 		}},
 		{name: "FIFO swapped in after the check", creates: true, msgs: []string{"swapped after the check"},
 			fakes: func(f string) map[string]string {
@@ -522,7 +570,9 @@ func scenarios() []scen {
 				t.Fatal(err)
 			}
 		}},
-		{name: "id fails", msgs: []string{"id(1) failed"}, fakes: func(string) map[string]string { return map[string]string{"id": "exit 1\n"} }},
+		// each query fails alone: neither guard shadows the other
+		{name: "id -u fails", msgs: []string{"id(1) failed"}, fakes: func(string) map[string]string { return idFailingOn("-u") }},
+		{name: "id -g fails", msgs: []string{"id(1) failed"}, fakes: func(string) map[string]string { return idFailingOn("-g") }},
 		{name: "find missing", creates: true, msgs: []string{"find(1)"}, fakes: func(string) map[string]string { return map[string]string{"find": "exit 127\n"} }},
 		{name: "find rejects its predicates", creates: true, msgs: []string{"find(1)"}, fakes: func(string) map[string]string { return map[string]string{"find": "exit 1\n"} }},
 		{name: "find fails on the lock file", msgs: []string{"find(1) failed on the install lock"},
@@ -537,7 +587,7 @@ func scenarios() []scen {
 			}},
 		{name: "mkdir fails", msgs: []string{"could not create"}, fakes: func(string) map[string]string { return map[string]string{"mkdir": "exit 1\n"} }},
 		{name: "no flock", msgs: []string{"flock(1) is needed"}, noFlock: true},
-		{name: "flock without -w", creates: true, msgs: []string{"must support -w"}, fakes: func(string) map[string]string {
+		{name: "flock without -w", creates: true, msgs: []string{"does not support -w"}, fakes: func(string) map[string]string {
 			return map[string]string{"flock": "echo 'flock: unrecognized option: w' >&2\nexit 1\n"}
 		}},
 		{name: "flock wait times out", creates: true, msgs: []string{"could not take the agent's install lock"}, fakes: func(string) map[string]string {
@@ -545,6 +595,14 @@ func scenarios() []scen {
 		}},
 	}
 }
+
+// judgeHung is judge's verdict for a script killed at its time limit. A timeout
+// is not an asserted failure (a slow host looks the same), so a mutant is never
+// counted as caught by it; on the unmutated script it is still a failure.
+const judgeHung = "the script hung (killed at the time limit)"
+
+// assertedFailure reports whether a judge verdict is an asserted failure.
+func assertedFailure(why string) bool { return why != "" && why != judgeHung }
 
 // judge runs the scenario against the script as rewritten by mut (nil: as it is)
 // and returns why it went wrong, or "".
@@ -576,7 +634,7 @@ func judge(t *testing.T, s scen, shell []string, mut func(string) string, limit 
 	r := e.exec(e.script("touch "+filepath.Join(e.b, "ran")), limit)
 	_, ranErr := os.Stat(filepath.Join(e.b, "ran"))
 	if r.hung {
-		return "the script hung"
+		return judgeHung
 	}
 	if (ranErr == nil) != (r.err == nil) {
 		return "the later command ran=" + boolStr(ranErr == nil) + " but the script's status is " + errStr(r.err)
@@ -651,6 +709,16 @@ func errStr(err error) string {
 	return err.Error()
 }
 
+// idFailingOn is a fake id(1) that fails for one option and runs the real one
+// for the others.
+func idFailingOn(opt string) map[string]string {
+	real, err := exec.LookPath("id")
+	if err != nil {
+		return map[string]string{"id": "exit 1\n"}
+	}
+	return map[string]string{"id": "if [ \"$1\" = " + opt + " ]; then exit 1; fi\nexec " + real + " \"$@\"\n"}
+}
+
 func dirNames(t *testing.T, dir string) []string {
 	t.Helper()
 	ents, err := os.ReadDir(dir)
@@ -699,8 +767,9 @@ var mutants = []mutant{
 	{"find -user on the directory", `-prune -type d -user "$U"`, `-prune -type d`},
 	{"find -user on the lock file", `-prune -type f -links 1 -user "$U"`, `-prune -type f -links 1`},
 	{"find -user on the descriptor", `/dev/fd/9 -prune -type f -links 1 -user "$U"`, `/dev/fd/9 -prune -type f -links 1`},
-	{"find ! -perm -020 (group write)", ` ! -perm -020`, ``},
-	{"find ! -perm -002 (others write)", ` ! -perm -002`, ``},
+	{"find group-write test (foreign group)", ` "(" ! -perm -020 -o -group "$G" ")"`, ``},
+	{"find group test accepts any group", ` ! -perm -020 -o -group "$G" ")"`, ` ")"`},
+	{"find ! -perm -002 (others write)", ` ! -perm -002 "("`, ` "("`},
 	{"find -links 1 on the lock file", `-prune -type f -links 1 -user "$U") ||`, `-prune -type f -user "$U") ||`},
 	{"find -links 1 on the descriptor", `/dev/fd/9 -prune -type f -links 1`, `/dev/fd/9 -prune -type f`},
 	{"find -type f on the lock file", `-prune -type f -links 1 -user "$U") ||`, `-prune -links 1 -user "$U") ||`},
@@ -713,10 +782,12 @@ var mutants = []mutant{
 	{"the descriptor judgement", `[ -n "$K" ] && `, ``},
 	{"the path judgement after the open", `[ -n "$P" ] && `, ``},
 	{"the same-file judgement", ` && [ "$F" -ef /dev/fd/9 ]`, ``},
-	{"the flock -w probe", `flock -w 1 /dev/null true ||`, `true ||`},
+	{"the descriptor kept open for find (mksh as sh)", `9<&9 find -L`, `find -L`},
+	{"the descriptor kept open for flock (mksh as sh)", `9<&9 flock -w 600 9`, `flock -w 600 9`},
 	skipGuard("the id failure exit", `U=$(id -u)`),
 	skipGuard("the mkdir failure exit", `( umask 077; mkdir -p "$L" )`),
-	skipGuard("the directory find failure exit", `D=$(find "$L" -prune -type d -user "$U" ! -perm -020 ! -perm -002)`),
+	skipGuard("the id -g failure exit", `G=$(id -g)`),
+	skipGuard("the directory find failure exit", `D=$(find "$L" -prune -type d -user "$U" ! -perm -002 "(" ! -perm -020 -o -group "$G" ")")`),
 	skipGuard("the lock find failure exit", `J=$(find "$F" -prune -type f -links 1 -user "$U")`),
 	// the open is tried in a subshell: a failed redirection of the special
 	// builtin exec ends a POSIX shell (dash) before any `||` could run
@@ -741,11 +812,14 @@ func TestInstallLockMutantsAreAllCaught(t *testing.T) {
 	}
 	eachShell(t, true, func(t *testing.T, shell []string) {
 		for _, m := range mutants {
+			if strings.Contains(m.name, "mksh as sh") {
+				continue // needs mksh as the sh: TestInstallLockUnderMkshAndKshAsSh
+			}
 			t.Run(m.name, func(t *testing.T) {
 				t.Parallel()
 				mut := func(s string) string { return strings.Replace(s, m.from, m.to, 1) }
 				for _, s := range scens {
-					if why := judge(t, s, shell, mut, 4*time.Second); why != "" {
+					if why := judge(t, s, shell, mut, 4*time.Second); assertedFailure(why) {
 						t.Logf("caught by %q: %s", s.name, strings.TrimSpace(why))
 						return
 					}
@@ -754,6 +828,39 @@ func TestInstallLockMutantsAreAllCaught(t *testing.T) {
 			})
 		}
 	})
+}
+
+// With mksh or ksh93 as the `sh` that runs the script, every scenario must give
+// the same verdicts as with dash, and the two `9<&9` guards must be needed.
+func TestInstallLockUnderMkshAndKshAsSh(t *testing.T) {
+	requireDevFd(t)
+	for _, sh := range []string{"mksh", "ksh"} {
+		t.Run(sh, func(t *testing.T) {
+			testSh = sh
+			t.Cleanup(func() { testSh = "" })
+			for _, s := range scenarios() {
+				if why := judge(t, s, []string{"bash"}, nil, 8*time.Second); why != "" {
+					t.Errorf("scenario %q under sh=%s: %s", s.name, sh, strings.TrimSpace(why))
+				}
+			}
+			for _, m := range mutants {
+				if !strings.Contains(m.name, "mksh as sh") {
+					continue
+				}
+				mut := func(s string) string { return strings.Replace(s, m.from, m.to, 1) }
+				caught := false
+				for _, s := range scenarios() {
+					if assertedFailure(judge(t, s, []string{"bash"}, mut, 8*time.Second)) {
+						caught = true
+						break
+					}
+				}
+				if !caught && sh == "mksh" {
+					t.Errorf("the mutant %q survives with mksh as sh", m.name)
+				}
+			}
+		})
+	}
 }
 
 // The install and upload scripts create the install directory 0700 whatever the

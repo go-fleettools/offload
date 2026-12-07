@@ -132,6 +132,20 @@ func pathRefs(fset *token.FileSet, files []*ast.File, imp types.Importer) (refs 
 		FakeImportC: true,
 	}
 	_, _ = conf.Check("pkg", fset, files, info)
+	// An exec.Cmd built as a literal is a program run that no call of
+	// exec.Command names.
+	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if cl, ok := n.(*ast.CompositeLit); ok {
+				if se, ok := cl.Type.(*ast.SelectorExpr); ok {
+					if tn, ok := info.Uses[se.Sel].(*types.TypeName); ok && tn.Pkg() != nil && tn.Pkg().Path() == "os/exec" && tn.Name() == "Cmd" {
+						refs = append(refs, ref{fset.Position(cl.Pos()).String(), "os/exec.Cmd{} literal"})
+					}
+				}
+			}
+			return true
+		})
+	}
 	for id, obj := range info.Uses {
 		fn, ok := obj.(*types.Func)
 		if !ok || fn.Pkg() == nil {
@@ -187,7 +201,7 @@ func forbiddenImports(fset *token.FileSet, files []*ast.File) []string {
 	for _, f := range files {
 		for _, s := range f.Imports {
 			p := strings.Trim(s.Path.Value, `"`)
-			if p == "C" || strings.HasPrefix(p, "golang.org/x/sys") {
+			if p == "C" || strings.HasPrefix(p, "golang.org/x/sys") || p == "text/template" || p == "html/template" || p == "unsafe" {
 				out = append(out, fset.Position(s.Pos()).String()+" imports "+p)
 			}
 		}
@@ -262,6 +276,20 @@ func TestEveryPathFunctionIsNamed(t *testing.T) {
 					continue
 				}
 				t.Fatal(err)
+			}
+			// cgo (CgoEnabled is false here, so such files are not parsed), C,
+			// assembly and other-language files are code this scan cannot read
+			for _, n := range slices.Concat(pkg.CgoFiles, pkg.CFiles, pkg.CXXFiles, pkg.MFiles, pkg.HFiles, pkg.SFiles, pkg.SwigFiles, pkg.SwigCXXFiles, pkg.SysoFiles) {
+				bad = append(bad, goos+": "+filepath.Join(dir, n)+" is cgo, C or assembly: the scan cannot read it")
+			}
+			for _, n := range pkg.IgnoredGoFiles {
+				if f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(root, dir, n), nil, parser.ImportsOnly); err == nil {
+					for _, s := range f.Imports {
+						if s.Path.Value == `"C"` {
+							bad = append(bad, goos+": "+filepath.Join(dir, n)+" imports C and is not read by the scan")
+						}
+					}
+				}
 			}
 			fset := token.NewFileSet()
 			var files []*ast.File
@@ -344,6 +372,7 @@ func f(root *o.Root, fsys fs.FS) {
 	_, _ = filepath.Glob("n")
 	_, _ = ioutil.ReadFile("o")
 	_ = o.Stat
+	_ = exec.Cmd{Path: "p"} // a literal runs a program too
 }
 
 func ok(file *o.File, fi o.FileInfo, de o.DirEntry) {
@@ -371,6 +400,7 @@ func ok(file *o.File, fi o.FileInfo, de o.DirEntry) {
 		"io/fs.FS.Open": 1, "os.DirFS": 1, "os.Truncate": 1, "os.Chtimes": 1, "os.Chmod": 1,
 		"os/exec.Command": 1, "syscall.Open": 1, "syscall.Mkfifo": 1, "archive/zip.OpenReader": 1,
 		"path/filepath.WalkDir": 1, "path/filepath.Glob": 1, "io/ioutil.ReadFile": 1, "os.Stat": 1,
+		"os/exec.Cmd{} literal": 1,
 	}
 	for k, n := range want {
 		if got[k] != n {
@@ -383,13 +413,13 @@ func ok(file *o.File, fi o.FileInfo, de o.DirEntry) {
 		}
 	}
 	// the other findings of the scan
-	src2 := "package pkg\n\nimport _ \"golang.org/x/sys/unix\"\n\n//go:linkname x runtime.x\nvar x int\n"
+	src2 := "package pkg\n\nimport _ \"golang.org/x/sys/unix\"\nimport _ \"text/template\"\nimport _ \"html/template\"\nimport _ \"unsafe\"\n\n//go:linkname x runtime.x\nvar x int\n"
 	f2, err := parser.ParseFile(fset, "y.go", src2, parser.ParseComments)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := forbiddenImports(fset, []*ast.File{f2}); len(got) != 2 {
-		t.Errorf("x/sys import and go:linkname: found %v, want both", got)
+	if got := forbiddenImports(fset, []*ast.File{f2}); len(got) != 5 {
+		t.Errorf("x/sys, template, html/template, unsafe imports and go:linkname: found %v, want all five", got)
 	}
 }
 

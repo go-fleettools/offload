@@ -246,15 +246,27 @@ func SafeCreate(dest, rel string, mode fs.FileMode) (*os.File, error) {
 		return nil, fmt.Errorf("%w: %s exists and is not a regular file", ErrPath, full)
 	}
 	beforeOpen(full)
-	f, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|noFollow, mode)
+	// No O_TRUNC at the open: a file swapped in after the Lstat (a hard link to
+	// another file, say) must not lose its content before it is judged.
+	f, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE|noFollow, mode)
 	if err != nil {
 		return nil, err
 	}
 	// The judgement is made on the descriptor: a FIFO or a device swapped in
-	// after the Lstat above is refused, not written to.
-	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+	// after the Lstat above is refused, not written to, and neither is a file
+	// with other links (it is another path's content).
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
 		f.Close()
 		return nil, fmt.Errorf("%w: %s is not a regular file", ErrPath, full)
+	}
+	if hardLinked(fi) {
+		f.Close()
+		return nil, fmt.Errorf("%w: %s has more than one link", ErrPath, full)
+	}
+	if err := f.Truncate(0); err != nil {
+		f.Close()
+		return nil, err
 	}
 	return f, nil
 }

@@ -25,6 +25,19 @@ func TestInstallScriptAndAgentAgreeOnTheLocksDirectory(t *testing.T) {
 		{"setgid 02755", func(e *env) { e.lockDir(0o755 | os.ModeSetgid) }},
 		{"0770", func(e *env) { e.lockDir(0o770) }},
 		{"0720", func(e *env) { e.lockDir(0o720) }},
+		{"0775", func(e *env) { e.lockDir(0o775) }},
+		{"0775 of a foreign group", func(e *env) {
+			e.lockDir(0o775)
+			chgrpForeign(e.t, e.l)
+		}},
+		{"0700 of another owner", func(e *env) {
+			e.lockDir(0o700)
+			chownForeign(e.t, e.l)
+		}},
+		{"0755 of another owner", func(e *env) {
+			e.lockDir(0o755)
+			chownForeign(e.t, e.l)
+		}},
 		{"0702", func(e *env) { e.lockDir(0o702) }},
 		{"0777", func(e *env) { e.lockDir(0o777) }},
 		{"a symlink", func(e *env) {
