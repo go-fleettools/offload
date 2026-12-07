@@ -118,8 +118,19 @@ func TestCheckLocksDir(t *testing.T) {
 		}
 	})
 	t.Run("missing", func(t *testing.T) {
-		if err := CheckLocksDir(filepath.Join(t.TempDir(), "none")); err == nil {
-			t.Error("a missing directory was accepted")
+		// a guard that is lost would dereference a nil FileInfo: report that as a
+		// failed assertion, not as a crash of the whole suite
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("CheckLocksDir on a missing path panicked: %v", r)
+			}
+		}()
+		err := CheckLocksDir(filepath.Join(t.TempDir(), "none"))
+		if err == nil {
+			t.Fatal("a missing directory was accepted")
+		}
+		if !os.IsNotExist(err) {
+			t.Errorf("a missing directory gave %v, want the Lstat error itself", err)
 		}
 	})
 }
