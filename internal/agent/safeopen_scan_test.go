@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"go/types"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -35,6 +36,17 @@ var trackedPrefixes = []string{"debug/"}
 var methodTypes = []string{
 	"os.Root", "io/fs.FS", "io/fs.ReadFileFS", "io/fs.ReadDirFS", "io/fs.GlobFS",
 	"io/fs.StatFS", "io/fs.SubFS",
+	// these take a path, a program or an address as a method too
+	"net.Dialer", "net.ListenConfig", "net.Resolver", "net/http.Dir", "net/http.Client",
+	"net/http.Transport", "net/http.Server", "os/exec.Cmd",
+}
+
+// pureVars are the package variables of a tracked package that name no path:
+// every other package variable of one (http.DefaultClient, http.DefaultTransport)
+// is a finding, because it is a way to dial or serve that no function names.
+func pureVar(path, name string) bool {
+	return strings.HasPrefix(name, "Err") || name == "SkipDir" || name == "SkipAll" ||
+		(path == "os" && (name == "Args" || name == "Stdin" || name == "Stdout" || name == "Stderr" || name == "Interrupt" || name == "Kill"))
 }
 
 func tracked(path string) bool {
@@ -84,6 +96,14 @@ var allowedPathFuncs = map[string]string{
 	"internal/agent os/exec.CommandContext":   "runs the job's argv in the agent's own run directory",
 	"internal/client os/exec.CommandContext":  "runs ssh/scp of the user's own machine",
 	"internal/tree os/exec.Command":           "runs git -C <root> of the user's own tree",
+	"internal/tree os/exec.Cmd.Run":           "runs the git command above; the program is fixed",
+	"internal/agent os/exec.Cmd.Start":        "starts the job built by exec.CommandContext above",
+	"internal/agent os/exec.Cmd.Wait":         "waits for that job",
+	"internal/client os/exec.Cmd.Run":         "runs the ssh/scp command built above",
+	"internal/client os/exec.Cmd.Start":       "starts the ssh/scp command built above",
+	"internal/client os/exec.Cmd.Wait":        "waits for that command",
+	"internal/client os/exec.Cmd.StdinPipe":   "a pipe to that command, no path",
+	"internal/client os/exec.Cmd.StdoutPipe":  "a pipe from that command, no path",
 	"internal/agent syscall.Flock":            "locks a descriptor that safeOpen already opened",
 	"internal/agent archive/tar.NewWriter":    "writes to a pipe, opens nothing",
 	"internal/tree archive/tar.NewReader":     "reads an open stream; every entry goes through CleanRel and SafeCreate",
@@ -122,13 +142,9 @@ func pathRefs(fset *token.FileSet, files []*ast.File, imp types.Importer) (refs 
 	info := &types.Info{Uses: map[*ast.Ident]types.Object{}}
 	conf := types.Config{
 		Importer: imp,
-		// the other platform's files do not all type-check here, but a package
-		// that cannot be IMPORTED leaves its uses unresolved: that is blindness
-		Error: func(err error) {
-			if strings.Contains(err.Error(), "could not import") {
-				importErrs = append(importErrs, err.Error())
-			}
-		},
+		// every platform is type-checked against its own standard library, so
+		// ANY type error leaves uses unresolved: that is blindness
+		Error:       func(err error) { importErrs = append(importErrs, err.Error()) },
 		FakeImportC: true,
 	}
 	_, _ = conf.Check("pkg", fset, files, info)
@@ -147,6 +163,12 @@ func pathRefs(fset *token.FileSet, files []*ast.File, imp types.Importer) (refs 
 		})
 	}
 	for id, obj := range info.Uses {
+		if v, ok := obj.(*types.Var); ok && !v.IsField() && v.Pkg() != nil && tracked(v.Pkg().Path()) &&
+			v.Parent() == v.Pkg().Scope() && !pureVar(v.Pkg().Path(), v.Name()) {
+			resolved++
+			refs = append(refs, ref{fset.Position(id.Pos()).String(), v.Pkg().Path() + "." + v.Name()})
+			continue
+		}
 		fn, ok := obj.(*types.Func)
 		if !ok || fn.Pkg() == nil {
 			continue
@@ -247,6 +269,49 @@ func modulePackages(t *testing.T) (root string, dirs []string) {
 	return root, dirs
 }
 
+// scanGOOS are the platforms whose files are read, each type-checked against its
+// own standard library.
+var scanGOOS = []string{runtime.GOOS, "windows", "linux", "darwin", "freebsd", "openbsd", "netbsd"}
+
+// unreadable lists what a package holds that go/types cannot read: cgo (CgoEnabled
+// is false in the scan, so such files are not parsed), C, assembly, syso and
+// other-language files.
+func unreadable(root, dir, goos string, pkg *build.Package) (bad []string) {
+	for _, n := range slices.Concat(pkg.CgoFiles, pkg.CFiles, pkg.CXXFiles, pkg.MFiles, pkg.HFiles, pkg.SFiles, pkg.SwigFiles, pkg.SwigCXXFiles, pkg.SysoFiles) {
+		bad = append(bad, goos+": "+filepath.Join(dir, n)+" is cgo, C or assembly: the scan cannot read it")
+	}
+	for _, n := range pkg.IgnoredGoFiles {
+		if f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(root, dir, n), nil, parser.ImportsOnly); err == nil {
+			for _, s := range f.Imports {
+				if s.Path.Value == `"C"` {
+					bad = append(bad, goos+": "+filepath.Join(dir, n)+" imports C and is not read by the scan")
+				}
+			}
+		}
+	}
+	return bad
+}
+
+// unscanned lists the non-test Go files of a directory that no scanned platform
+// built: a custom build tag, an architecture or a GOOS outside scanGOOS. Such a
+// file would reach a build the scan never read.
+func unscanned(root, dir string, read map[string]bool) (bad []string) {
+	ents, err := os.ReadDir(filepath.Join(root, dir))
+	if err != nil {
+		return []string{dir + ": " + err.Error()}
+	}
+	for _, e := range ents {
+		n := e.Name()
+		if e.IsDir() || !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") {
+			continue
+		}
+		if !read[filepath.Join(dir, n)] {
+			bad = append(bad, filepath.Join(dir, n)+" is built by no platform the scan reads (build tag, GOARCH or GOOS)")
+		}
+	}
+	return bad
+}
+
 // Every package of the module, on every platform it builds for, calls a function
 // that takes a path only through safeopen_*.go or a row of allowedPathFuncs. A
 // plain os.Open follows a symlink and blocks on a FIFO. The scan resolves
@@ -264,8 +329,9 @@ func TestEveryPathFunctionIsNamed(t *testing.T) {
 		t.Fatalf("found only %v: the scan is blind", dirs)
 	}
 	used := map[string]bool{}
+	read := map[string]bool{}
 	var bad []string
-	for _, goos := range []string{runtime.GOOS, "windows", "linux", "darwin"} {
+	for _, goos := range scanGOOS {
 		for _, dir := range dirs {
 			ctx := build.Default
 			ctx.GOOS = goos
@@ -277,34 +343,25 @@ func TestEveryPathFunctionIsNamed(t *testing.T) {
 				}
 				t.Fatal(err)
 			}
-			// cgo (CgoEnabled is false here, so such files are not parsed), C,
-			// assembly and other-language files are code this scan cannot read
-			for _, n := range slices.Concat(pkg.CgoFiles, pkg.CFiles, pkg.CXXFiles, pkg.MFiles, pkg.HFiles, pkg.SFiles, pkg.SwigFiles, pkg.SwigCXXFiles, pkg.SysoFiles) {
-				bad = append(bad, goos+": "+filepath.Join(dir, n)+" is cgo, C or assembly: the scan cannot read it")
-			}
-			for _, n := range pkg.IgnoredGoFiles {
-				if f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(root, dir, n), nil, parser.ImportsOnly); err == nil {
-					for _, s := range f.Imports {
-						if s.Path.Value == `"C"` {
-							bad = append(bad, goos+": "+filepath.Join(dir, n)+" imports C and is not read by the scan")
-						}
-					}
-				}
-			}
+			bad = append(bad, unreadable(root, dir, goos, pkg)...)
 			fset := token.NewFileSet()
 			var files []*ast.File
 			for _, n := range pkg.GoFiles {
-				if dir == "internal/agent" && strings.HasPrefix(n, "safeopen_") {
-					continue
-				}
+				read[filepath.Join(dir, n)] = true
 				f, err := parser.ParseFile(fset, filepath.Join(root, dir, n), nil, parser.ParseComments)
 				if err != nil {
 					t.Fatal(err)
 				}
+				// the safe path itself is type-checked and held to the forbidden
+				// imports like every file; only its path rows are exempt (below)
 				files = append(files, f)
 			}
 			bad = append(bad, forbiddenImports(fset, files)...)
+			// the source importer reads build.Default: the platform being scanned
+			// must be the one whose standard library it type-checks against
+			build.Default.GOOS = goos
 			refs, resolved, importErrs := pathRefs(fset, files, importer.ForCompiler(fset, "source", nil))
+			build.Default.GOOS = runtime.GOOS
 			if len(importErrs) > 0 {
 				t.Fatalf("%s/%s: the scan could not import a package, so its uses are unresolved: %v", goos, dir, importErrs)
 			}
@@ -312,6 +369,9 @@ func TestEveryPathFunctionIsNamed(t *testing.T) {
 				t.Fatalf("%s/%s: the scan resolved no use of a tracked package: it is blind", goos, dir)
 			}
 			for _, r := range refs {
+				if dir == "internal/agent" && strings.HasPrefix(filepath.Base(r.pos), "safeopen_") {
+					continue // the safe path itself
+				}
 				key := dir + " " + r.sym
 				if _, ok := allowedPathFuncs[key]; ok {
 					used[key] = true
@@ -320,6 +380,9 @@ func TestEveryPathFunctionIsNamed(t *testing.T) {
 				bad = append(bad, goos+": "+r.pos+" "+r.sym+" (add "+`"`+key+`"`+" with its reason, or use safeOpen)")
 			}
 		}
+	}
+	for _, dir := range dirs {
+		bad = append(bad, unscanned(root, dir, read)...)
 	}
 	sort.Strings(bad)
 	bad = slices.Compact(bad)
@@ -338,17 +401,24 @@ func TestEveryPathFunctionIsNamed(t *testing.T) {
 // and network packages or any tracked package), and what acts on an open
 // descriptor is not.
 func TestPathRefsFindsEverySpelling(t *testing.T) {
+	cgo := build.Default.CgoEnabled
+	build.Default.CgoEnabled = false
+	t.Cleanup(func() { build.Default.CgoEnabled = cgo })
 	src := `package pkg
 
 import (
 	"archive/zip"
+	"context"
 	"io/fs"
 	"io/ioutil"
+	"net"
+	"net/http"
 	. "os"
 	o "os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 func f(root *o.Root, fsys fs.FS) {
@@ -362,7 +432,7 @@ func f(root *o.Root, fsys fs.FS) {
 	_, _ = fsys.Open("d")          // method of an fs.FS
 	_, _ = o.DirFS("e").(fs.ReadFileFS)
 	_ = o.Truncate("f", 0)
-	_ = o.Chtimes("g", o.ModePerm, o.ModePerm)
+	_ = o.Chtimes("g", time.Time{}, time.Time{})
 	_ = o.Chmod("h", 0)
 	_ = exec.Command("i")
 	_, _ = syscall.Open("j", 0, 0)
@@ -373,6 +443,18 @@ func f(root *o.Root, fsys fs.FS) {
 	_, _ = ioutil.ReadFile("o")
 	_ = o.Stat
 	_ = exec.Cmd{Path: "p"} // a literal runs a program too
+}
+
+func more(d *net.Dialer, lc *net.ListenConfig, c *exec.Cmd, hc *http.Client) {
+	_, _ = d.Dial("unix", "q")                       // method of net.Dialer
+	_, _ = lc.Listen(context.Background(), "unix", "r") // method of net.ListenConfig
+	_ = c.Run()                                      // method of exec.Cmd
+	_, _ = http.Dir("/").Open("s")                   // method of http.Dir
+	_, _ = hc.Get("t")                               // method of http.Client
+	_, _ = http.DefaultClient.Get("u")               // a package variable
+	_ = http.DefaultTransport
+	_ = o.ErrNotExist // an error value names no path
+	_ = o.Args
 }
 
 func ok(file *o.File, fi o.FileInfo, de o.DirEntry) {
@@ -401,6 +483,9 @@ func ok(file *o.File, fi o.FileInfo, de o.DirEntry) {
 		"os/exec.Command": 1, "syscall.Open": 1, "syscall.Mkfifo": 1, "archive/zip.OpenReader": 1,
 		"path/filepath.WalkDir": 1, "path/filepath.Glob": 1, "io/ioutil.ReadFile": 1, "os.Stat": 1,
 		"os/exec.Cmd{} literal": 1,
+		"net.Dialer.Dial":       1, "net.ListenConfig.Listen": 1, "os/exec.Cmd.Run": 1,
+		"net/http.Dir.Open": 1, "net/http.Client.Get": 2, "net/http.DefaultClient": 1,
+		"net/http.DefaultTransport": 1,
 	}
 	for k, n := range want {
 		if got[k] != n {
@@ -420,6 +505,90 @@ func ok(file *o.File, fi o.FileInfo, de o.DirEntry) {
 	}
 	if got := forbiddenImports(fset, []*ast.File{f2}); len(got) != 5 {
 		t.Errorf("x/sys, template, html/template, unsafe imports and go:linkname: found %v, want all five", got)
+	}
+}
+
+// dependencies are the modules go.mod requires, reviewed: hamadryad is the cobra
+// substitute (command-line parsing; its source is outside this scan).
+var dependencies = []string{"github.com/go-hamadryad/hamadryad"}
+
+// The control of the file-level findings: a directory holding a cgo file, a C
+// file, an assembly file, a syso object, a file behind a custom build tag, a
+// file for a GOOS outside scanGOOS and a file for another architecture is
+// refused for every one of them.
+func TestScanRefusesWhatItCannotRead(t *testing.T) {
+	root := t.TempDir()
+	dir := "pkg"
+	if err := os.Mkdir(filepath.Join(root, dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(root, dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("a.go", "package pkg\n")
+	write("cgo.go", "package pkg\n\nimport \"C\"\n")
+	write("c.c", "int x;\n")
+	write("asm.s", "")
+	write("o.syso", "")
+	write("tag.go", "//go:build offloadextra\n\npackage pkg\n")
+	write("other_plan9.go", "package pkg\n")
+	write("arch_s390x.go", "package pkg\n")
+	if runtime.GOARCH == "s390x" {
+		t.Skip("the foreign architecture is the host's")
+	}
+	ctx := build.Default
+	ctx.CgoEnabled = false
+	pkg, err := ctx.ImportDir(filepath.Join(root, dir), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := strings.Join(unreadable(root, dir, "linux", pkg), "\n")
+	for _, want := range []string{"c.c", "asm.s", "o.syso", "cgo.go"} {
+		if !strings.Contains(bad, want) {
+			t.Errorf("%s is not refused as unreadable: %q", want, bad)
+		}
+	}
+	read := map[string]bool{}
+	for _, n := range pkg.GoFiles {
+		read[filepath.Join(dir, n)] = true
+	}
+	left := strings.Join(unscanned(root, dir, read), "\n")
+	for _, want := range []string{"tag.go", "other_plan9.go", "arch_s390x.go"} {
+		if !strings.Contains(left, want) {
+			t.Errorf("%s is not refused as built by no scanned platform: %q", want, left)
+		}
+	}
+	if strings.Contains(left, "a.go") {
+		t.Errorf("a.go was read and must not be refused: %q", left)
+	}
+}
+
+// A new dependency is code outside the module that this scan cannot see (cobra's
+// completion writer calls os.Create): adding or dropping one is a decision, so it
+// fails here until the list is updated beside the reason.
+func TestDependenciesAreNamed(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, l := range strings.Split(string(b), "\n") {
+		l = strings.TrimSpace(l)
+		if strings.HasPrefix(l, "require ") {
+			l = strings.TrimPrefix(l, "require ")
+		} else if strings.HasPrefix(l, "go ") || strings.HasPrefix(l, "module ") || strings.HasPrefix(l, "toolchain ") ||
+			l == "" || l == "(" || l == ")" || strings.HasPrefix(l, "//") {
+			continue
+		}
+		if f := strings.Fields(l); len(f) >= 2 {
+			got = append(got, f[0])
+		}
+	}
+	slices.Sort(got)
+	if want := dependencies; !slices.Equal(got, want) {
+		t.Errorf("go.mod requires %v, this test names %v: a dependency is code the path scan cannot read; review it, then update the list", got, want)
 	}
 }
 
