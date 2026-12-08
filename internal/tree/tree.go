@@ -219,6 +219,10 @@ func HashFile(path string) (string, int64, error) {
 // path there (the window a same-uid process has).
 var beforeOpen = func(string) {}
 
+// truncate empties the file SafeCreate just judged; a variable only so a test
+// can make it fail (a truncate of a writable regular file does not fail on its own).
+var truncate = func(f *os.File) error { return f.Truncate(0) }
+
 // SafeCreate creates (truncating) the regular file rel under dest, creating
 // parent directories, and refuses to pass through or replace a symlink.
 func SafeCreate(dest, rel string, mode fs.FileMode) (*os.File, error) {
@@ -264,7 +268,7 @@ func SafeCreate(dest, rel string, mode fs.FileMode) (*os.File, error) {
 		f.Close()
 		return nil, fmt.Errorf("%w: %s has more than one link", ErrPath, full)
 	}
-	if err := f.Truncate(0); err != nil {
+	if err := truncate(f); err != nil {
 		f.Close()
 		return nil, err
 	}
