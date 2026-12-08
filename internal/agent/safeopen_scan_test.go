@@ -257,7 +257,10 @@ func modulePackages(t *testing.T) (root string, dirs []string) {
 			return nil
 		}
 		if strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, "_test.go") {
-			if dir, _ := filepath.Rel(root, filepath.Dir(p)); !slices.Contains(dirs, dir) {
+			// slash form on every host: the allow-list keys and the "internal/agent"
+			// test below name directories with slashes
+			rel, _ := filepath.Rel(root, filepath.Dir(p))
+			if dir := filepath.ToSlash(rel); !slices.Contains(dirs, dir) {
 				dirs = append(dirs, dir)
 			}
 		}

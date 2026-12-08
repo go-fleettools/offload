@@ -1,3 +1,8 @@
+// Not built on windows: these tests assert POSIX permission bits (exec bit,
+// read-only and unsearchable directories) that windows does not have.
+
+//go:build !windows
+
 package tree
 
 import (

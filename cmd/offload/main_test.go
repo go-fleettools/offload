@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -40,6 +41,9 @@ func TestRunUnknownCommandIs64(t *testing.T) {
 }
 
 func TestRunExitErrorKeepsItsCodeAndMessage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows: the fake ssh is a #!/bin/sh script, which windows cannot execute")
+	}
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte("#!/bin/sh\necho 'disk full' >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
