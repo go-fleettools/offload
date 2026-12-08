@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -128,6 +129,16 @@ func TestExtractTarFileCountBoundary(t *testing.T) {
 	}
 	if _, err := ExtractTar(tarOf(t, 1), t.TempDir(), 0, 100, nil); !errors.Is(err, ErrLimit) {
 		t.Errorf("maxFiles 0: %v", err)
+	}
+}
+
+func TestSafeCreateRefusesWhenTheTruncateFails(t *testing.T) {
+	boom := errors.New("truncate failed")
+	truncate = func(*os.File) error { return boom }
+	t.Cleanup(func() { truncate = func(f *os.File) error { return f.Truncate(0) } })
+	f, err := SafeCreate(t.TempDir(), "a", 0o644)
+	if !errors.Is(err, boom) || f != nil {
+		t.Errorf("SafeCreate = %v, %v; want the truncate error and no file", f, err)
 	}
 }
 
