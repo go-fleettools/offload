@@ -127,20 +127,31 @@ failure) is reported as 75.
   import or method value) scans every package of the module, for the host,
   linux, darwin and windows, and fails on a reference to ANY function of os,
   syscall, io/ioutil, io/fs, path/filepath, os/exec, archive/zip, archive/tar,
-  net, net/http, plugin or debug/*, or any method of `os.Root` or an `fs.FS`,
-  unless it is in a table that names the package directory, the symbol and the
-  reason (a row nothing uses fails too), or is a pure string/process function
-  (`filepath.Join`, `os.Getenv`...). Methods of an open `*os.File`, `FileInfo`
-  and `DirEntry` are not flagged: they act on a descriptor. It also fails on
-  an import of `golang.org/x/sys`, `unsafe`, `text/template` or
-  `html/template`, on `//go:linkname`, on an `exec.Cmd{}` literal, and on any
-  cgo, C or assembly file in a package (they are listed, never read). This is
-  a gate against a mistake, not a proof: it is a list of the packages above,
-  so a path opened through another package is not seen; a table row is keyed
-  by package directory and symbol, not by caller; the `safeopen_*.go` files of
-  `internal/agent` are not scanned (they are the safe path, reviewed by hand
-  and by mutation tests); only the default build tags of the four GOOS are
-  read; and type errors other than a failed import are ignored. The table
+  net, net/http, plugin or debug/*, on any package variable of them
+  (`http.DefaultClient`), or on any method of `os.Root`, an `fs.FS`, `net.Dialer`,
+  `net.ListenConfig`, `net.Resolver`, `http.Dir`, `http.Client`, `http.Transport`,
+  `http.Server` or `exec.Cmd`, unless it is in a table that names the package
+  directory, the symbol and the reason (a row nothing uses fails too), or is a
+  pure string/process function (`filepath.Join`, `os.Getenv`...). Methods of an
+  open `*os.File`, `FileInfo` and `DirEntry` are not flagged: they act on a
+  descriptor. It also fails on an import of `golang.org/x/sys`, `unsafe`,
+  `text/template` or `html/template` (in `safeopen_*.go` too), on
+  `//go:linkname`, on an `exec.Cmd{}` literal, on any cgo, C, assembly or syso
+  file, on any Go file that no scanned platform builds (a custom build tag, an
+  other architecture, a GOOS outside the seven read), and on any type error:
+  each of host, windows, linux, darwin, freebsd, openbsd and netbsd is
+  type-checked against its own standard library. A new `go.mod` dependency
+  fails a test until it is named. This is a gate against a mistake, not a
+  proof, and these stay out of scope: a path opened through a package outside
+  the list above (`text/template.ParseFiles`, `crypto/tls.LoadX509KeyPair`) is
+  not seen, nor is code of a dependency (the one dependency is named in a test
+  and its source is not read); a table row is keyed by package directory and
+  symbol, not by caller, so a second function of a directory may use a row
+  written for the first; the `safeopen_*.go` files of `internal/agent` are
+  exempt from the path rows (they are the safe path, reviewed by hand and by
+  mutation tests); the rows for `os.Chtimes` and `os.MkdirAll` follow a link
+  (the final one, and an intermediate one) in the agent's own directories, and
+  `os.Stat` and `os.Open` of `internal/tree` act on the user's own tree. The table
   allows stat, lstat, rename, remove, mkdir and the like, which act on a name
   and never follow a link; it does not make them safe against a swapped parent
   directory. Reads of `gc.stamp`, topology files and directory walks use the
