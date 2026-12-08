@@ -463,7 +463,10 @@ func TestEveryPathFunctionIsNamed(t *testing.T) {
 func TestPathRefsFindsEverySpelling(t *testing.T) {
 	cgo := build.Default.CgoEnabled
 	build.Default.CgoEnabled = false
-	t.Cleanup(func() { build.Default.CgoEnabled = cgo })
+	goos := build.Default.GOOS
+	// The control names syscall.Mkfifo, which exists on unix only: import it as linux.
+	build.Default.GOOS = "linux"
+	t.Cleanup(func() { build.Default.CgoEnabled = cgo; build.Default.GOOS = goos })
 	src := `package pkg
 
 import (
