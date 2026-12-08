@@ -1,3 +1,8 @@
+// Not built on windows: the agent is a stub there (sys_windows.go), and these
+// tests drive the real agent with POSIX file modes, locks and shell scripts.
+
+//go:build !windows
+
 package agent
 
 import (

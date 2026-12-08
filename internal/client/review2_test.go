@@ -1,3 +1,8 @@
+// Not built on windows: these tests fake ssh and the agent with POSIX shell
+// scripts and file modes, and the agent they drive is a stub on windows.
+
+//go:build !windows
+
 package client
 
 import (

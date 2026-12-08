@@ -1,3 +1,7 @@
+// Not built on windows: it uses the helpers of the POSIX-only client tests.
+
+//go:build !windows
+
 package client
 
 import (

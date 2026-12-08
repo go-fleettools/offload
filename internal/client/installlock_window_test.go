@@ -1,4 +1,7 @@
-//go:build !windows
+// Linux only: the install script runs on the Linux remote and takes its lock
+// through /dev/fd/N, which resolves to the open file on Linux, not on macOS.
+
+//go:build linux
 
 package client
 
