@@ -318,6 +318,65 @@ func unscanned(root, dir string, read map[string]bool) (bad []string) {
 // identifiers with go/types, so an aliased import, a dot import and a method
 // value are found as well as a plain call. A row that nothing uses is a failure
 // too, so the table cannot rot into a list of permissions nobody exercises.
+// pathRefsAs type-checks files as goos: the source importer reads build.Default,
+// so the platform being scanned must be the one whose standard library it
+// type-checks against.
+func pathRefsAs(goos string, fset *token.FileSet, files []*ast.File) ([]ref, int, []string) {
+	build.Default.GOOS = goos
+	defer func() { build.Default.GOOS = runtime.GOOS }()
+	return pathRefs(fset, files, importer.ForCompiler(fset, "source", nil))
+}
+
+// The control of the per-platform type-check: a file that is valid on the host
+// and has a type error on another scanned platform (syscall.Flock does not exist
+// on windows) must fail the gate, with the platform named. Red when pathRefsAs
+// stops switching build.Default.GOOS: the host alone then sees nothing wrong.
+func TestTypeErrorOnAnotherGOOSFailsTheGate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture is valid only off windows: the host is the platform that fails")
+	}
+	cgo := build.Default.CgoEnabled
+	build.Default.CgoEnabled = false
+	t.Cleanup(func() { build.Default.CgoEnabled = cgo })
+	root := t.TempDir()
+	dir := "pkg"
+	if err := os.Mkdir(filepath.Join(root, dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := "package pkg\n\nimport \"syscall\"\n\nvar _ = syscall.Flock\n"
+	if err := os.WriteFile(filepath.Join(root, dir, "a.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	failed := map[string]bool{}
+	for _, goos := range scanGOOS {
+		ctx := build.Default
+		ctx.GOOS = goos
+		ctx.CgoEnabled = false
+		pkg, err := ctx.ImportDir(filepath.Join(root, dir), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fset := token.NewFileSet()
+		var files []*ast.File
+		for _, n := range pkg.GoFiles {
+			f, err := parser.ParseFile(fset, filepath.Join(root, dir, n), nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files = append(files, f)
+		}
+		if _, _, errs := pathRefsAs(goos, fset, files); len(errs) > 0 {
+			failed[goos] = true
+		}
+	}
+	if !failed["windows"] {
+		t.Errorf("a type error on windows did not fail the gate (failed on %v)", failed)
+	}
+	if failed[runtime.GOOS] {
+		t.Errorf("the fixture must be valid on the host %s: %v", runtime.GOOS, failed)
+	}
+}
+
 func TestEveryPathFunctionIsNamed(t *testing.T) {
 	// the source importer reads build.Default: without cgo it never needs a C
 	// compiler to import os/user (a dependency of archive/tar)
@@ -359,9 +418,7 @@ func TestEveryPathFunctionIsNamed(t *testing.T) {
 			bad = append(bad, forbiddenImports(fset, files)...)
 			// the source importer reads build.Default: the platform being scanned
 			// must be the one whose standard library it type-checks against
-			build.Default.GOOS = goos
-			refs, resolved, importErrs := pathRefs(fset, files, importer.ForCompiler(fset, "source", nil))
-			build.Default.GOOS = runtime.GOOS
+			refs, resolved, importErrs := pathRefsAs(goos, fset, files)
 			if len(importErrs) > 0 {
 				t.Fatalf("%s/%s: the scan could not import a package, so its uses are unresolved: %v", goos, dir, importErrs)
 			}
