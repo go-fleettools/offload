@@ -68,6 +68,29 @@ jobs:
       - name: fuzz the cpu list parser
         run: go test -run '^$' -fuzz FuzzParseCPUList -fuzztime 15s ./internal/agent
 
+  # The client runs on macOS (and builds for Windows, where the agent is a stub):
+  # run the suite there too. The install-lock tests skip without flock(1) and
+  # /dev/fd and fail when CI is set, so macOS installs the shells and flock.
+  portable:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go version
+      - name: shells and flock for the install-lock tests
+        if: runner.os == 'macOS'
+        run: brew install flock dash zsh ksh93 mksh tcsh fish
+      - name: test
+        run: go test -timeout 20m ./...
+
   vuln:
     name: govulncheck
     runs-on: ubuntu-latest
