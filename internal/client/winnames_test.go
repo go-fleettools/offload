@@ -1,6 +1,25 @@
 package client
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/go-fleettools/offload/internal/wire"
+)
+
+// allow must consult the Windows predicate: with the host forced to windows,
+// a device name is refused and an ordinary name still passes.
+func TestAllowRefusesWindowsNamesOnWindows(t *testing.T) {
+	old := hostOS
+	hostOS = "windows"
+	t.Cleanup(func() { hostOS = old })
+	a := &artifactSink{h: &wire.Hello{Op: "build"}}
+	if a.allow("bin/NUL") {
+		t.Error("allow(bin/NUL) = true on windows")
+	}
+	if !a.allow("prog.exe") {
+		t.Error("allow(prog.exe) = false on windows")
+	}
+}
 
 // The client extracts result archives on Windows, where a device name, a
 // trailing dot or space and a colon are not plain file names. Built on every

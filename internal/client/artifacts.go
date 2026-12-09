@@ -96,8 +96,12 @@ func windowsUnsafe(rel, goos string) bool {
 	return false
 }
 
+// hostOS is the platform allow() judges for; a variable so a test can make
+// the Windows refusal observable on any host.
+var hostOS = runtime.GOOS
+
 func (a *artifactSink) allow(rel string) bool {
-	if windowsUnsafe(rel, runtime.GOOS) {
+	if windowsUnsafe(rel, hostOS) {
 		return false
 	}
 	if a.h.Op == "fuzz" {
