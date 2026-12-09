@@ -73,7 +73,33 @@ func (a *artifactSink) setup() error {
 	return nil
 }
 
+// windowsUnsafe reports whether a result path holds a component Windows would
+// not treat as a plain file name: a device name (CON, NUL, COM1... with or
+// without an extension), a trailing dot or space (silently dropped), or a
+// colon (an alternate data stream). It applies on windows only.
+func windowsUnsafe(rel, goos string) bool {
+	if goos != "windows" {
+		return false
+	}
+	for _, part := range strings.Split(rel, "/") {
+		if strings.TrimRight(part, ". ") != part || strings.Contains(part, ":") {
+			return true
+		}
+		base, _, _ := strings.Cut(part, ".")
+		switch up := strings.ToUpper(strings.TrimRight(base, " ")); {
+		case up == "CON", up == "PRN", up == "AUX", up == "NUL", up == "CONIN$", up == "CONOUT$":
+			return true
+		case len(up) == 4 && (strings.HasPrefix(up, "COM") || strings.HasPrefix(up, "LPT")) && up[3] >= '0' && up[3] <= '9':
+			return true
+		}
+	}
+	return false
+}
+
 func (a *artifactSink) allow(rel string) bool {
+	if windowsUnsafe(rel, runtime.GOOS) {
+		return false
+	}
 	if a.h.Op == "fuzz" {
 		if !strings.HasPrefix(rel, "testdata/fuzz/") && !strings.Contains(rel, "/testdata/fuzz/") {
 			return false

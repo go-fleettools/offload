@@ -41,6 +41,35 @@ var methodTypes = []string{
 	"net/http.Transport", "net/http.Server", "os/exec.Cmd",
 }
 
+// harmlessTypes are the types of the packages whose every type is a finding
+// (typeFlagged) that name no path, program or address: values of an open
+// descriptor, metadata, errors. Every other type of those packages needs a row.
+var harmlessTypes = map[string]bool{
+	"os.File": true, "os.FileInfo": true, "os.FileMode": true, "os.DirEntry": true,
+	"os.PathError": true, "os.LinkError": true, "os.SyscallError": true, "os.Signal": true,
+	"os.Process": true, "os.ProcessState": true,
+	"io/fs.File": true, "io/fs.FileInfo": true, "io/fs.FileMode": true, "io/fs.DirEntry": true,
+	"io/fs.PathError": true, "io/fs.WalkDirFunc": true,
+	"os/exec.ExitError": true, "os/exec.Error": true,
+}
+
+// typeFlagged reports whether a use of the type is a finding: the types that
+// carry a path-taking method (methodTypes), and every type of the packages that
+// do file, program and network work, apart from harmlessTypes. The types of
+// syscall, archive/*, debug/* and net (Conn, Addr, IP...) are data or act on an
+// open stream.
+func typeFlagged(path, name string) bool {
+	full := path + "." + name
+	if slices.Contains(methodTypes, full) {
+		return true
+	}
+	switch path {
+	case "os", "io/fs", "os/exec", "path/filepath", "io/ioutil", "net/http", "plugin":
+		return !harmlessTypes[full]
+	}
+	return false
+}
+
 // pureVars are the package variables of a tracked package that name no path:
 // every other package variable of one (http.DefaultClient, http.DefaultTransport)
 // is a finding, because it is a way to dial or serve that no function names.
@@ -148,21 +177,17 @@ func pathRefs(fset *token.FileSet, files []*ast.File, imp types.Importer) (refs 
 		FakeImportC: true,
 	}
 	_, _ = conf.Check("pkg", fset, files, info)
-	// An exec.Cmd built as a literal is a program run that no call of
-	// exec.Command names.
-	for _, f := range files {
-		ast.Inspect(f, func(n ast.Node) bool {
-			if cl, ok := n.(*ast.CompositeLit); ok {
-				if se, ok := cl.Type.(*ast.SelectorExpr); ok {
-					if tn, ok := info.Uses[se.Sel].(*types.TypeName); ok && tn.Pkg() != nil && tn.Pkg().Path() == "os/exec" && tn.Name() == "Cmd" {
-						refs = append(refs, ref{fset.Position(cl.Pos()).String(), "os/exec.Cmd{} literal"})
-					}
-				}
-			}
-			return true
-		})
-	}
 	for id, obj := range info.Uses {
+		// A USE of a type is a finding, in whatever spelling (a variable, a
+		// literal, new(T), an alias, an embedding, a conversion such as
+		// http.Dir("/"), an interface of the package): a method called through an
+		// interface or an alias never names its receiver type, but the value had
+		// to be made from the type somewhere in the module.
+		if tn, ok := obj.(*types.TypeName); ok && tn.Pkg() != nil && typeFlagged(tn.Pkg().Path(), tn.Name()) {
+			resolved++
+			refs = append(refs, ref{fset.Position(id.Pos()).String(), tn.Pkg().Path() + "." + tn.Name() + "#type"})
+			continue
+		}
 		if v, ok := obj.(*types.Var); ok && !v.IsField() && v.Pkg() != nil && tracked(v.Pkg().Path()) &&
 			v.Parent() == v.Pkg().Scope() && !pureVar(v.Pkg().Path(), v.Name()) {
 			resolved++
@@ -215,16 +240,44 @@ func importsTracked(files []*ast.File) bool {
 	return false
 }
 
-// forbiddenImports lists what a file must not import or declare at all: the x/sys
-// packages (a path opened through them is outside every list here), cgo, and a
-// go:linkname.
+// inertStd are the standard-library packages the module may import besides the
+// tracked ones: each is reviewed to open no path, run no program and dial no
+// address. A package of the standard library on neither list is refused, so a
+// package that opens a path and that no list above names (text/template's
+// ParseFiles, crypto/tls's LoadX509KeyPair, net/rpc, os/user) is caught by its
+// import, not by a list of its functions that someone has to complete.
+var inertStd = []string{
+	"bufio", "bytes", "context", "crypto/rand", "crypto/sha256", "encoding/binary",
+	"encoding/hex", "encoding/json", "errors", "fmt", "io", "math", "math/bits",
+	"os/signal", "regexp", "runtime", "runtime/debug", "slices", "sort", "strconv",
+	"strings", "sync", "sync/atomic", "time", "unicode/utf8",
+}
+
+// importAllowed reports whether a file of the module may import p: a tracked
+// package (judged by use), an inert standard-library package, the module's own
+// packages, or the named dependency.
+func importAllowed(p string) bool {
+	if tracked(p) || slices.Contains(inertStd, p) || strings.HasPrefix(p, "github.com/go-fleettools/offload/") {
+		return true
+	}
+	for _, d := range dependencies {
+		if p == d || strings.HasPrefix(p, d+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// forbiddenImports lists what a file must not import or declare at all: an
+// import that is on no list (importAllowed; this includes the x/sys packages, cgo
+// "C", unsafe and the template packages), and a go:linkname.
 func forbiddenImports(fset *token.FileSet, files []*ast.File) []string {
 	var out []string
 	for _, f := range files {
 		for _, s := range f.Imports {
 			p := strings.Trim(s.Path.Value, `"`)
-			if p == "C" || strings.HasPrefix(p, "golang.org/x/sys") || p == "text/template" || p == "html/template" || p == "unsafe" {
-				out = append(out, fset.Position(s.Pos()).String()+" imports "+p)
+			if !importAllowed(p) {
+				out = append(out, fset.Position(s.Pos()).String()+" imports "+p+" (on no list: review it, then name it in inertStd)")
 			}
 		}
 		for _, cg := range f.Comments {
@@ -538,6 +591,9 @@ func ok(file *o.File, fi o.FileInfo, de o.DirEntry) {
 	}
 	got := map[string]int{}
 	for _, r := range refs {
+		if strings.HasSuffix(r.sym, "#type") {
+			continue // the uses of types are pinned by TestPathRefsFindsEveryTypeSpelling
+		}
 		got[r.sym]++
 	}
 	want := map[string]int{
@@ -545,8 +601,7 @@ func ok(file *o.File, fi o.FileInfo, de o.DirEntry) {
 		"io/fs.FS.Open": 1, "os.DirFS": 1, "os.Truncate": 1, "os.Chtimes": 1, "os.Chmod": 1,
 		"os/exec.Command": 1, "syscall.Open": 1, "syscall.Mkfifo": 1, "archive/zip.OpenReader": 1,
 		"path/filepath.WalkDir": 1, "path/filepath.Glob": 1, "io/ioutil.ReadFile": 1, "os.Stat": 1,
-		"os/exec.Cmd{} literal": 1,
-		"net.Dialer.Dial":       1, "net.ListenConfig.Listen": 1, "os/exec.Cmd.Run": 1,
+		"net.Dialer.Dial": 1, "net.ListenConfig.Listen": 1, "os/exec.Cmd.Run": 1,
 		"net/http.Dir.Open": 1, "net/http.Client.Get": 2, "net/http.DefaultClient": 1,
 		"net/http.DefaultTransport": 1,
 	}
@@ -568,6 +623,95 @@ func ok(file *o.File, fi o.FileInfo, de o.DirEntry) {
 	}
 	if got := forbiddenImports(fset, []*ast.File{f2}); len(got) != 5 {
 		t.Errorf("x/sys, template, html/template, unsafe imports and go:linkname: found %v, want all five", got)
+	}
+}
+
+// The evasions of a gate that judged methods by their static receiver type: each
+// fixture reaches a method of a tracked type without ever writing the call on
+// that type, through an interface, an alias or an allocation. Each must be found
+// as a use of the type, and the spellings that touch only an open descriptor must
+// not.
+func TestPathRefsFindsEveryTypeSpelling(t *testing.T) {
+	cgo := build.Default.CgoEnabled
+	build.Default.CgoEnabled = false
+	goos := build.Default.GOOS
+	build.Default.GOOS = "linux"
+	t.Cleanup(func() { build.Default.CgoEnabled = cgo; build.Default.GOOS = goos })
+	cases := []struct {
+		name, src string
+		want      []string
+	}{
+		{"http.Dir through http.FileSystem",
+			"import \"net/http\"\n\nfunc f() { var fsys http.FileSystem = http.Dir(\"/\"); _, _ = fsys.Open(\"x\") }\n",
+			[]string{"net/http.FileSystem#type", "net/http.Dir#type"}},
+		{"net.Dialer through a local interface",
+			"import \"net\"\n\ntype dialer interface{ Dial(n, a string) (net.Conn, error) }\n\nfunc f() { var d dialer = &net.Dialer{}; _, _ = d.Dial(\"unix\", \"x\") }\n",
+			[]string{"net.Dialer#type"}},
+		{"exec.Cmd literal through an alias",
+			"import \"os/exec\"\n\ntype C = exec.Cmd\n\nfunc f() { c := &C{Path: \"p\"}; _ = c.Run() }\n",
+			[]string{"os/exec.Cmd#type"}},
+		{"new(exec.Cmd)",
+			"import \"os/exec\"\n\nfunc f() { c := new(exec.Cmd); _ = c.Run() }\n",
+			[]string{"os/exec.Cmd#type"}},
+		{"var c exec.Cmd",
+			"import \"os/exec\"\n\nfunc f() { var c exec.Cmd; _ = c.Run() }\n",
+			[]string{"os/exec.Cmd#type"}},
+		{"an embedded os.Root",
+			"import \"os\"\n\ntype s struct{ *os.Root }\n",
+			[]string{"os.Root#type"}},
+		{"a descriptor is not a path",
+			"import \"os\"\n\nfunc f(file *os.File, fi os.FileInfo, m os.FileMode) {}\n",
+			nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, "x.go", "package pkg\n\n"+c.src, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refs, _, errs := pathRefs(fset, []*ast.File{f}, importer.ForCompiler(fset, "source", nil))
+			if len(errs) > 0 {
+				t.Fatalf("the fixture does not type-check: %v", errs)
+			}
+			var got []string
+			for _, r := range refs {
+				if strings.HasSuffix(r.sym, "#type") {
+					got = append(got, r.sym)
+				}
+			}
+			slices.Sort(got)
+			got = slices.Compact(got)
+			want := slices.Clone(c.want)
+			slices.Sort(want)
+			if !slices.Equal(got, want) {
+				t.Errorf("type uses found %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// The import allow-list: a package of the standard library that is on no list
+// (it may open a path, read a key file or run a template include) is refused at
+// its import, so the gate does not depend on a list of its functions.
+func TestImportOfAnUnlistedPackageIsRefused(t *testing.T) {
+	for _, p := range []string{"crypto/tls", "text/template", "html/template", "net/rpc", "net/http/httputil", "os/user", "unsafe", "C", "golang.org/x/sys/unix", "example.com/other"} {
+		if importAllowed(p) {
+			t.Errorf("%s is allowed", p)
+		}
+	}
+	for _, p := range []string{"os", "net/http", "fmt", "github.com/go-fleettools/offload/internal/wire", "github.com/go-hamadryad/hamadryad/cobra"} {
+		if !importAllowed(p) {
+			t.Errorf("%s is refused", p)
+		}
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "z.go", "package pkg\n\nimport _ \"crypto/tls\"\nimport _ \"fmt\"\n", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := forbiddenImports(fset, []*ast.File{f}); len(got) != 1 || !strings.Contains(got[0], "crypto/tls") {
+		t.Errorf("found %v, want only crypto/tls", got)
 	}
 }
 

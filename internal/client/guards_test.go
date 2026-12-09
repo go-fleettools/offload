@@ -158,6 +158,16 @@ func TestConverseRefusals(t *testing.T) {
 		{"exit instead of need", func(c *conv) { c.hello(); c.send(wire.TExit, wire.Exit{}) }, wire.CodeProtocol, "expected the upload request"},
 		{"bad need", bad, wire.CodeProtocol, "bad upload request"},
 		{"hash never listed", func(c *conv) { c.hello(); c.need("00") }, wire.CodeProtocol, "never listed"},
+		{"hash asked twice", func(c *conv) {
+			c.hello()
+			h := c.hashOf("a.go")
+			c.need(h, h)
+			for {
+				if _, _, err := wire.ReadFrame(c.in, wire.MaxFrame); err != nil {
+					return
+				}
+			}
+		}, wire.CodeProtocol, "same blob twice"},
 		{"file vanished", func(c *conv) {
 			c.hello()
 			_ = os.Remove(filepath.Join(c.dir, "a.go"))

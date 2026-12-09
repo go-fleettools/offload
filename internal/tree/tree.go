@@ -282,6 +282,12 @@ func ExtractTar(r io.Reader, dest string, maxFiles int, maxBytes int64, allow fu
 	return ExtractTarSkip(r, dest, maxFiles, maxBytes, allow, nil)
 }
 
+// entryBound is the most headers (files, directories, skipped entries) a tar may
+// hold when it may hold maxFiles files.
+func entryBound(maxFiles int) int {
+	return 4*maxFiles + 64
+}
+
 // ExtractTarSkip is ExtractTar with a skip predicate: an entry that passed
 // every check and for which skip is true is left unwritten, not an error (its
 // body is discarded and it counts toward no limit).
@@ -289,13 +295,19 @@ func ExtractTarSkip(r io.Reader, dest string, maxFiles int, maxBytes int64, allo
 	tr := tar.NewReader(r)
 	var names []string
 	var total int64
-	for {
+	// Directory and skipped entries write nothing and count toward no other
+	// limit, so a stream of them is bounded here: each header is read in full.
+	maxEntries := entryBound(maxFiles)
+	for entries := 0; ; {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			return names, nil
 		}
 		if err != nil {
 			return names, err
+		}
+		if entries++; entries > maxEntries {
+			return names, fmt.Errorf("%w: more than %d entries in the results", ErrLimit, maxEntries)
 		}
 		if h.Typeflag == tar.TypeDir {
 			continue

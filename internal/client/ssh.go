@@ -238,11 +238,12 @@ func buildScript(dir, goVersion, agent string) string {
 // file. The script therefore judges the OPENED descriptor too (find -L
 // /dev/fd/9: regular, one link, owned by the caller; the path is still a
 // regular file; `-ef` says both are one file) and refuses what is not, before
-// it locks. A FIFO swapped in is not blocked on: the open check and the
-// descriptor are tried only after the path was found regular, and a swapped
-// dangling symlink can at worst create an empty file inside the locks
-// directory (which only its owner can write). Another uid cannot write there.
-// Every step tests its own status; the script does not rely on set -e. It runs
+// it locks. A FIFO swapped in is not blocked on: the open is tried only after
+// the path was found regular. A dangling symlink swapped in IS followed by the
+// open (`<>` creates), so an empty file can appear wherever that link points;
+// the script then refuses but does not undo it. Only a process of the same uid
+// (or of the caller's private group, see CheckLocksDir) can make that swap, which
+// is not a boundary here. Every step tests its own status; the script does not rely on set -e. It runs
 // as `sh -c` whatever the login shell is (wrapPosix). A /bin/sh that closes
 // descriptor 9 when it runs another program (mksh) would hide it from find and
 // flock, so both run with `9<&9`, which keeps it open for that command. The

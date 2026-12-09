@@ -120,6 +120,31 @@ func TestExtractTarByteBoundary(t *testing.T) {
 	}
 }
 
+// Directory entries write nothing and are no file, yet a stream of them is
+// refused at entryBound, on both sides of the boundary.
+func TestExtractTarEntryBoundary(t *testing.T) {
+	dirs := func(n int) *bytes.Reader {
+		var b bytes.Buffer
+		w := tar.NewWriter(&b)
+		for i := 0; i < n; i++ {
+			if err := w.WriteHeader(&tar.Header{Name: fmt.Sprintf("d%d/", i), Typeflag: tar.TypeDir, Mode: 0o755}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return bytes.NewReader(b.Bytes())
+	}
+	max := entryBound(2)
+	if _, err := ExtractTar(dirs(max), t.TempDir(), 2, 100, nil); err != nil {
+		t.Errorf("%d entries refused: %v", max, err)
+	}
+	if _, err := ExtractTar(dirs(max+1), t.TempDir(), 2, 100, nil); !errors.Is(err, ErrLimit) {
+		t.Errorf("%d entries: %v", max+1, err)
+	}
+}
+
 func TestExtractTarFileCountBoundary(t *testing.T) {
 	if got, err := ExtractTar(tarOf(t, 1, 1), t.TempDir(), 2, 100, nil); err != nil || len(got) != 2 {
 		t.Errorf("maxFiles files: %v %v", got, err)
