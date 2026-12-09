@@ -163,7 +163,10 @@ func TestConverseRefusals(t *testing.T) {
 			h := c.hashOf("a.go")
 			c.need(h, h)
 			for {
-				if _, _, err := wire.ReadFrame(c.in, wire.MaxFrame); err != nil {
+				// Ends at TEnd too: a client that wrongly sends both
+				// copies then reaches its End, and the test goes red
+				// instead of waiting for an answer that never comes.
+				if t, _, err := wire.ReadFrame(c.in, wire.MaxFrame); err != nil || t == wire.TEnd {
 					return
 				}
 			}
