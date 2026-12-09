@@ -201,7 +201,12 @@ func converse(ctx context.Context, stdin io.Writer, stdout io.Reader, h *wire.He
 	if err := wire.DecodeJSON(p, &need); err != nil {
 		return nil, proto("bad upload request: %v", err)
 	}
+	sent := make(map[string]bool, len(need.Hashes))
 	for _, hash := range need.Hashes {
+		if sent[hash] {
+			return nil, proto("agent asked for the same blob twice")
+		}
+		sent[hash] = true
 		abs, ok := byHash[hash]
 		if !ok {
 			return nil, proto("agent asked for a blob we never listed")

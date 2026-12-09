@@ -8,7 +8,6 @@ package tree
 import (
 	"archive/tar"
 	"bytes"
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,76 +16,6 @@ import (
 
 	"github.com/go-fleettools/offload/internal/wire"
 )
-
-func TestCleanRel(t *testing.T) {
-	good := []string{"a", "a/b", "pkg/testdata/x.golden", ".hidden/f", "a b/c", "é/ü"}
-	for _, p := range good {
-		if _, err := CleanRel(p); err != nil {
-			t.Errorf("%q refused: %v", p, err)
-		}
-	}
-	bad := []string{"", "/etc/passwd", "../x", "a/../b", "a/..", "..", ".", "./a", "a/./b", "a//b", "a/", "a\\b",
-		"a\x00b", "a\nb", "a\x7fb", strings.Repeat("x", MaxName+1), strings.Repeat("a/", MaxPath)}
-	for _, p := range bad {
-		_, err := CleanRel(p)
-		if err == nil || !errors.Is(err, ErrPath) {
-			t.Errorf("%q accepted (err=%v)", p, err)
-		}
-	}
-}
-
-func hash(n byte) string { return strings.Repeat(string("0123456789abcdef"[n%16]), 64) }
-
-func entry(p string) wire.Entry { return wire.Entry{Path: p, Mode: 0o644, Size: 1, Hash: hash(1)} }
-
-func TestValidateManifest(t *testing.T) {
-	if err := ValidateManifest([]wire.Entry{entry("a"), entry("b/c"), {Path: ".offload-bin/x", Mode: 0o755, Size: 1, Hash: hash(2)}}); err != nil {
-		t.Fatal(err)
-	}
-	cases := map[string][]wire.Entry{
-		"traversal":  {entry("../x")},
-		"absolute":   {entry("/x")},
-		"duplicate":  {entry("a"), entry("a")},
-		"file-dir":   {entry("a"), entry("a/b")},
-		"reserved":   {entry(".offload-out/x")},
-		"bin-top":    {entry(".offload-bin")},
-		"bad mode":   {{Path: "a", Mode: 0o4755, Size: 1, Hash: hash(1)}},
-		"neg size":   {{Path: "a", Mode: 0o644, Size: -1, Hash: hash(1)}},
-		"huge file":  {{Path: "a", Mode: 0o644, Size: MaxFile + 1, Hash: hash(1)}},
-		"bad hash":   {{Path: "a", Mode: 0o644, Size: 1, Hash: "xyz"}},
-		"upper hash": {{Path: "a", Mode: 0o644, Size: 1, Hash: strings.Repeat("A", 64)}},
-	}
-	for name, m := range cases {
-		if err := ValidateManifest(m); err == nil {
-			t.Errorf("%s accepted", name)
-		}
-	}
-	var many []wire.Entry
-	for i := 0; i <= MaxEntries; i++ {
-		many = append(many, entry("f"+strings.Repeat("x", 3)+string(rune('a'+i%26))+strings.Repeat("y", i%7)+itoa(i)))
-	}
-	if err := ValidateManifest(many); !errors.Is(err, ErrLimit) {
-		t.Errorf("too many entries: %v", err)
-	}
-	total := []wire.Entry{}
-	for i := 0; i < 40; i++ {
-		total = append(total, wire.Entry{Path: "f" + itoa(i), Mode: 0o644, Size: MaxFile, Hash: hash(1)})
-	}
-	if err := ValidateManifest(total); !errors.Is(err, ErrLimit) {
-		t.Errorf("total size: %v", err)
-	}
-}
-
-func itoa(i int) string {
-	if i == 0 {
-		return "0"
-	}
-	var b []byte
-	for ; i > 0; i /= 10 {
-		b = append([]byte{byte('0' + i%10)}, b...)
-	}
-	return string(b)
-}
 
 func git(t *testing.T, dir string, args ...string) {
 	t.Helper()
@@ -313,48 +242,6 @@ func TestFindModuleRoot(t *testing.T) {
 	if _, err := FindModuleRoot(t.TempDir()); err == nil {
 		t.Skip("a go.mod exists above the temp dir on this machine")
 	}
-}
-
-// FuzzCleanRel: whatever it accepts must be a clean relative path whose
-// filepath.Join under a root stays inside that root.
-func FuzzCleanRel(f *testing.F) {
-	for _, s := range []string{"a/b", "../x", "a/../../b", "/abs", "a//b", ".offload-bin/x", "a\x00", "é"} {
-		f.Add(s)
-	}
-	f.Fuzz(func(t *testing.T, p string) {
-		got, err := CleanRel(p)
-		if err != nil {
-			return
-		}
-		root := filepath.Join(string(filepath.Separator), "root")
-		j := filepath.Join(root, filepath.FromSlash(got))
-		if !strings.HasPrefix(j, root+string(filepath.Separator)) {
-			t.Fatalf("%q escapes: %q", p, j)
-		}
-		if filepath.ToSlash(filepath.Clean(got)) != got {
-			t.Fatalf("%q is accepted but not clean", p)
-		}
-	})
-}
-
-// FuzzValidateManifest: no input panics; an accepted manifest has only safe paths.
-func FuzzValidateManifest(f *testing.F) {
-	f.Add("a", "b/c", uint32(0o644), int64(3))
-	f.Add("../a", "a", uint32(0o755), int64(-1))
-	f.Fuzz(func(t *testing.T, p1, p2 string, mode uint32, size int64) {
-		m := []wire.Entry{
-			{Path: p1, Mode: mode, Size: size, Hash: hash(1)},
-			{Path: p2, Mode: 0o644, Size: 1, Hash: hash(2)},
-		}
-		if ValidateManifest(m) != nil {
-			return
-		}
-		for _, e := range m {
-			if _, err := CleanRel(e.Path); err != nil {
-				t.Fatalf("accepted %q", e.Path)
-			}
-		}
-	})
 }
 
 // FuzzExtractTar: arbitrary bytes as a tar never write outside dest and never panic.

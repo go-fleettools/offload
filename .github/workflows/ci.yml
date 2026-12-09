@@ -43,6 +43,17 @@ jobs:
       # toolchain; the test against the real host skips here (unreachable).
       - name: test
         run: go test -race -timeout 20m ./...
+      # The allocation-bomb tests assert a refusal, so they run under a memory
+      # ceiling: a missing bound is an out-of-memory kill here, not a pass on a
+      # large host. GOMEMLIMIT is soft; ulimit -v is the hard cap (Linux only;
+      # darwin refuses it).
+      - name: allocation bombs under a memory ceiling
+        run: |
+          set -eu
+          go test -c -o "$RUNNER_TEMP/wire.test" ./internal/wire
+          go test -c -o "$RUNNER_TEMP/tree.test" ./internal/tree
+          ( ulimit -v 4194304; cd internal/wire && GOMEMLIMIT=512MiB "$RUNNER_TEMP/wire.test" -test.run 'ReadFrame|WriteFrame' -test.v )
+          ( ulimit -v 4194304; cd internal/tree && GOMEMLIMIT=512MiB "$RUNNER_TEMP/tree.test" -test.run 'Boundary|Limits' -test.v )
       - name: cross-compile the agent
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/offload
       - name: vet for darwin
@@ -69,8 +80,8 @@ jobs:
         run: go test -run '^$' -fuzz FuzzParseCPUList -fuzztime 15s ./internal/agent
 
   # The client runs on macOS (and builds for Windows, where the agent is a stub):
-  # run the suite there too. The install-lock tests skip without flock(1) and
-  # /dev/fd and fail when CI is set, so macOS installs the shells and flock.
+  # run the suite there too. The install-lock tests are //go:build linux, so they
+  # are not compiled on these lanes and no shell or flock(1) is installed here.
   portable:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -85,9 +96,6 @@ jobs:
           go-version-file: go.mod
           cache: true
       - run: go version
-      - name: shells and flock for the install-lock tests
-        if: runner.os == 'macOS'
-        run: brew install flock dash zsh ksh93 mksh tcsh fish
       - name: test
         run: go test -timeout 20m ./...
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -35,6 +36,32 @@ func TestReadFrameRefusesBeforeAllocating(t *testing.T) {
 	_, _, err = ReadFrame(bytes.NewReader(hdr), 1<<20)
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("err = %v, want unexpected EOF", err)
+	}
+}
+
+// A header may claim up to MaxFrame while only a few bytes follow. The reader
+// must allocate what arrives, not what is claimed: 64 such frames would cost
+// 64 x MaxFrame if the buffer were sized from the header. The bound is
+// TotalAlloc, an exact count under load. Run the bomb under a memory limit as
+// well: GOMEMLIMIT=512MiB go test ./internal/wire (the Linux lane also sets
+// ulimit -v; darwin refuses setrlimit for it, so there the GC limit stands
+// alone).
+func TestReadFrameAllocatesWhatArrivesNotWhatIsClaimed(t *testing.T) {
+	hdr := []byte{byte(TBlob), 0, 0, 0, 0}
+	binary.BigEndian.PutUint32(hdr[1:], MaxFrame)
+	msg := append(append([]byte{}, hdr...), "0123456789"...)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := 0; i < 64; i++ {
+		_, _, err := ReadFrame(bytes.NewReader(msg), MaxFrame)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("err = %v, want unexpected EOF", err)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > 1<<20 {
+		t.Fatalf("64 frames claiming %d bytes each, 10 bytes behind them, allocated %d bytes (limit 1 MiB)", MaxFrame, got)
 	}
 }
 

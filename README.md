@@ -134,17 +134,25 @@ failure) is reported as 75.
   directory, the symbol and the reason (a row nothing uses fails too), or is a
   pure string/process function (`filepath.Join`, `os.Getenv`...). Methods of an
   open `*os.File`, `FileInfo` and `DirEntry` are not flagged: they act on a
-  descriptor. It also fails on an import of `golang.org/x/sys`, `unsafe`,
-  `text/template` or `html/template` (in `safeopen_*.go` too), on
-  `//go:linkname`, on an `exec.Cmd{}` literal, on any cgo, C, assembly or syso
+  descriptor. It also fails on ANY USE of a type of `os`, `io/fs`, `os/exec`,
+  `path/filepath`, `io/ioutil`, `net/http` or `plugin` that is not a plain
+  descriptor or metadata type (`os.File`, `FileInfo`, `FileMode`, `DirEntry`...),
+  and of `net.Dialer`, `net.ListenConfig` or `net.Resolver`, whatever the
+  spelling (a variable, `new(T)`, a literal, an alias, an embedding, a
+  conversion, an interface such as `http.FileSystem`), so a method called
+  through an interface is caught where the value is made. It fails on an
+  import of any standard-library package that is neither tracked nor on a
+  reviewed inert list (`crypto/tls`, `text/template`, `html/template`,
+  `net/rpc`, `os/user`, `unsafe`, `C`...), and of `golang.org/x/sys` (in
+  `safeopen_*.go` too), on
+  `//go:linkname`, on any cgo, C, assembly or syso
   file, on any Go file that no scanned platform builds (a custom build tag, an
   other architecture, a GOOS outside the seven read), and on any type error:
   each of host, windows, linux, darwin, freebsd, openbsd and netbsd is
   type-checked against its own standard library. A new `go.mod` dependency
   fails a test until it is named. This is a gate against a mistake, not a
-  proof, and these stay out of scope: a path opened through a package outside
-  the list above (`text/template.ParseFiles`, `crypto/tls.LoadX509KeyPair`) is
-  not seen, nor is code of a dependency (the one dependency is named in a test
+  proof, and these stay out of scope: a path opened through a package that is
+  on the inert list is not seen (each was reviewed to open none), nor is code of a dependency (the one dependency is named in a test
   and its source is not read); a table row is keyed by package directory and
   symbol, not by caller, so a second function of a directory may use a row
   written for the first; the `safeopen_*.go` files of `internal/agent` are
@@ -204,7 +212,10 @@ failure) is reported as 75.
   `find -prune -type -perm -user -group -links`); a symlink, a FIFO, a
   directory, a hard link, another user's file or directory, a world-writable
   directory or one writable by a foreign group is refused, and so is any of
-  `id`, `find`, `flock` or the open failing. The agent applies the same
+  `id`, `find`, `flock` or the open failing. Group write is accepted only
+  because the group is the user's own primary group (`id -g`); on a host where
+  that group has other members, those members can swap the lock, so run
+  `chmod go-w` on the directory there. The agent applies the same
   predicate (a test compares the two on fifteen shapes, the other-owner and
   foreign-group ones where the test may chown).
   **Upgrading from v0.2.1**: a locks directory made by v0.2.1 under a umask of
@@ -232,7 +243,10 @@ failure) is reported as 75.
   in IS followed by the open (`<>` creates), so an empty file can appear
   wherever that link points; the script then refuses, but does not undo it.
   The lock is opened with `<>`, not noclobber. The lock tests need Linux
-  (`/dev/fd`, `flock(1)`); they skip elsewhere and fail under `CI`.
+  (`/dev/fd`, `flock(1)`); they are built only on Linux (`//go:build linux`),
+  so on macOS and Windows they are not compiled, and CI installs the shells
+  and `flock` on the Linux lane only. On Linux they skip when `flock` or
+  `/dev/fd` is missing and fail under `CI`.
 
 ## Behaviour notes (v0.2.2)
 
