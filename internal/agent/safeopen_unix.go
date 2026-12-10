@@ -123,6 +123,25 @@ func createLockFile(path string) (*os.File, error) { return safeOpen(path, os.O_
 // openDir opens a directory to list it, refusing anything else.
 func openDir(path string) (*os.File, error) { return safeOpen(path, os.O_RDONLY, wantDir) }
 
+// makeRemovable gives the directory at path mode 0700 BEFORE it is listed, so a
+// directory the run left at 0000, 0100 or 0300 (no read permission: openDir
+// cannot open it) is reset like a 0555 one. A directory openDir can open is
+// chmod'ed on its descriptor. One it cannot is judged by Lstat: a symlink or
+// anything but a directory is refused, then chmod'ed by name. The standard
+// library has no fchmodat(AT_SYMLINK_NOFOLLOW) (and x/sys is on no import list),
+// so a swap of that name for a link between the Lstat and the chmod is not closed;
+// the run is the same user as the agent, so it gains nothing it cannot already do.
+func makeRemovable(path string) {
+	if f, err := openDir(path); err == nil {
+		_ = f.Chmod(0o700)
+		f.Close()
+		return
+	}
+	if fi, err := os.Lstat(path); err == nil && fi.IsDir() {
+		_ = os.Chmod(path, 0o700)
+	}
+}
+
 // openRead opens a regular file to read it.
 func openRead(path string) (*os.File, error) { return safeOpen(path, os.O_RDONLY, wantFile) }
 

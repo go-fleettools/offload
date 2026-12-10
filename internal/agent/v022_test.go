@@ -6,10 +6,12 @@
 package agent
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -116,6 +118,46 @@ func TestGCFallbackRunLiveWindowIsTwoRefreshPeriods(t *testing.T) {
 	}
 	if exists(old) {
 		t.Error("a lockless run touched 3 hours ago was kept over the cap")
+	}
+}
+
+// The comparison of the watcher is pinned to the byte: a directory exactly at
+// the cap is not stopped, one byte over is. (The serve test below proves only
+// that a large file is stopped; a watcher that waited for twice the cap, or
+// stopped at the cap itself, would pass it.)
+func TestWatchGrowthStopsOnlyAboveTheCap(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f"), make([]byte, 256<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	size, _ := treeSize(dir)
+	if size <= 0 {
+		t.Fatalf("size %d", size)
+	}
+	for _, c := range []struct {
+		name string
+		max  int64
+		stop bool
+	}{
+		{"cap above the size", size + 1, false},
+		{"cap equal to the size", size, false},
+		{"one byte over the cap", size - 1, true},
+		{"far over the cap", size / 2, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var grew atomic.Bool
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stop := watchGrowth(dir, c.max, 5*time.Millisecond, &grew, cancel)
+			select {
+			case <-ctx.Done():
+			case <-time.After(300 * time.Millisecond):
+			}
+			stop()
+			if grew.Load() != c.stop || (ctx.Err() != nil) != c.stop {
+				t.Errorf("max %d, size %d: stopped=%v, want %v", c.max, size, grew.Load(), c.stop)
+			}
+		})
 	}
 }
 
