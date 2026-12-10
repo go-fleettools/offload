@@ -110,7 +110,13 @@ failure) is reported as 75.
   end. A garbage collector, run when an agent starts but at most once an hour
   (`gc.stamp`), removes run directories older than 24 hours and unused blobs,
   and caps `runs/` at 8 GiB by evicting the oldest finished run directories
-  first.
+  first. A directory a build or test left unreadable (mode 000, 100, 300) is
+  made removable by name, through its descriptor and never through a symlink,
+  before it is listed, so it cannot pin the cap.
+- With `-o dir/`, a build result is written only under a plain file name: never
+  a Go source file (`*.go`), `go.mod`, `go.sum`, `go.work`, a makefile or
+  `*.mk` (a planted `zz_init_test.go` would run in your next `go test`), and
+  on Windows never a device name, including `COM¹`..`COM³` and `LPT¹`..`LPT³`.
 - Every run holds an exclusive lock on `.run.lock` in its directory for its
   whole life. The collector never evicts a run whose lock is held, however old
   or quiet its directory is, so the cap can be exceeded while runs are live.
@@ -155,9 +161,13 @@ failure) is reported as 75.
   on the inert list is not seen (each was reviewed to open none), nor is code of a dependency (the one dependency is named in a test
   and its source is not read); a table row is keyed by package directory and
   symbol, not by caller, so a second function of a directory may use a row
-  written for the first; the `safeopen_*.go` files of `internal/agent` are
-  exempt from the path rows (they are the safe path, reviewed by hand and by
-  mutation tests); the rows for `os.Chtimes` and `os.MkdirAll` follow a link
+  written for the first; two files, `internal/agent/safeopen_unix.go`
+  and `safeopen_windows.go` (named exactly, judged by the real file name, `//line`
+  directives ignored), are exempt from the path rows (they are the safe path,
+  reviewed by hand and by mutation tests); a package imported through a
+  `testdata`, `vendor` or dot directory is refused, as it is never scanned;
+  `time.LoadLocation` and the `syscall` DLL types count as openers, and
+  `os.Setenv` is not treated as pure; the rows for `os.Chtimes` and `os.MkdirAll` follow a link
   (the final one, and an intermediate one) in the agent's own directories, and
   `os.Stat` and `os.Open` of `internal/tree` act on the user's own tree. The table
   allows stat, lstat, rename, remove, mkdir and the like, which act on a name

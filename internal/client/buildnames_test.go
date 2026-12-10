@@ -13,7 +13,9 @@ import (
 
 func TestBuildResultNames(t *testing.T) {
 	for _, n := range []string{".zshenv", ".bashrc", "..", ".", "", "../x", "/abs", "a/b", "a\\b", "x\x00y", "x.", "x ", "x:y",
-		"CON", "con", "nul.exe", "com1", "LPT9.txt", "aux", "prn.x", "a\nb", strings.Repeat("a", 201)} {
+		"CON", "con", "nul.exe", "com1", "LPT9.txt", "aux", "prn.x", "a\nb", strings.Repeat("a", 201),
+		// Build inputs a hostile agent could plant beside the project.
+		"zz_init_test.go", "main.go", "X.GO", "go.mod", "go.sum", "go.work", "go.work.sum", "Makefile", "GNUmakefile", "rules.mk"} {
 		if buildResultName(n) {
 			t.Errorf("buildResultName(%q) = true, want false", n)
 		}

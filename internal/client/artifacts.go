@@ -91,6 +91,11 @@ func windowsUnsafe(rel, goos string) bool {
 			return true
 		case len(up) == 4 && (strings.HasPrefix(up, "COM") || strings.HasPrefix(up, "LPT")) && up[3] >= '0' && up[3] <= '9':
 			return true
+		case len(up) == 5 && (strings.HasPrefix(up, "COM") || strings.HasPrefix(up, "LPT")) &&
+			(up[3:] == "¹" || up[3:] == "²" || up[3:] == "³"):
+			// COM¹..COM³ and LPT¹..LPT³ (superscripts, 2 bytes UTF-8) are
+			// device names too (Go's own reserved-name list has them).
+			return true
 		}
 	}
 	return false
@@ -168,6 +173,9 @@ func buildResultName(name string) bool {
 	if !buildNameRE.MatchString(name) || strings.HasSuffix(name, ".") {
 		return false
 	}
+	if buildInputName(name) {
+		return false
+	}
 	stem, _, _ := strings.Cut(strings.ToUpper(name), ".")
 	switch stem {
 	case "CON", "PRN", "AUX", "NUL":
@@ -177,6 +185,20 @@ func buildResultName(name string) bool {
 		return false
 	}
 	return true
+}
+
+// buildInputName says whether a name is one the next go or make run would
+// read as input: a Go source file (a planted zz_init_test.go runs code in the
+// next `go test`), go.mod, go.sum, go.work, or a makefile. With `-o dir/` a
+// hostile agent chooses the names, so a build result may not take them; a
+// real binary is named after its package and has none of these shapes.
+func buildInputName(name string) bool {
+	l := strings.ToLower(name)
+	switch l {
+	case "go.mod", "go.sum", "go.work", "go.work.sum", "makefile", "gnumakefile":
+		return true
+	}
+	return strings.HasSuffix(l, ".go") || strings.HasSuffix(l, ".mk")
 }
 
 // replaceable says whether an existing file may be replaced by a build
