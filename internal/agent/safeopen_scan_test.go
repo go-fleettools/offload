@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"fmt"
 	"go/ast"
 	"go/build"
 	"go/importer"
@@ -64,6 +65,12 @@ func typeFlagged(path, name string) bool {
 		return true
 	}
 	switch path {
+	case "syscall":
+		// A literal syscall.LazyDLL{Name: path} loads a library by path and
+		// NewProc(..).Call reaches any Win32 entry point, with no function of
+		// syscall named: the types are the finding (NewLazyDLL and LoadDLL are
+		// functions of a tracked package and are found as such).
+		return name == "LazyDLL" || name == "DLL" || name == "LazyProc" || name == "Proc"
 	case "os", "io/fs", "os/exec", "path/filepath", "io/ioutil", "net/http", "plugin":
 		return !harmlessTypes[full]
 	}
@@ -93,7 +100,8 @@ func tracked(path string) bool {
 // allowedPathFuncs names what the module may call, by package directory (from
 // the module root) and symbol. Every entry says why it cannot be used to follow
 // a symlink onto, or to block on, a file someone else controls. The files
-// internal/agent/safeopen_*.go are the safe path itself and are not scanned.
+// internal/agent/safeopen_unix.go and safeopen_windows.go (safePathFiles, judged
+// by the real file name) are the safe path itself: their path rows are exempt.
 var allowedPathFuncs = map[string]string{
 	// metadata: nothing is opened, so a swapped file changes the answer and never
 	// what is read, written or blocked on
@@ -155,13 +163,25 @@ var pureFuncs = map[string]bool{
 	"os.LookupEnv": true, "os.Getwd": true, "os.Hostname": true, "os.UserHomeDir": true,
 	"os.UserConfigDir": true, "os.UserCacheDir": true, "os.Executable": true,
 	"os.NewSyscallError": true, "os.NewFile": true, "os.Expand": true, "os.ExpandEnv": true,
-	"os.Setenv": true, "os.Unsetenv": true,
+	// os.Setenv is NOT pure: ZONEINFO, SSL_CERT_FILE and the like steer what a
+	// later time.LoadLocation or crypto call opens, so a use is a finding.
+	"os.Unsetenv":    true,
 	"syscall.Getpid": true, "syscall.Getuid": true, "syscall.Umask": true, "syscall.Kill": true,
 	"syscall.Exit": true, "syscall.Getenv": true,
 }
 
-// ref is one finding of the scan.
-type ref struct{ pos, sym string }
+// openingFuncs are functions of packages that are otherwise inert but that open a
+// path: time.LoadLocation reads $ZONEINFO or the system zoneinfo directory, by a
+// plain open. A use is a finding like any tracked function.
+var openingFuncs = map[string]bool{"time.LoadLocation": true}
+
+// ref is one finding of the scan. pos is the REAL position of the reference (a
+// //line directive does not move it) and file the real file name.
+type ref struct{ pos, sym, file string }
+
+// realPos is the position of pos in the file as it is on disk: PositionFor with
+// adjusted=false ignores //line directives, so a file cannot rename itself.
+func realPos(fset *token.FileSet, pos token.Pos) token.Position { return fset.PositionFor(pos, false) }
 
 // pathRefs type-checks files and returns every reference (a call, a function
 // value, through any import alias or a dot import, a method value) to a function
@@ -185,13 +205,15 @@ func pathRefs(fset *token.FileSet, files []*ast.File, imp types.Importer) (refs 
 		// to be made from the type somewhere in the module.
 		if tn, ok := obj.(*types.TypeName); ok && tn.Pkg() != nil && typeFlagged(tn.Pkg().Path(), tn.Name()) {
 			resolved++
-			refs = append(refs, ref{fset.Position(id.Pos()).String(), tn.Pkg().Path() + "." + tn.Name() + "#type"})
+			p := realPos(fset, id.Pos())
+			refs = append(refs, ref{p.String(), tn.Pkg().Path() + "." + tn.Name() + "#type", p.Filename})
 			continue
 		}
 		if v, ok := obj.(*types.Var); ok && !v.IsField() && v.Pkg() != nil && tracked(v.Pkg().Path()) &&
 			v.Parent() == v.Pkg().Scope() && !pureVar(v.Pkg().Path(), v.Name()) {
 			resolved++
-			refs = append(refs, ref{fset.Position(id.Pos()).String(), v.Pkg().Path() + "." + v.Name()})
+			p := realPos(fset, id.Pos())
+			refs = append(refs, ref{p.String(), v.Pkg().Path() + "." + v.Name(), p.Filename})
 			continue
 		}
 		fn, ok := obj.(*types.Func)
@@ -220,10 +242,13 @@ func pathRefs(fset *token.FileSet, files []*ast.File, imp types.Importer) (refs 
 			if pureFuncs[sym] {
 				continue
 			}
+		} else if openingFuncs[sym] {
+			resolved++
 		} else {
 			continue
 		}
-		refs = append(refs, ref{fset.Position(id.Pos()).String(), sym})
+		p := realPos(fset, id.Pos())
+		refs = append(refs, ref{p.String(), sym, p.Filename})
 	}
 	return refs, resolved, importErrs
 }
@@ -257,7 +282,17 @@ var inertStd = []string{
 // package (judged by use), an inert standard-library package, the module's own
 // packages, or the named dependency.
 func importAllowed(p string) bool {
-	if tracked(p) || slices.Contains(inertStd, p) || strings.HasPrefix(p, "github.com/go-fleettools/offload/") {
+	if rest, ok := strings.CutPrefix(p, "github.com/go-fleettools/offload/"); ok {
+		// a package under testdata, vendor or a dot directory is importable by its
+		// explicit path but is never scanned (modulePackages skips them)
+		for _, seg := range strings.Split(rest, "/") {
+			if skippedDir(seg) {
+				return false
+			}
+		}
+		return true
+	}
+	if tracked(p) || slices.Contains(inertStd, p) {
 		return true
 	}
 	for _, d := range dependencies {
@@ -277,18 +312,24 @@ func forbiddenImports(fset *token.FileSet, files []*ast.File) []string {
 		for _, s := range f.Imports {
 			p := strings.Trim(s.Path.Value, `"`)
 			if !importAllowed(p) {
-				out = append(out, fset.Position(s.Pos()).String()+" imports "+p+" (on no list: review it, then name it in inertStd)")
+				out = append(out, realPos(fset, s.Pos()).String()+" imports "+p+" (on no list: review it, then name it in inertStd; a package under testdata, vendor or a dot directory is never scanned)")
 			}
 		}
 		for _, cg := range f.Comments {
 			for _, c := range cg.List {
 				if strings.HasPrefix(c.Text, "//go:linkname") {
-					out = append(out, fset.Position(c.Pos()).String()+" "+c.Text)
+					out = append(out, realPos(fset, c.Pos()).String()+" "+c.Text)
 				}
 			}
 		}
 	}
 	return out
+}
+
+// skippedDir names the directories modulePackages does not read; importAllowed
+// refuses an import through one, so nothing unread is ever built into the module.
+func skippedDir(name string) bool {
+	return name == "testdata" || name == "vendor" || strings.HasPrefix(name, ".")
 }
 
 // modulePackages lists the directories of the module (from its root) that hold
@@ -304,7 +345,7 @@ func modulePackages(t *testing.T) (root string, dirs []string) {
 			return err
 		}
 		if d.IsDir() {
-			if n := d.Name(); p != root && (n == "testdata" || n == "vendor" || strings.HasPrefix(n, ".")) {
+			if p != root && skippedDir(d.Name()) {
 				return fs.SkipDir
 			}
 			return nil
@@ -433,6 +474,65 @@ func TestTypeErrorOnAnotherGOOSFailsTheGate(t *testing.T) {
 	}
 }
 
+// safePathFiles are the two files that are the safe path itself: their path rows
+// are exempt. The exemption is judged by the REAL file name (a //line directive
+// cannot grant it) and names exactly these files, not a prefix.
+var safePathFiles = map[string]bool{
+	"internal/agent/safeopen_unix.go":    true,
+	"internal/agent/safeopen_windows.go": true,
+}
+
+// scanPackage reads one package of the module as goos and returns its findings:
+// unreadable files, forbidden imports and every reference to a path function that
+// no row of allowedPathFuncs names. An error means the scan itself was blind.
+func scanPackage(root, dir, goos string, read, used map[string]bool) (bad []string, err error) {
+	ctx := build.Default
+	ctx.GOOS = goos
+	ctx.CgoEnabled = false
+	pkg, err := ctx.ImportDir(filepath.Join(root, dir), 0)
+	if err != nil {
+		if _, none := err.(*build.NoGoError); none {
+			return nil, nil
+		}
+		return nil, err
+	}
+	bad = append(bad, unreadable(root, dir, goos, pkg)...)
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, n := range pkg.GoFiles {
+		read[filepath.Join(dir, n)] = true
+		f, err := parser.ParseFile(fset, filepath.Join(root, dir, n), nil, parser.ParseComments)
+		if err != nil {
+			return nil, err
+		}
+		// the safe path itself is type-checked and held to the forbidden
+		// imports like every file; only its path rows are exempt (below)
+		files = append(files, f)
+	}
+	bad = append(bad, forbiddenImports(fset, files)...)
+	// the source importer reads build.Default: the platform being scanned
+	// must be the one whose standard library it type-checks against
+	refs, resolved, importErrs := pathRefsAs(goos, fset, files)
+	if len(importErrs) > 0 {
+		return nil, fmt.Errorf("%s/%s: the scan could not import a package, so its uses are unresolved: %v", goos, dir, importErrs)
+	}
+	if resolved == 0 && importsTracked(files) {
+		return nil, fmt.Errorf("%s/%s: the scan resolved no use of a tracked package: it is blind", goos, dir)
+	}
+	for _, r := range refs {
+		if safePathFiles[filepath.ToSlash(filepath.Join(dir, filepath.Base(r.file)))] {
+			continue // the safe path itself
+		}
+		key := dir + " " + r.sym
+		if _, ok := allowedPathFuncs[key]; ok {
+			used[key] = true
+			continue
+		}
+		bad = append(bad, goos+": "+r.pos+" "+r.sym+" (add "+`"`+key+`"`+" with its reason, or use safeOpen)")
+	}
+	return bad, nil
+}
+
 func TestEveryPathFunctionIsNamed(t *testing.T) {
 	// the source importer reads build.Default: without cgo it never needs a C
 	// compiler to import os/user (a dependency of archive/tar)
@@ -448,50 +548,11 @@ func TestEveryPathFunctionIsNamed(t *testing.T) {
 	var bad []string
 	for _, goos := range scanGOOS {
 		for _, dir := range dirs {
-			ctx := build.Default
-			ctx.GOOS = goos
-			ctx.CgoEnabled = false
-			pkg, err := ctx.ImportDir(filepath.Join(root, dir), 0)
+			found, err := scanPackage(root, dir, goos, read, used)
 			if err != nil {
-				if _, none := err.(*build.NoGoError); none {
-					continue
-				}
 				t.Fatal(err)
 			}
-			bad = append(bad, unreadable(root, dir, goos, pkg)...)
-			fset := token.NewFileSet()
-			var files []*ast.File
-			for _, n := range pkg.GoFiles {
-				read[filepath.Join(dir, n)] = true
-				f, err := parser.ParseFile(fset, filepath.Join(root, dir, n), nil, parser.ParseComments)
-				if err != nil {
-					t.Fatal(err)
-				}
-				// the safe path itself is type-checked and held to the forbidden
-				// imports like every file; only its path rows are exempt (below)
-				files = append(files, f)
-			}
-			bad = append(bad, forbiddenImports(fset, files)...)
-			// the source importer reads build.Default: the platform being scanned
-			// must be the one whose standard library it type-checks against
-			refs, resolved, importErrs := pathRefsAs(goos, fset, files)
-			if len(importErrs) > 0 {
-				t.Fatalf("%s/%s: the scan could not import a package, so its uses are unresolved: %v", goos, dir, importErrs)
-			}
-			if resolved == 0 && importsTracked(files) {
-				t.Fatalf("%s/%s: the scan resolved no use of a tracked package: it is blind", goos, dir)
-			}
-			for _, r := range refs {
-				if dir == "internal/agent" && strings.HasPrefix(filepath.Base(r.pos), "safeopen_") {
-					continue // the safe path itself
-				}
-				key := dir + " " + r.sym
-				if _, ok := allowedPathFuncs[key]; ok {
-					used[key] = true
-					continue
-				}
-				bad = append(bad, goos+": "+r.pos+" "+r.sym+" (add "+`"`+key+`"`+" with its reason, or use safeOpen)")
-			}
+			bad = append(bad, found...)
 		}
 	}
 	for _, dir := range dirs {
