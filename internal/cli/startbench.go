@@ -353,21 +353,16 @@ func writeLauncher(prog string) (string, func(), error) {
 		return "", nil, err
 	}
 	name := f.Name()
-	if err := launcherWrite(f, prog); err != nil {
+	_, werr := fmt.Fprintf(launcherOut(f), "#!/bin/sh\nexec \"%s\" startbench-run --bin-dir \"$(dirname \"$0\")\" \"$@\"\n", prog)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
 		os.Remove(name)
-		return "", nil, err
+		return "", nil, werr
 	}
 	return name, func() { os.Remove(name) }, nil
 }
 
-// launcherWrite is a variable so that a test can make the write fail.
-var launcherWrite = writeScript
-
-// writeScript writes the launcher and closes w; the first error is the answer.
-func writeScript(w io.WriteCloser, prog string) error {
-	_, err := fmt.Fprintf(w, "#!/bin/sh\nexec \"%s\" startbench-run --bin-dir \"$(dirname \"$0\")\" \"$@\"\n", prog)
-	if cerr := w.Close(); err == nil {
-		err = cerr
-	}
-	return err
-}
+// launcherOut is a variable so that a test can make the write fail.
+var launcherOut = func(f *os.File) io.Writer { return f }

@@ -367,6 +367,9 @@ func TestRunPreparationRefusals(t *testing.T) {
 	wantErr(t, run(simple, func(dir string, r *Request) {
 		r.Binary = &Extra{Name: "x", Abs: filepath.Join(dir, "missing")}
 	}), wire.CodeUsage, "missing")
+	wantErr(t, run(simple, func(dir string, r *Request) {
+		r.Extras = []Extra{{Name: "e", Abs: filepath.Join(dir, "absent-extra")}}
+	}), wire.CodeUsage, "absent-extra")
 	bin := filepath.Join(t.TempDir(), "bin")
 	_ = os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755)
 	for _, name := range []string{"", "../x", "a//b", "a\\b"} {

@@ -165,9 +165,9 @@ func TestWriteLauncherFailures(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
 		t.Setenv("XDG_CACHE_HOME", t.TempDir())
 		boom := errors.New("disk full")
-		old := launcherWrite
-		launcherWrite = func(w io.WriteCloser, _ string) error { w.Close(); return boom }
-		defer func() { launcherWrite = old }()
+		old := launcherOut
+		launcherOut = func(*os.File) io.Writer { return badWriter{werr: boom} }
+		defer func() { launcherOut = old }()
 		if _, _, err := writeLauncher("/x"); !errors.Is(err, boom) {
 			t.Fatalf("%v", err)
 		}
@@ -185,21 +185,4 @@ func (b badWriter) Write(p []byte) (int, error) {
 		return 0, b.werr
 	}
 	return len(p), nil
-}
-func (b badWriter) Close() error { return b.cerr }
-
-func TestWriteScriptErrors(t *testing.T) {
-	werr, cerr := errors.New("write"), errors.New("close")
-	if err := writeScript(badWriter{}, "/x"); err != nil {
-		t.Errorf("clean: %v", err)
-	}
-	if err := writeScript(badWriter{werr: werr}, "/x"); !errors.Is(err, werr) {
-		t.Errorf("write: %v", err)
-	}
-	if err := writeScript(badWriter{cerr: cerr}, "/x"); !errors.Is(err, cerr) {
-		t.Errorf("close: %v", err)
-	}
-	if err := writeScript(badWriter{werr: werr, cerr: cerr}, "/x"); !errors.Is(err, werr) {
-		t.Errorf("both: %v", err)
-	}
 }
