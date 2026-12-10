@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -120,10 +121,9 @@ func addStartbench(root *cobra.Command, d Deps) {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			abs, err := filepath.Abs(binDir)
-			if err != nil {
-				return fail(wire.CodeUsage, "%v", err)
-			}
+			// Abs fails only when the working directory is gone; the files are
+			// then not found and the run says so.
+			abs, _ := filepath.Abs(binDir)
 			cfg := startbench.Config{
 				Baseline: dBaseline, Warmup: dWarmup, Rounds: dRounds, PMURounds: dPMU,
 				Seed: dSeed, MaxLoad: dLoad, Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr(),
@@ -353,13 +353,21 @@ func writeLauncher(prog string) (string, func(), error) {
 		return "", nil, err
 	}
 	name := f.Name()
-	_, werr := fmt.Fprintf(f, "#!/bin/sh\nexec \"%s\" startbench-run --bin-dir \"$(dirname \"$0\")\" \"$@\"\n", prog)
-	if cerr := f.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr != nil {
+	if err := launcherWrite(f, prog); err != nil {
 		os.Remove(name)
-		return "", nil, werr
+		return "", nil, err
 	}
 	return name, func() { os.Remove(name) }, nil
+}
+
+// launcherWrite is a variable so that a test can make the write fail.
+var launcherWrite = writeScript
+
+// writeScript writes the launcher and closes w; the first error is the answer.
+func writeScript(w io.WriteCloser, prog string) error {
+	_, err := fmt.Fprintf(w, "#!/bin/sh\nexec \"%s\" startbench-run --bin-dir \"$(dirname \"$0\")\" \"$@\"\n", prog)
+	if cerr := w.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
