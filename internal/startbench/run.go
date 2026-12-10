@@ -89,10 +89,7 @@ func childEnv(env []string) []string {
 // first returns the first non-empty line of the file (or what is after key in
 // it), "unknown" when unreadable.
 func fileValue(path, key string) string {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "unknown"
-	}
+	b, _ := os.ReadFile(path) // unreadable reads as empty: "unknown"
 	for _, l := range strings.Split(string(b), "\n") {
 		if key == "" {
 			if t := strings.TrimSpace(l); t != "" {
@@ -223,16 +220,11 @@ func (c *Config) command(s Spec) (*exec.Cmd, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	nul, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	if err != nil {
-		fin.Close()
-		return nil, nil, err
-	}
 	cmd := exec.Command(s.Argv[0], s.Argv[1:]...)
 	cmd.Dir = c.Dir
 	cmd.Env = childEnv(os.Environ())
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = fin, nul, nul
-	return cmd, func() { fin.Close(); nul.Close() }, nil
+	cmd.Stdin = fin // a nil Stdout and Stderr are the null device
+	return cmd, func() { fin.Close() }, nil
 }
 
 // measure runs the warm-up rounds, dropped, then the timed rounds, each in the
