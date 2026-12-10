@@ -41,3 +41,55 @@ func TestRemoveWritableChmodsOnlyTheTree(t *testing.T) {
 		t.Errorf("the directory behind the symlink was touched: %v %v", fi, err)
 	}
 }
+
+// A directory the run left without read permission (0000, 0300, 0100) cannot be
+// opened by openDir, so its mode must be reset by name before it is listed: main
+// removed these trees, and a GC that cannot would fail every hour while the disk
+// grows.
+func TestRemoveWritableRemovesUnreadableDirectories(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads everything: the case cannot arise")
+	}
+	for _, mode := range []os.FileMode{0o000, 0o300, 0o100} {
+		t.Run(mode.String(), func(t *testing.T) {
+			run := filepath.Join(t.TempDir(), "run")
+			x := filepath.Join(run, "x")
+			y := filepath.Join(x, "y")
+			if err := os.MkdirAll(y, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(y, "f"), make([]byte, 1<<20), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(x, mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(x, 0o700) })
+			if err := removeWritable(run); err != nil {
+				t.Fatalf("a directory at mode %v was not removed: %v", mode, err)
+			}
+			if _, err := os.Lstat(run); !os.IsNotExist(err) {
+				t.Errorf("tree still there: %v", err)
+			}
+		})
+	}
+}
+
+// A symlink is not chmod'ed through: makeRemovable refuses what Lstat does not
+// call a directory.
+func TestMakeRemovableDoesNotFollowALink(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.Mkdir(target, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(target, 0o700) })
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip(err)
+	}
+	makeRemovable(link)
+	if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o500 {
+		t.Errorf("the target of a symlink was chmod'ed: %v %v", fi, err)
+	}
+}

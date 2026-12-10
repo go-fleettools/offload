@@ -117,12 +117,9 @@ var removeTree = removeWritable
 func removeWritable(path string) error {
 	_ = safeWalk(path, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && d.IsDir() {
-			// chmod on the descriptor of a directory judged by openDir: a path
-			// swapped for a symlink after the walk listed it is refused, not chmod'ed.
-			if f, oerr := openDir(p); oerr == nil {
-				_ = f.Chmod(0o700)
-				f.Close()
-			}
+			// before the walk lists it: a directory at mode 0000 cannot be listed
+			// (or opened) until its mode is reset by name.
+			makeRemovable(p)
 		}
 		return nil
 	})
