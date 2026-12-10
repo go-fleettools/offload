@@ -31,7 +31,8 @@ func TestAllowRefusesWindowsNamesOnWindows(t *testing.T) {
 // platform: the function takes the GOOS it judges for.
 func TestWindowsUnsafeNames(t *testing.T) {
 	for _, p := range []string{"CON", "con.txt", "a/NUL", "a/nul.tar.gz", "COM1", "lpt9.x", "AUX.go",
-		"CONIN$", "a./b", "a /b", "bin/prog.", "a:b", "x/a:stream", "PRN "} {
+		"CONIN$", "a./b", "a /b", "bin/prog.", "a:b", "x/a:stream", "PRN ",
+		"COM¹", "com².txt", "a/COM³", "LPT¹", "lpt².x", "LPT³"} {
 		if !windowsUnsafe(p, "windows") {
 			t.Errorf("%q accepted on windows", p)
 		}
@@ -39,7 +40,7 @@ func TestWindowsUnsafeNames(t *testing.T) {
 			t.Errorf("%q refused off windows (those names are ordinary there)", p)
 		}
 	}
-	for _, p := range []string{"bin/prog.exe", "COM", "COM10", "CONSOLE", "a/b.c", "NULL", "testdata/fuzz/FuzzX/seed", "LPT"} {
+	for _, p := range []string{"bin/prog.exe", "COM", "COM10", "CONSOLE", "a/b.c", "NULL", "testdata/fuzz/FuzzX/seed", "LPT", "COM⁴", "COM¹¹"} {
 		if windowsUnsafe(p, "windows") {
 			t.Errorf("%q refused on windows", p)
 		}
