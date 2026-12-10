@@ -58,6 +58,22 @@ func TestStartbenchGetwdFails(t *testing.T) {
 	}
 }
 
+func TestStartbenchLauncherFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("cache directory rules differ")
+	}
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	d := t.TempDir()
+	a := sbScript(t, d, "a", "echo a\n")
+	noELF(t)
+	tr := &scripted{}
+	_, _, err := runSB(t, d, tr, "x="+a, "y="+a)
+	if exitCode(err) != wire.CodeUsage || !strings.Contains(err.Error(), "HOME") || tr.started != 0 {
+		t.Fatalf("%v (connections %d)", err, tr.started)
+	}
+}
+
 func TestStartbenchTransportAndDriverFail(t *testing.T) {
 	noELF(t)
 	d := t.TempDir()
@@ -119,8 +135,8 @@ func TestWriteLauncherFailures(t *testing.T) {
 		os.WriteFile(f, []byte("x"), 0o644)
 		t.Setenv("HOME", f)
 		t.Setenv("XDG_CACHE_HOME", f)
-		if _, _, err := writeLauncher("/x"); err == nil {
-			t.Fatal("a directory cannot be made under a file")
+		if _, _, err := writeLauncher("/x"); err == nil || !strings.Contains(err.Error(), "mkdir") {
+			t.Fatalf("a directory cannot be made under a file: %v", err)
 		}
 	})
 	t.Run("read-only cache dir", func(t *testing.T) {
