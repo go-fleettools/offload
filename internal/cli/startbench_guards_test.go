@@ -161,6 +161,32 @@ func TestWriteLauncherFailures(t *testing.T) {
 			t.Fatal("no temporary file in a read-only directory")
 		}
 	})
+	t.Run("launcher is runnable", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("XDG_CACHE_HOME", t.TempDir())
+		name, rm, err := writeLauncher("/x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rm()
+		st, err := os.Stat(name)
+		if err != nil || st.Mode().Perm() != 0o700 {
+			t.Fatalf("%v %v", st, err)
+		}
+	})
+	t.Run("chmod fails", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("XDG_CACHE_HOME", t.TempDir())
+		old := launcherOut
+		// The file vanishes after it was opened: the write and the close
+		// succeed, the chmod by name cannot.
+		launcherOut = func(f *os.File) io.Writer { os.Remove(f.Name()); return f }
+		defer func() { launcherOut = old }()
+		name, rm, err := writeLauncher("/x")
+		if err == nil || !errors.Is(err, os.ErrNotExist) || name != "" || rm != nil {
+			t.Fatalf("%q %v", name, err)
+		}
+	})
 	t.Run("write fails", func(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
 		t.Setenv("XDG_CACHE_HOME", t.TempDir())

@@ -361,6 +361,10 @@ func writeLauncher(prog string) (string, func(), error) {
 		os.Remove(name)
 		return "", nil, werr
 	}
+	if err := os.Chmod(name, 0o700); err != nil { // runnable, as a launcher must be
+		os.Remove(name)
+		return "", nil, err
+	}
 	return name, func() { os.Remove(name) }, nil
 }
 
