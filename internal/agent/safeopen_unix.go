@@ -138,9 +138,13 @@ func makeRemovable(path string) {
 		return
 	}
 	if fi, err := os.Lstat(path); err == nil && fi.IsDir() {
-		_ = os.Chmod(path, 0o700)
+		chmodByName(path)
 	}
 }
+
+// chmodByName is the by-name fallback of makeRemovable, a variable so a test
+// can observe that a directory openDir can open never takes it.
+var chmodByName = func(path string) { _ = os.Chmod(path, 0o700) }
 
 // openRead opens a regular file to read it.
 func openRead(path string) (*os.File, error) { return safeOpen(path, os.O_RDONLY, wantFile) }

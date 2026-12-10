@@ -8,6 +8,40 @@ import (
 	"testing"
 )
 
+// A directory openDir can open is reset through its descriptor; only one it
+// cannot open (no read permission) takes the by-name fallback.
+func TestMakeRemovableUsesTheDescriptorWhenItCanOpen(t *testing.T) {
+	var named []string
+	old := chmodByName
+	chmodByName = func(p string) { named = append(named, p); old(p) }
+	t.Cleanup(func() { chmodByName = old })
+	root := t.TempDir()
+	open, shut := filepath.Join(root, "open"), filepath.Join(root, "shut")
+	for _, d := range []string{open, shut} {
+		if err := os.Mkdir(d, 0o500); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(shut, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(open, 0o700); _ = os.Chmod(shut, 0o700) })
+	makeRemovable(open)
+	if len(named) != 0 {
+		t.Errorf("an openable directory was chmod'ed by name: %v", named)
+	}
+	if fi, _ := os.Stat(open); fi.Mode().Perm() != 0o700 {
+		t.Errorf("open: mode %o, want 700", fi.Mode().Perm())
+	}
+	makeRemovable(shut)
+	if len(named) != 1 || named[0] != shut {
+		t.Errorf("the unreadable directory did not take the by-name path: %v", named)
+	}
+	if fi, _ := os.Stat(shut); fi.Mode().Perm() != 0o700 {
+		t.Errorf("shut: mode %o, want 700", fi.Mode().Perm())
+	}
+}
+
 // removeWritable opens read-only directories to make them removable, and a
 // symlink to a directory outside the tree is neither followed nor chmod'ed.
 func TestRemoveWritableChmodsOnlyTheTree(t *testing.T) {

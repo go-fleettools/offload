@@ -41,6 +41,19 @@ func TestBuildAllowRefusesHostileNames(t *testing.T) {
 	if !a.allow("prog") {
 		t.Error("a plain binary name was refused")
 	}
+	// An existing file that is not a program is not replaced; a program is.
+	if err := os.WriteFile(filepath.Join(dir, "notes"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "old"), []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if a.allow("notes") {
+		t.Error("allow overwrote an existing non-executable file")
+	}
+	if !a.allow("old") {
+		t.Error("an earlier executable was not replaceable")
+	}
 }
 
 // Only a fuzz result is skipped when it already exists: a build result is
