@@ -12,12 +12,17 @@ func TestAllowRefusesWindowsNamesOnWindows(t *testing.T) {
 	old := hostOS
 	hostOS = "windows"
 	t.Cleanup(func() { hostOS = old })
-	a := &artifactSink{h: &wire.Hello{Op: "build"}}
-	if a.allow("bin/NUL") {
-		t.Error("allow(bin/NUL) = true on windows")
+	// A fuzz corpus path: nothing but the Windows predicate refuses NUL.
+	a := &artifactSink{h: &wire.Hello{Op: "fuzz"}}
+	if a.allow("testdata/fuzz/FuzzX/NUL") {
+		t.Error("allow(.../NUL) = true on windows")
 	}
-	if !a.allow("prog.exe") {
-		t.Error("allow(prog.exe) = false on windows")
+	if !a.allow("testdata/fuzz/FuzzX/seed") {
+		t.Error("allow(.../seed) = false on windows")
+	}
+	hostOS = "linux"
+	if !a.allow("testdata/fuzz/FuzzX/NUL") {
+		t.Error("allow(.../NUL) = false on linux")
 	}
 }
 
