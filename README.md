@@ -39,6 +39,33 @@ Offload flags: `--host` (default `$OFFLOAD_HOST` or `fractal`), `--cores N`
 2m), `--max-load X` (default 28), `--max-output-mb N` (default 64), `--avoid 9,13`,
 `--go VERSION`, `--env NAME=VALUE`, `--pass NAME`, `--agent-binary PATH`, `-v`.
 
+## Start-up benchmark
+
+`offload startbench` measures the start-up wall time of several linux/amd64
+programs, interleaved on one exclusive core of an offload host:
+
+```sh
+offload startbench --aa old,twin --baseline old \
+    --file sample.png --stdin /dev/null --rounds 200 --warmup 5 \
+    old="./tool-old --version" new="./tool-new --version" twin="./tool-old --version"
+```
+
+Each `label="path args..."` is shipped once per distinct file (the ELF type is
+checked locally). On the host the driver pins one physical core with its SMT
+sibling left idle, sets `GOMAXPROCS=1`, checks the load, runs `--warmup`
+rounds then `--rounds` rounds in a shuffled order (the seed is printed;
+`--seed` replays it) and prints a markdown table: median, p10 and p90 in
+microseconds, delta against `--baseline` and a verdict. `--file` fixtures are
+placed in each program's working directory; `--stdin` defaults to /dev/null.
+
+An A/A control is mandatory: two labels must run the same sha256, or be
+declared with `--aa a,b`. Without one the command exits 78 before contacting
+the host. A delta no larger than the A/A spread is reported as "not
+measurable", never as a gain. `perf stat` counters (cycles:u, cycles:k,
+page-faults, instructions:u) are added when the host has a PMU; otherwise the
+report says "PMU unavailable" and keeps the wall table. Exit 79: the load at
+the end exceeded `--max-load`, the table is marked INVALID.
+
 ## How it chooses cores
 
 The agent reads `/proc/stat` twice and `/proc/loadavg`, groups logical CPUs by
@@ -52,7 +79,8 @@ and starts `go` under `taskset` on exactly those CPUs. When the host is over
 
 `go`'s own status, or: 64 usage, 71 host unreachable, 72 host over its load
 threshold or without idle cores, 73 all slots taken, 74 request refused, 75
-protocol error, 76 output or run-directory limit, 77 agent install failed.
+protocol error, 76 output or run-directory limit, 77 agent install failed;
+`startbench` adds 78 no A/A control and 79 end load over the gate.
 A `go` status outside 1..255 (the remote agent chooses it, and 0 would hide a
 failure) is reported as 75.
 

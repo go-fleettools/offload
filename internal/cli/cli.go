@@ -44,6 +44,9 @@ type Deps struct {
 	Getenv    func(string) string
 	Version   string
 	Reserve   int // agent: physical cores never taken
+	// DriverPath, when set, is the program the startbench launcher runs on the
+	// host in place of the installed agent (tests).
+	DriverPath string
 }
 
 // Options are offload's own flags, parsed from the front of the arguments.
@@ -147,6 +150,7 @@ func NewRoot(d Deps) *cobra.Command {
 		SilenceErrors:      true,
 		RunE:               func(cmd *cobra.Command, args []string) error { return runSetup(cmd, d, args) },
 	})
+	addStartbench(root, d)
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
 		Short: "Print the version",
@@ -402,11 +406,16 @@ func runOp(cmd *cobra.Command, d Deps, op string, args []string) error {
 			return fail(wire.CodeUsage, "status takes only offload's own flags")
 		}
 	}
-
 	tr, err := d.transport(o, cmd.ErrOrStderr())
 	if err != nil {
 		return err
 	}
+	return runRequest(cmd, tr, o, req)
+}
+
+// runRequest sends req to the host, installing the agent once when it is
+// missing, and turns the outcome into an error carrying the exit status.
+func runRequest(cmd *cobra.Command, tr client.Transport, o *Options, req client.Request) error {
 	ctx := cmd.Context()
 	if ctx == nil {
 		ctx = context.Background()

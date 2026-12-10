@@ -47,8 +47,10 @@ type Request struct {
 	MaxLoad   float64
 	MaxOutput int64
 	Avoid     []int
-	Binary    *Extra // exec: the test binary
-	BuildOut  string // build: where to put the binaries ("" = discard)
+	Binary    *Extra  // exec: the test binary
+	Extras    []Extra // more files shipped under .offload-bin/, no argument added
+	NoTree    bool    // ship no module tree (and need no module)
+	BuildOut  string  // build: where to put the binaries ("" = discard)
 	Stdout    io.Writer
 	Stderr    io.Writer
 	Verbose   bool
@@ -68,7 +70,7 @@ func Run(ctx context.Context, tr Transport, req Request) (*Result, error) {
 	var root, cwd string
 	var srcs []tree.Source
 	var warns []string
-	if req.Op != "status" { // status needs no tree
+	if req.Op != "status" && !req.NoTree { // status needs no tree
 		dir, err := absPath(req.Dir)
 		if err != nil {
 			return nil, err
@@ -109,6 +111,14 @@ func Run(ctx context.Context, tr Transport, req Request) (*Result, error) {
 		manifest = append(manifest, wire.Entry{Path: p, Mode: 0o755, Size: size, Hash: hash})
 		byHash[hash] = req.Binary.Abs
 		h.Args = append([]string{p}, req.Args...)
+	}
+	for _, x := range req.Extras {
+		hash, size, err := tree.HashFile(x.Abs)
+		if err != nil {
+			return nil, &Error{wire.CodeUsage, err.Error()}
+		}
+		manifest = append(manifest, wire.Entry{Path: ".offload-bin/" + x.Name, Mode: 0o755, Size: size, Hash: hash})
+		byHash[hash] = x.Abs
 	}
 	h.Manifest = manifest
 	if err := tree.ValidateManifest(manifest); err != nil {
