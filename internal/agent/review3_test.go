@@ -170,6 +170,30 @@ func TestWalkDirRefusesAListingThatNeverEnds(t *testing.T) {
 	}
 }
 
+// A read error ends the listing of that directory: what was listed counts, the
+// walk answers true and never asks again.
+func TestWalkDirStopsAtAListingReadError(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "f"), []byte("x"), time.Now())
+	old := listBatch
+	defer func() { listBatch = old }()
+	calls := 0
+	listBatch = func(f *os.File, n int) ([]os.DirEntry, error) {
+		if calls++; calls > 1 {
+			return nil, nil // a walk that reads on after the error lands here
+		}
+		ents, _ := old(f, n)
+		return ents, errors.New("EIO")
+	}
+	seen := 0
+	if !walkDir(dir, 0, func(os.FileInfo) error { seen++; return nil }) {
+		t.Error("a listing that failed after some entries was refused")
+	}
+	if calls != 1 || seen != 1 {
+		t.Errorf("calls = %d, entries seen = %d, want 1 and 1", calls, seen)
+	}
+}
+
 func TestTreeSizeBounds(t *testing.T) {
 	dir := t.TempDir()
 	for i := 0; i < 10; i++ {
