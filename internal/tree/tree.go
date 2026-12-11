@@ -215,6 +215,14 @@ func HashFile(path string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
+// beforeOpen runs between SafeCreate's last check and its open; a test swaps the
+// path there (the window a same-uid process has).
+var beforeOpen = func(string) {}
+
+// truncate empties the file SafeCreate just judged; a variable only so a test
+// can make it fail (a truncate of a writable regular file does not fail on its own).
+var truncate = func(f *os.File) error { return f.Truncate(0) }
+
 // SafeCreate creates (truncating) the regular file rel under dest, creating
 // parent directories, and refuses to pass through or replace a symlink.
 func SafeCreate(dest, rel string, mode fs.FileMode) (*os.File, error) {
@@ -241,8 +249,27 @@ func SafeCreate(dest, rel string, mode fs.FileMode) (*os.File, error) {
 	if fi, err := os.Lstat(full); err == nil && !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: %s exists and is not a regular file", ErrPath, full)
 	}
-	f, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|noFollow, mode)
+	beforeOpen(full)
+	// No O_TRUNC at the open: a file swapped in after the Lstat (a hard link to
+	// another file, say) must not lose its content before it is judged.
+	f, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE|noFollow, mode)
 	if err != nil {
+		return nil, err
+	}
+	// The judgement is made on the descriptor: a FIFO or a device swapped in
+	// after the Lstat above is refused, not written to, and neither is a file
+	// with other links (it is another path's content).
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("%w: %s is not a regular file", ErrPath, full)
+	}
+	if hardLinked(fi) {
+		f.Close()
+		return nil, fmt.Errorf("%w: %s has more than one link", ErrPath, full)
+	}
+	if err := truncate(f); err != nil {
+		f.Close()
 		return nil, err
 	}
 	return f, nil
@@ -255,6 +282,12 @@ func ExtractTar(r io.Reader, dest string, maxFiles int, maxBytes int64, allow fu
 	return ExtractTarSkip(r, dest, maxFiles, maxBytes, allow, nil)
 }
 
+// entryBound is the most headers (files, directories, skipped entries) a tar may
+// hold when it may hold maxFiles files.
+func entryBound(maxFiles int) int {
+	return 4*maxFiles + 64
+}
+
 // ExtractTarSkip is ExtractTar with a skip predicate: an entry that passed
 // every check and for which skip is true is left unwritten, not an error (its
 // body is discarded and it counts toward no limit).
@@ -262,13 +295,19 @@ func ExtractTarSkip(r io.Reader, dest string, maxFiles int, maxBytes int64, allo
 	tr := tar.NewReader(r)
 	var names []string
 	var total int64
-	for {
+	// Directory and skipped entries write nothing and count toward no other
+	// limit, so a stream of them is bounded here: each header is read in full.
+	maxEntries := entryBound(maxFiles)
+	for entries := 0; ; {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			return names, nil
 		}
 		if err != nil {
 			return names, err
+		}
+		if entries++; entries > maxEntries {
+			return names, fmt.Errorf("%w: more than %d entries in the results", ErrLimit, maxEntries)
 		}
 		if h.Typeflag == tar.TypeDir {
 			continue

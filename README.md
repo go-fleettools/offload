@@ -6,7 +6,7 @@ free. The run happens there and so does the build: nothing falls back to
 running locally.
 
 ```
-GOBIN=~/.local/bin go install github.com/go-fleettools/offload/cmd/offload@v0.2.0
+GOBIN=~/.local/bin go install github.com/go-fleettools/offload/cmd/offload@v0.2.2
 offload setup            # installs the matching agent on the host (needs ~/sdk/go<ver> there)
 offload status           # cores, load, what is running
 ```
@@ -52,7 +52,9 @@ and starts `go` under `taskset` on exactly those CPUs. When the host is over
 
 `go`'s own status, or: 64 usage, 71 host unreachable, 72 host over its load
 threshold or without idle cores, 73 all slots taken, 74 request refused, 75
-protocol error, 76 output limit, 77 agent install failed.
+protocol error, 76 output or run-directory limit, 77 agent install failed.
+A `go` status outside 1..255 (the remote agent chooses it, and 0 would hide a
+failure) is reported as 75.
 
 ## Security model
 
@@ -72,11 +74,26 @@ protocol error, 76 output limit, 77 agent install failed.
   `GOROOT`, `GOPATH`, `GOCACHE`, `GOMODCACHE`, `GOENV`, `GOFLAGS`, `GOTOOLCHAIN`,
   `GOWORK`, `GOPROXY`, `GONOPROXY`, `GOSUMDB`, `GONOSUMDB`, `GONOSUMCHECK`,
   `GOINSECURE`, `GOPRIVATE`, `GOVCS`, `GOMAXPROCS`, `GOCACHEPROG`, `GOEXE`,
-  `DATABASE_URL`, `DSN`.
+  `DATABASE_URL`, `DSN`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`,
+  `FTP_PROXY`. Proxies are refused because a proxy URL can embed credentials
+  (userinfo before the host) that would then be sent to the host, and because
+  it names the workstation's network, not the host's. Any name containing
+  `PROXY` is refused, and so is any value, under any name, that carries a URL
+  whose userinfo has a password (a colon, or its `%3A` form, between the user
+  and the `@`). A login alone is refused too, since on `https` and the like it
+  is a token; only the account schemes `ssh`, `sftp`, `git+ssh`, `ssh+git` and
+  `svn+ssh` accept one (`ssh://git@host`). This is a heuristic, not a secret
+  scanner: a scheme-relative `//login@host`, or a URL hidden in another
+  shape, is not recognised, and
+  a credential in another shape (a `MYSQL_DSN`-style `user:pass@tcp(host)`
+  value, a bare token) is not recognised, so keep secrets out of what you
+  forward. Your own proxy variables never reach `go` on the host: the agent
+  builds the run's environment from scratch. Lower-case names (`http_proxy`)
+  are refused too: only upper case, digits and underscore are NAME-shaped.
   Prefixes: `LD_`, `DYLD_`, `SSH_`, `GH_`, `GITHUB_`, `GIT_`, `AWS_`, `AZURE_`,
   `GOOGLE_`, `OFFLOAD_`, `DOCKER_`, `KUBE`. Names containing `TOKEN`, `SECRET`,
   `PASSWORD`, `PASSWD`, `CREDENTIAL`, `PRIVATE`, `KEY`, `AUTH`, `COOKIE`,
-  `SESSION` or `NETRC`. The host runs with `GOTOOLCHAIN=local`, its own
+  `SESSION`, `NETRC` or `PROXY`. The host runs with `GOTOOLCHAIN=local`, its own
   module cache, and the checksum database on.
 - Text that comes from the remote side and that the client prints itself
   (host ssh errors, install output, agent messages, new fuzz corpus names) has
@@ -85,28 +102,173 @@ protocol error, 76 output limit, 77 agent install failed.
   (U+007F) and the C1 control characters (U+0080 to U+009F). Nothing else is
   filtered: the text that followed an ESC (for example `[31m`) stays visible
   as plain characters, and bidirectional or invisible format characters pass.
-  Newline and tab stay.
+  Invalid UTF-8 bytes become U+FFFD. Newline and tab stay.
   The remote command's own stdout and stderr frames are passed through raw by
   design, like `ssh -T`: a hostile agent can therefore write any bytes to your
   terminal through them, so only use hosts you trust.
 - Each run lives in its own directory under `~/.cache/offload`, removed at the
-  end. A garbage collector, run when an agent starts, removes run directories
-  older than 24 hours and unused blobs, and caps `runs/` at 8 GiB by evicting
-  the oldest finished run directories first. A directory touched in the last
-  hour is treated as a live run and is never evicted, so the cap can be
-  exceeded while runs are live; growth inside one live run is not capped (it is
-  that command's own output).
-- `offload setup` building the agent on the host takes the agent's
-  `install.lock` (needs `flock(1)` on the host); the cache trim skips while it
-  is held, so it never cuts the module cache under an install.
+  end. A garbage collector, run when an agent starts but at most once an hour
+  (`gc.stamp`), removes run directories older than 24 hours and unused blobs,
+  and caps `runs/` at 8 GiB by evicting the oldest finished run directories
+  first. A directory a build or test left unreadable (mode 000, 100, 300) is
+  made removable by name, through its descriptor and never through a symlink,
+  before it is listed, so it cannot pin the cap.
+- With `-o dir/`, a build result is written only under a plain file name: never
+  a Go source file (`*.go`), `go.mod`, `go.sum`, `go.work`, a makefile or
+  `*.mk` (a planted `zz_init_test.go` would run in your next `go test`), and
+  on Windows never a device name, including `COM¹`..`COM³` and `LPT¹`..`LPT³`.
+- Every run holds an exclusive lock on `.run.lock` in its directory for its
+  whole life. The collector never evicts a run whose lock is held, however old
+  or quiet its directory is, so the cap can be exceeded while runs are live.
+  A free lock file younger than one minute also counts as live (a run that is
+  just starting). The mtime rule (a directory touched in the last hour is a
+  live run) is only the fallback, for a directory with no lock file (a run of
+  an older agent) or whose lock cannot be taken. A `.run.lock` that is a
+  symlink, a FIFO or any non-regular file, or a regular file with more than one
+  hard link, is not a lock either, and falls back to the mtime rule. Every
+  lock, directory and artifact the agent opens goes through one function that
+  opens without following a symlink in the last path component, without
+  blocking on a FIFO, and judges the open descriptor (kind, link count, and for
+  the locks the owner). A type-checked test (go/types: any import alias, dot
+  import or method value) scans every package of the module, for the host,
+  linux, darwin and windows, and fails on a reference to ANY function of os,
+  syscall, io/ioutil, io/fs, path/filepath, os/exec, archive/zip, archive/tar,
+  net, net/http, plugin or debug/*, on any package variable of them
+  (`http.DefaultClient`), or on any method of `os.Root`, an `fs.FS`, `net.Dialer`,
+  `net.ListenConfig`, `net.Resolver`, `http.Dir`, `http.Client`, `http.Transport`,
+  `http.Server` or `exec.Cmd`, unless it is in a table that names the package
+  directory, the symbol and the reason (a row nothing uses fails too), or is a
+  pure string/process function (`filepath.Join`, `os.Getenv`...). Methods of an
+  open `*os.File`, `FileInfo` and `DirEntry` are not flagged: they act on a
+  descriptor. It also fails on ANY USE of a type of `os`, `io/fs`, `os/exec`,
+  `path/filepath`, `io/ioutil`, `net/http` or `plugin` that is not a plain
+  descriptor or metadata type (`os.File`, `FileInfo`, `FileMode`, `DirEntry`...),
+  and of `net.Dialer`, `net.ListenConfig` or `net.Resolver`, whatever the
+  spelling (a variable, `new(T)`, a literal, an alias, an embedding, a
+  conversion, an interface such as `http.FileSystem`), so a method called
+  through an interface is caught where the value is made. It fails on an
+  import of any standard-library package that is neither tracked nor on a
+  reviewed inert list (`crypto/tls`, `text/template`, `html/template`,
+  `net/rpc`, `os/user`, `unsafe`, `C`...), and of `golang.org/x/sys` (in
+  `safeopen_*.go` too), on
+  `//go:linkname`, on any cgo, C, assembly or syso
+  file, on any Go file that no scanned platform builds (a custom build tag, an
+  other architecture, a GOOS outside the seven read), and on any type error:
+  each of host, windows, linux, darwin, freebsd, openbsd and netbsd is
+  type-checked against its own standard library. A new `go.mod` dependency
+  fails a test until it is named. This is a gate against a mistake, not a
+  proof, and these stay out of scope: a path opened through a package that is
+  on the inert list is not seen (each was reviewed to open none), nor is code of a dependency (the one dependency is named in a test
+  and its source is not read); a table row is keyed by package directory and
+  symbol, not by caller, so a second function of a directory may use a row
+  written for the first; two files, `internal/agent/safeopen_unix.go`
+  and `safeopen_windows.go` (named exactly, judged by the real file name, `//line`
+  directives ignored), are exempt from the path rows (they are the safe path,
+  reviewed by hand and by mutation tests); a package imported through a
+  `testdata`, `vendor` or dot directory is refused, as it is never scanned;
+  `time.LoadLocation` and the `syscall` DLL types count as openers, and
+  `os.Setenv` is not treated as pure; the rows for `os.Chtimes` and `os.MkdirAll` follow a link
+  (the final one, and an intermediate one) in the agent's own directories, and
+  `os.Stat` and `os.Open` of `internal/tree` act on the user's own tree. The table
+  allows stat, lstat, rename, remove, mkdir and the like, which act on a name
+  and never follow a link; it does not make them safe against a swapped parent
+  directory. Reads of `gc.stamp`, topology files and directory walks use the
+  safe function. The agent is Unix only: it does not run on Windows at all
+  (taking the run lock returns "unsupported"), the Windows build has no such
+  checks (a stub), and CI only vets it. The same applies to the install lock and the
+  cache trim: a trim skips while `install.lock` is a symlink, a FIFO, a
+  directory, hard-linked or owned by another user, or while the locks
+  directory is not safe (see below).
+- One run directory is capped too, softly: the agent checks its size every 5
+  seconds, and a run whose directory passes 4 GiB (half the `runs/` cap) is
+  stopped with exit status 76 and the message `the run directory grew past N
+  bytes; the run was stopped`. A run can overshoot the cap by what it writes
+  between two checks (about 10 seconds with the walk itself). Sizes are disk
+  blocks (directories included), a hard-linked file counts once, and a tree of
+  more than four million entries, or 128 or more nested directory levels,
+  counts as over any cap, and so does an entry the system cannot measure (a
+  path longer than it accepts). A directory removed during the walk counts
+  nothing, and a directory is opened without following a symlink in its last
+  path component and without blocking on a FIFO swapped in for it. Limit: a
+  symlink swapped in for a parent directory while the walk is under way is
+  followed (the walk is a size estimate for the cap, not a security boundary);
+  another limit: a directory whose listing fails midway (EIO) counts what was
+  listed, not the rest; another limit: a directory the walk may not
+  list (a run that chmods a subdirectory to 000), or may list but not search
+  (0400), is counted by its own blocks only, so a run can hide files from the
+  run-directory cap that way. The agent writes a line for it on its own stderr
+  on the host; the client shows the agent's stderr only when the agent fails
+  to start, so in a normal run that line stays on the host. The walk reads each
+  directory in batches, so its memory does not grow with the tree, and the sums
+  saturate rather than wrap. After an agent crash, processes the run
+  started in their own process groups may survive it.
+- Installing the agent on the host by building it (`offload setup`, and the
+  automatic install on the first command that finds no agent) takes the
+  agent's `install.lock` (needs `flock(1)` on the host; the install is refused
+  without it). It waits at most 600 seconds; if the lock is still held the
+  script prints `could not take the agent's install lock` and exits 1, never
+  installing unlocked. The cache trim skips silently while the lock is held
+  and tries again at the next collection (at most an hour later), so it never
+  cuts the module cache under an install. Uploading a binary with
+  `--agent-binary` does not use the lock. The install script creates the lock
+  directory (mode 0700) and the lock file (0600, created with `<>`, which never truncates an
+  existing file) only when they are absent, whatever the host's
+  umask, and repairs nothing: it never renames, truncates, chmods or removes an
+  existing path. It refuses (exit 1, the path named) unless the directory is a
+  real directory owned by the user that others cannot write to and that group
+  can write to only when the group is the user's own (0700, 0755, 0750, 0775,
+  0770 and setgid 02755 are accepted, and a directory with an ACL too), and the
+  lock a regular file with one hard link owned by the user (tested with POSIX
+  `find -prune -type -perm -user -group -links`); a symlink, a FIFO, a
+  directory, a hard link, another user's file or directory, a world-writable
+  directory or one writable by a foreign group is refused, and so is any of
+  `id`, `find`, `flock` or the open failing. Group write is accepted only
+  because the group is the user's own primary group (`id -g`); on a host where
+  that group has other members, those members can swap the lock, so run
+  `chmod go-w` on the directory there. The agent applies the same
+  predicate (a test compares the two on fifteen shapes, the other-owner and
+  foreign-group ones where the test may chown).
+  **Upgrading from v0.2.1**: a locks directory made by v0.2.1 under a umask of
+  022 (0755), 002 (0775), 027 or 077 is accepted as it is (each is tested). If
+  a host refuses with a writable
+  directory, run `chmod go-w` on the locks directory the message names; never
+  remove it, since another install may hold the lock in it. The lock is opened
+  read-write (`<>`), because NFSv4 refuses a lock on a read-only descriptor,
+  a host whose `flock(1)` has no `-w` (BusyBox, so Alpine) is refused by the
+  lock itself, and the message names that as one possible cause, not run
+  unlocked. A failure of the lock setup stops the script before `go install` runs.
+  The script is sent as `exec sh -c '<script>'`, so the user's login shell only
+  has to parse that one line: it is tested under dash, bash, zsh, ksh, mksh,
+  busybox sh, tcsh and fish (the `'\''` quoting reads the same in all eight;
+  CI installs them). Where `sh` is mksh, descriptor 9 is closed when another
+  program runs, so `find` and `flock` run with `9<&9`, which keeps it open for
+  that command only; `go install` runs with `9>&-`, so its children never hold
+  the lock after the script ends. The scripts contain no backslash (fish and
+  tcsh read one inside single quotes differently; a test guards it).
+  `tree.SafeCreate` opens without truncating, judges the descriptor (regular
+  file, one link) and only then truncates, so a hard link is refused untouched. A same-user process that swaps the directory or the lock between
+  the check and the open is not a boundary (it could write the module cache
+  anyway); the open is done first, the descriptor judged (`-ef /dev/fd/9`),
+  so a swapped link to an existing file is refused. A dangling symlink swapped
+  in IS followed by the open (`<>` creates), so an empty file can appear
+  wherever that link points; the script then refuses, but does not undo it.
+  The lock is opened with `<>`, not noclobber. The lock tests need Linux
+  (`/dev/fd`, `flock(1)`); they are built only on Linux (`//go:build linux`),
+  so on macOS and Windows they are not compiled, and CI installs the shells
+  and `flock` on the Linux lane only. On Linux they skip when `flock` or
+  `/dev/fd` is missing and fail under `CI`.
 
-## Behaviour notes (v0.2.0)
+## Behaviour notes (v0.2.2)
 
 `build -o FILE` refuses to overwrite an existing file that is not executable.
 `fuzz` skips corpus inputs that already exist locally and prints only the new
 ones.
 
-## Limits of v0.2.0
+## Limits of v0.2.2
+
+A development build (a version that is not a clean tag, such as `(devel)` or
+`+dirty`) refuses every command, not only the install, unless `--agent-binary`
+is given: install a tagged release instead.
 
 No `go.work`, no `replace` to a path outside the repository, no symlinks, no
 `-coverprofile` or absolute local paths in arguments, no ssh connection

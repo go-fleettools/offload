@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -35,6 +36,32 @@ func TestReadFrameRefusesBeforeAllocating(t *testing.T) {
 	_, _, err = ReadFrame(bytes.NewReader(hdr), 1<<20)
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("err = %v, want unexpected EOF", err)
+	}
+}
+
+// A header may claim up to MaxFrame while only a few bytes follow. The reader
+// must allocate what arrives, not what is claimed: 64 such frames would cost
+// 64 x MaxFrame if the buffer were sized from the header. The bound is
+// TotalAlloc, an exact count under load. Run the bomb under a memory limit as
+// well: GOMEMLIMIT=512MiB go test ./internal/wire (the Linux lane also sets
+// ulimit -v; darwin refuses setrlimit for it, so there the GC limit stands
+// alone).
+func TestReadFrameAllocatesWhatArrivesNotWhatIsClaimed(t *testing.T) {
+	hdr := []byte{byte(TBlob), 0, 0, 0, 0}
+	binary.BigEndian.PutUint32(hdr[1:], MaxFrame)
+	msg := append(append([]byte{}, hdr...), "0123456789"...)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := 0; i < 64; i++ {
+		_, _, err := ReadFrame(bytes.NewReader(msg), MaxFrame)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("err = %v, want unexpected EOF", err)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > 1<<20 {
+		t.Fatalf("64 frames claiming %d bytes each, 10 bytes behind them, allocated %d bytes (limit 1 MiB)", MaxFrame, got)
 	}
 }
 
@@ -164,11 +191,40 @@ func TestReadmeListsEveryDeniedEnv(t *testing.T) {
 	}
 }
 
+// Any name containing PROXY is refused, and any value carrying URL userinfo is
+// refused whatever the name.
+func TestCheckEnvRefusesProxyNamesAndUserinfoValues(t *testing.T) {
+	for _, n := range []string{"SOCKS_PROXY", "MY_PROXY_URL", "REQUESTS_PROXY"} {
+		if err := CheckEnv(n, "v"); err == nil {
+			t.Errorf("%s was accepted", n)
+		}
+	}
+	scheme := "https" + "://"
+	for _, v := range []string{scheme + "u:p@host/x", "a " + scheme + "u:p@h?q=1"} {
+		if err := CheckEnv("MIRROR_URL", v); err == nil {
+			t.Errorf("value %q was accepted", v)
+		}
+	}
+	// A login alone is a credential where it can be a token (https://TOKEN@host),
+	// and a password-less login is accepted only on the schemes naming an account.
+	for _, v := range []string{scheme + "tok@host", scheme + "u@h?q=1", "git://tok@host", "x HTTP://tok@host", "ssh://git:pw@host", "sftp://u:p@host"} {
+		if err := CheckEnv("MIRROR_URL", v); err == nil {
+			t.Errorf("value %q was accepted", v)
+		}
+	}
+	for _, v := range []string{scheme + "host/path@x", scheme + "host?mail=a@b", "plain@text", scheme + "host:80", "ssh://git@host", "sftp://git@host/x", "git+ssh://git@host"} {
+		if err := CheckEnv("MIRROR_URL", v); err != nil {
+			t.Errorf("value %q refused: %v", v, err)
+		}
+	}
+}
+
 // Names that carry a login, a cookie or a session never cross to the host.
 func TestCheckEnvRefusesAuthCookieSessionNames(t *testing.T) {
 	for _, n := range []string{
 		"GOAUTH", "AUTHORIZATION", "OAUTH_TOKEN_X", "MY_AUTH", "COOKIE", "SESSION_ID", "XDG_SESSION_ID",
 		"CURL_COOKIE_JAR", "NETRC", "MY_NETRC", "DATABASE_URL", "DSN", "DOCKER_HOST", "KUBECONFIG", "KUBE_CONTEXT",
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY", "http_proxy", "https_proxy", "no_proxy",
 	} {
 		if err := CheckEnv(n, "v"); err == nil {
 			t.Errorf("%s was accepted", n)

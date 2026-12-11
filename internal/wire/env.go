@@ -19,11 +19,15 @@ var deniedEnv = map[string]bool{
 	"GONOSUMCHECK": true, "GOINSECURE": true, "GOPRIVATE": true, "GOVCS": true,
 	"GOMAXPROCS": true, "GOCACHEPROG": true, "GOEXE": true,
 	"DATABASE_URL": true, "DSN": true,
+	// A proxy URL may embed credentials (userinfo before the host) and names
+	// the LOCAL network; the host has its own. Lowercase spellings never pass
+	// envName. Any name containing PROXY is refused too (deniedSubstr).
+	"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true, "FTP_PROXY": true,
 }
 
 var deniedPrefix = []string{"LD_", "DYLD_", "SSH_", "GH_", "GITHUB_", "GIT_", "AWS_", "AZURE_", "GOOGLE_", "OFFLOAD_", "DOCKER_", "KUBE"}
 
-var deniedSubstr = []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE", "KEY", "AUTH", "COOKIE", "SESSION", "NETRC"}
+var deniedSubstr = []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE", "KEY", "AUTH", "COOKIE", "SESSION", "NETRC", "PROXY"}
 
 // DeniedEnvNames returns the exact names CheckEnv refuses (the README lists them).
 func DeniedEnvNames() []string {
@@ -62,5 +66,33 @@ func CheckEnv(name, value string) error {
 	if len(value) > 4096 || strings.IndexByte(value, 0) >= 0 {
 		return fmt.Errorf("environment %s has an oversized or NUL-bearing value", name)
 	}
+	if hasUserinfo(value) {
+		return fmt.Errorf("environment %s carries a URL with embedded credentials and may not be forwarded", name)
+	}
 	return nil
+}
+
+// hasUserinfo reports whether value contains a URL whose authority carries a
+// credential, whatever the variable is called: a password (a colon in the
+// userinfo) on any scheme, or a login alone on any scheme but the account
+// schemes (ssh, sftp, git+ssh, ssh+git, svn+ssh), where the login can be a token.
+func hasUserinfo(value string) bool {
+	for rest := value; ; {
+		i := strings.Index(rest, "://")
+		if i < 0 {
+			return false
+		}
+		scheme := schemeBefore(rest[:i])
+		rest = rest[i+3:]
+		end := strings.IndexAny(rest, "/?# \t\r\n")
+		if end < 0 {
+			end = len(rest)
+		}
+		// user:password@ is a credential on any scheme. A login alone is one
+		// too wherever the login can be a token (https://TOKEN@host); only
+		// the schemes that name an account (ssh://git@host) may carry it.
+		if at := strings.LastIndex(rest[:end], "@"); at >= 0 && (hasPassword(rest[:at]) || !accountSchemes[scheme]) {
+			return true
+		}
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -132,6 +133,9 @@ func TestBuildVersionOf(t *testing.T) {
 }
 
 func TestAgentNeedsHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows: the home directory comes from USERPROFILE, not HOME, and the agent is a stub")
+	}
 	t.Setenv("HOME", "")
 	_, _, err := runT(t, Deps{}, nil, "agent")
 	if err == nil || !strings.Contains(err.Error(), "HOME") {
@@ -307,6 +311,9 @@ func TestExecWithoutBinaryMessage(t *testing.T) {
 }
 
 func TestTransportSelection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows: the missing-file error is worded by the OS (\"cannot find the file\"), the test asserts the POSIX wording")
+	}
 	var buf bytes.Buffer
 	o := &Options{Host: "boxy"}
 	for _, v := range []string{"v1.2.3", "v1.2.3-rc.1", "v0.0.0-20260101000000-abcdef123456"} {

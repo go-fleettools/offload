@@ -73,7 +73,42 @@ func (a *artifactSink) setup() error {
 	return nil
 }
 
+// windowsUnsafe reports whether a result path holds a component Windows would
+// not treat as a plain file name: a device name (CON, NUL, COM1... with or
+// without an extension), a trailing dot or space (silently dropped), or a
+// colon (an alternate data stream). It applies on windows only.
+func windowsUnsafe(rel, goos string) bool {
+	if goos != "windows" {
+		return false
+	}
+	for _, part := range strings.Split(rel, "/") {
+		if strings.TrimRight(part, ". ") != part || strings.Contains(part, ":") {
+			return true
+		}
+		base, _, _ := strings.Cut(part, ".")
+		switch up := strings.ToUpper(strings.TrimRight(base, " ")); {
+		case up == "CON", up == "PRN", up == "AUX", up == "NUL", up == "CONIN$", up == "CONOUT$":
+			return true
+		case len(up) == 4 && (strings.HasPrefix(up, "COM") || strings.HasPrefix(up, "LPT")) && up[3] >= '0' && up[3] <= '9':
+			return true
+		case len(up) == 5 && (strings.HasPrefix(up, "COM") || strings.HasPrefix(up, "LPT")) &&
+			(up[3:] == "¹" || up[3:] == "²" || up[3:] == "³"):
+			// COM¹..COM³ and LPT¹..LPT³ (superscripts, 2 bytes UTF-8) are
+			// device names too (Go's own reserved-name list has them).
+			return true
+		}
+	}
+	return false
+}
+
+// hostOS is the platform allow() judges for; a variable so a test can make
+// the Windows refusal observable on any host.
+var hostOS = runtime.GOOS
+
 func (a *artifactSink) allow(rel string) bool {
+	if windowsUnsafe(rel, hostOS) {
+		return false
+	}
 	if a.h.Op == "fuzz" {
 		if !strings.HasPrefix(rel, "testdata/fuzz/") && !strings.Contains(rel, "/testdata/fuzz/") {
 			return false
@@ -138,6 +173,9 @@ func buildResultName(name string) bool {
 	if !buildNameRE.MatchString(name) || strings.HasSuffix(name, ".") {
 		return false
 	}
+	if buildInputName(name) {
+		return false
+	}
 	stem, _, _ := strings.Cut(strings.ToUpper(name), ".")
 	switch stem {
 	case "CON", "PRN", "AUX", "NUL":
@@ -147,6 +185,20 @@ func buildResultName(name string) bool {
 		return false
 	}
 	return true
+}
+
+// buildInputName says whether a name is one the next go or make run would
+// read as input: a Go source file (a planted zz_init_test.go runs code in the
+// next `go test`), go.mod, go.sum, go.work, or a makefile. With `-o dir/` a
+// hostile agent chooses the names, so a build result may not take them; a
+// real binary is named after its package and has none of these shapes.
+func buildInputName(name string) bool {
+	l := strings.ToLower(name)
+	switch l {
+	case "go.mod", "go.sum", "go.work", "go.work.sum", "makefile", "gnumakefile":
+		return true
+	}
+	return strings.HasSuffix(l, ".go") || strings.HasSuffix(l, ".mk")
 }
 
 // replaceable says whether an existing file may be replaced by a build

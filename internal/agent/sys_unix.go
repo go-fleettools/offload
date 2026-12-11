@@ -4,6 +4,7 @@ package agent
 
 import (
 	"errors"
+	"math"
 	"os"
 	"syscall"
 )
@@ -31,4 +32,22 @@ func flockNB(f *os.File) error {
 		return errLockHeld
 	}
 	return err
+}
+
+// fileID identifies a file on this machine (device and inode).
+type fileID struct{ dev, ino uint64 }
+
+// fileUsage returns the disk space fi occupies (allocated blocks, so a sparse
+// file counts what it holds) and, for a file with several links, its identity
+// so the caller counts it once.
+func fileUsage(fi os.FileInfo) (bytes int64, id fileID, linked bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fi.Size(), fileID{}, false
+	}
+	blocks := int64(st.Blocks)
+	if blocks > math.MaxInt64/512 {
+		blocks = math.MaxInt64 / 512
+	}
+	return blocks * 512, fileID{uint64(st.Dev), uint64(st.Ino)}, st.Nlink > 1
 }

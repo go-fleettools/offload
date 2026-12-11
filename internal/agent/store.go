@@ -78,12 +78,110 @@ func (s store) touch(hash string) {
 const runKeepEvery = 30 * time.Minute
 
 // runLive is how recently a run directory must have been touched for GC to
-// treat it as a live run: two refresh periods, so one missed tick is tolerated.
+// treat it as a live run when it has no lock file: two refresh periods, so one
+// missed tick is tolerated.
 const runLive = 2 * runKeepEvery
+
+// runLockName is the file every run holds an exclusive flock on for its whole
+// life, inside its run directory. GC takes it without blocking: a held lock is
+// a live run, however old or quiet its directory looks; a free one is a run
+// that ended or crashed (the kernel drops the lock with the process).
+const runLockName = ".run.lock"
+
+// runLockGrace covers the instant between a run creating its lock file and
+// locking it, during which GC could take the lock first: a free lock file
+// younger than this is treated as live.
+const runLockGrace = time.Minute
 
 // DefaultRunMax is the byte cap on runs/ that GC enforces on finished (or
 // crashed) run directories.
 const DefaultRunMax int64 = 8 << 30
+
+// DefaultRunDirMax is the byte cap on ONE live run directory: a run that grows
+// past it is stopped (exit 76), the way --max-output-mb stops one that prints
+// too much. Half of DefaultRunMax, so one runaway run cannot by itself exceed
+// the cap that GC enforces on all of runs/. It is a soft cap: the directory is
+// polled every 5 s, so a run can overshoot it by what it writes in that time
+// (about 10 s with the walk itself).
+const DefaultRunDirMax = DefaultRunMax / 2
+
+// runHeld reports whether the run directory dir belongs to a live run. If it
+// does not, release must be called when the caller is done with the directory:
+// until then the lock is held, so a run cannot start using it meanwhile.
+//
+// The lock is the authority. The mtime rule (touched within runLive) is only
+// the fallback for a directory with no lock file, or one whose lock cannot be
+// taken: a run directory is created a moment before its lock file, and a run
+// of an agent older than v0.2.2 holds none (keepFresh still refreshes the
+// mtime for those).
+var tryFlock = flockNB
+
+// takeRunLock is lockOrRemove; tests substitute a failing one.
+var takeRunLock = lockOrRemove
+
+// blockingLock is lockBlocking; tests substitute one that creates the file and
+// fails.
+var blockingLock = lockBlocking
+
+// lockOrRemove is lockBlocking, but a failure leaves no lock file behind.
+// Taking the lock created the file; left unlocked it would make runHeld judge
+// the run by the lock (free, older than the grace) and evict a live run. With
+// the file gone the mtime fallback really applies.
+func lockOrRemove(path string, limit time.Duration) (*lock, error) {
+	k, err := blockingLock(path, limit)
+	if err != nil {
+		k.release()
+		_ = os.Remove(path)
+	}
+	return k, err
+}
+
+// openLock is openLockFile; tests substitute one that fails after returning a
+// usable file.
+var openLock = openLockFile
+
+// openRegularLock opens a lock file without following a symlink or blocking
+// on a FIFO, and returns nil unless it is a regular file: a planted FIFO or
+// device is not a lock.
+func openRegularLock(path string) *os.File {
+	f, err := openLock(path)
+	if err != nil {
+		return nil
+	}
+	// The regular-file and single-link judgements are made once, on the
+	// descriptor, by safeOpen (wantSole).
+	return f
+}
+
+func runHeld(dir string, mod, now time.Time) (held bool, release func()) {
+	nop := func() {}
+	f := openRegularLock(filepath.Join(dir, runLockName))
+	if f == nil {
+		return now.Sub(mod) <= runLive, nop
+	}
+	if err := tryFlock(f); err != nil {
+		f.Close()
+		if errors.Is(err, errLockHeld) {
+			return true, nop
+		}
+		return now.Sub(mod) <= runLive, nop
+	}
+	if fi, err := f.Stat(); err != nil || now.Sub(fi.ModTime()) <= runLockGrace {
+		f.Close()
+		return true, nop
+	}
+	return false, func() { f.Close() }
+}
+
+// lockRun takes the lock of a run directory just created; a GC probing the
+// directory at that instant holds it only briefly, so it retries.
+func lockRun(dir string) *lock {
+	k, err := takeRunLock(filepath.Join(dir, runLockName), 5*time.Second)
+	if err != nil {
+		return nil // no flock here (or an unreadable file): the mtime fallback applies
+	}
+	return k
+}
 
 // keepFresh refreshes dir's mtime every period until the returned stop is called.
 func keepFresh(dir string, period time.Duration) (stop func()) {
@@ -112,7 +210,7 @@ func keepFresh(dir string, period time.Duration) (stop func()) {
 func (s store) materialize(m []wire.Entry, dest string) error {
 	now := time.Now()
 	for _, e := range m {
-		src, err := os.Open(s.path(e.Hash))
+		src, err := openRead(s.path(e.Hash))
 		if err != nil {
 			return fmt.Errorf("object for %s: %w", e.Path, err)
 		}
@@ -179,7 +277,7 @@ func GC(base string, now time.Time, p GCPolicy) error {
 		}
 	}
 	runs := filepath.Join(base, "runs")
-	ents, err := os.ReadDir(runs)
+	ents, err := safeReadDir(runs)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		note(err)
 	}
@@ -196,35 +294,45 @@ func GC(base string, now time.Time, p GCPolicy) error {
 		}
 		path := filepath.Join(runs, e.Name())
 		if now.Sub(fi.ModTime()) > p.RunAge {
-			note(removeWritable(path))
-		} else if p.RunMax > 0 {
+			// A live run is never removed, however old its directory: its
+			// lock is the proof, not the mtime.
+			if held, release := runHeld(path, fi.ModTime(), now); !held {
+				note(removeTree(path))
+				release()
+				continue
+			}
+		}
+		if p.RunMax > 0 {
 			size, _ := treeSize(path)
 			kept = append(kept, runDir{path, fi.ModTime(), size})
 		}
 	}
 	// Bound the SIZE of runs/, not only its age: a crash or a build that fills
 	// the disk within RunAge would otherwise be kept for a day. Oldest first; a
-	// directory touched within runLive may belong to a live run (keepFresh
-	// refreshes it every runKeepEvery) and is never evicted, so the cap can be
-	// exceeded while runs are live, never at the cost of one of them.
-	var runTotal int64
+	// directory whose run holds its lock (see runHeld) is skipped and never
+	// evicted, so the cap can be exceeded while runs are live, never at the
+	// cost of one of them.
+	var runTotal sizeSum
 	for _, r := range kept {
-		runTotal += r.size
+		runTotal.add(r.size)
 	}
-	if runTotal > p.RunMax {
-		sort.Slice(kept, func(i, j int) bool { return kept[i].mod.Before(kept[j].mod) })
+	if runTotal.over(p.RunMax) {
+		sort.Slice(kept, func(i, j int) bool { return evictsBefore(kept[i].size, kept[i].mod, kept[j].size, kept[j].mod) })
 		for _, r := range kept {
-			if runTotal <= p.RunMax {
+			if !runTotal.over(p.RunMax) {
 				break
 			}
-			if now.Sub(r.mod) <= runLive {
-				break // the rest are newer still
+			held, release := runHeld(r.path, r.mod, now)
+			if held {
+				continue
 			}
-			if err := removeWritable(r.path); err != nil {
+			err := removeTree(r.path)
+			release()
+			if err != nil {
 				note(err)
 				continue
 			}
-			runTotal -= r.size
+			runTotal.sub(r.size)
 		}
 	}
 	type obj struct {
@@ -233,9 +341,9 @@ func GC(base string, now time.Time, p GCPolicy) error {
 		size int64
 	}
 	var objs []obj
-	var total int64
+	var total sizeSum
 	root := filepath.Join(base, "objects")
-	note(filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	note(safeWalk(root, func(path string, d fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
@@ -252,19 +360,19 @@ func GC(base string, now time.Time, p GCPolicy) error {
 				note(os.Remove(path))
 			} else {
 				objs = append(objs, obj{path, fi.ModTime(), fi.Size()})
-				total += fi.Size()
+				total.add(fi.Size())
 			}
 		}
 		return nil
 	}))
-	if total > p.ObjectMax {
-		sort.Slice(objs, func(i, j int) bool { return objs[i].mod.Before(objs[j].mod) })
+	if total.over(p.ObjectMax) {
+		sort.Slice(objs, func(i, j int) bool { return evictsBefore(objs[i].size, objs[i].mod, objs[j].size, objs[j].mod) })
 		for _, o := range objs {
-			if total <= p.ObjectMax {
+			if !total.over(p.ObjectMax) {
 				break
 			}
 			if os.Remove(o.path) == nil {
-				total -= o.size
+				total.sub(o.size)
 			}
 		}
 	}
