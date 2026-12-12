@@ -348,7 +348,7 @@ func writeLauncher(prog string) (string, func(), error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", nil, err
 	}
-	f, err := os.CreateTemp(dir, "startbench-*.sh")
+	f, err := launcherTemp(dir, "startbench-*.sh")
 	if err != nil {
 		return "", nil, err
 	}
@@ -367,6 +367,10 @@ func writeLauncher(prog string) (string, func(), error) {
 	}
 	return name, func() { os.Remove(name) }, nil
 }
+
+// launcherTemp is a variable so that a test can make the creation fail
+// whoever runs it (a read-only directory does not stop root).
+var launcherTemp = os.CreateTemp
 
 // launcherOut is a variable so that a test can make the write fail.
 var launcherOut = func(f *os.File) io.Writer { return f }

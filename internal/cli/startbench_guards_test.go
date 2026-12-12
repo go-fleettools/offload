@@ -184,6 +184,17 @@ func TestWriteLauncherFailures(t *testing.T) {
 			t.Fatal("no temporary file in a read-only directory")
 		}
 	})
+	t.Run("temp file cannot be created", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("XDG_CACHE_HOME", t.TempDir())
+		boom := errors.New("no inode")
+		old := launcherTemp
+		launcherTemp = func(string, string) (*os.File, error) { return nil, boom }
+		defer func() { launcherTemp = old }()
+		if name, rm, err := launcherSafe("/x"); !errors.Is(err, boom) || name != "" || rm != nil {
+			t.Fatalf("%q %v", name, err)
+		}
+	})
 	t.Run("launcher is runnable", func(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
 		t.Setenv("XDG_CACHE_HOME", t.TempDir())
