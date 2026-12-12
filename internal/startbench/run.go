@@ -333,10 +333,7 @@ func (c *Config) perfOnce(perf string, s Spec) (map[string]float64, error) {
 		if runErr != nil && errors.Is(err, ErrPMU) {
 			return nil, said(fmt.Errorf("%w: perf stat failed: %v", ErrPMU, runErr))
 		}
-		if errors.Is(err, ErrPMU) {
-			return nil, said(err)
-		}
-		return nil, err
+		return nil, said(err)
 	}
 	return got, nil
 }
