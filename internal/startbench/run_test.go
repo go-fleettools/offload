@@ -72,7 +72,7 @@ func TestRunReport(t *testing.T) {
 	r.cfg.Perf = r.script("perf-ok", `while [ "$1" != -o ]; do shift; done
 printf '1000,,cycles:u,1,100.00,,\n2000,,cycles:k,1,100.00,,\n7,,page-faults,1,100.00,,\n900,,instructions:u,1,100.00,,\n' > "$2"
 `)
-	if code := Run(r.cfg); code != 0 {
+	if code := runSafe(t, r.cfg); code != 0 {
 		t.Fatalf("exit %d: %s", code, r.err.String())
 	}
 	out := r.out.String()
@@ -103,11 +103,11 @@ func TestRunBaseline(t *testing.T) {
 	a := r.script("a", "exit 0\n")
 	r.specs("x", a, "y", a)
 	r.cfg.Baseline = "y"
-	if code := Run(r.cfg); code != 0 || !strings.Contains(r.out.String(), "Δ vs y") {
+	if code := runSafe(t, r.cfg); code != 0 || !strings.Contains(r.out.String(), "Δ vs y") {
 		t.Fatalf("%d %s", code, r.out.String())
 	}
 	r.cfg.Baseline = "nope"
-	if code := Run(r.cfg); code != ExitUsage {
+	if code := runSafe(t, r.cfg); code != ExitUsage {
 		t.Fatalf("unknown baseline: %d", code)
 	}
 }
@@ -115,7 +115,7 @@ func TestRunBaseline(t *testing.T) {
 func TestRunNoAARefuses(t *testing.T) {
 	r := newRig(t)
 	r.specs("a", r.script("a", "exit 0\n"), "b", r.script("b", "exit 1\n"))
-	if code := Run(r.cfg); code != ExitNoAA {
+	if code := runSafe(t, r.cfg); code != ExitNoAA {
 		t.Fatalf("exit %d", code)
 	}
 	if r.out.Len() != 0 || len(r.pins) != 0 {
@@ -125,11 +125,11 @@ func TestRunNoAARefuses(t *testing.T) {
 		t.Fatal(r.err.String())
 	}
 	r.cfg.Declared = []Pair{{"a", "b"}}
-	if code := Run(r.cfg); code != 0 {
+	if code := runSafe(t, r.cfg); code != 0 {
 		t.Fatalf("declared pair: exit %d: %s", code, r.err.String())
 	}
 	r.cfg.Declared = []Pair{{"a", "zz"}}
-	if code := Run(r.cfg); code != ExitUsage {
+	if code := runSafe(t, r.cfg); code != ExitUsage {
 		t.Fatalf("unknown label in --aa: exit %d", code)
 	}
 }
@@ -146,7 +146,7 @@ func TestRunUsage(t *testing.T) {
 	} {
 		r.cfg.Rounds, r.cfg.Warmup = 4, 1
 		mod()
-		if code := Run(r.cfg); code != ExitUsage {
+		if code := runSafe(t, r.cfg); code != ExitUsage {
 			t.Errorf("%s: exit %d", name, code)
 		}
 	}
@@ -157,19 +157,19 @@ func TestRunStartLoad(t *testing.T) {
 	a := r.script("a", "exit 0\n")
 	r.specs("a", a, "b", a)
 	r.write("loadavg", "8.01 1 1 1/1 1\n")
-	if code := Run(r.cfg); code != ExitOverloaded || r.out.Len() != 0 || len(r.pins) != 0 {
+	if code := runSafe(t, r.cfg); code != ExitOverloaded || r.out.Len() != 0 || len(r.pins) != 0 {
 		t.Fatalf("over the gate: exit %d, out %q", code, r.out.String())
 	}
 	r.write("loadavg", "8.00 1 1 1/1 1\n") // exactly at the gate is allowed
-	if code := Run(r.cfg); code != 0 {
+	if code := runSafe(t, r.cfg); code != 0 {
 		t.Fatalf("at the gate: exit %d: %s", code, r.err.String())
 	}
 	r.write("loadavg", "garbage\n")
-	if code := Run(r.cfg); code != ExitOverloaded {
+	if code := runSafe(t, r.cfg); code != ExitOverloaded {
 		t.Fatalf("unreadable load: exit %d", code)
 	}
 	r.cfg.LoadAvg = r.path("no-such-file")
-	if code := Run(r.cfg); code != ExitOverloaded {
+	if code := runSafe(t, r.cfg); code != ExitOverloaded {
 		t.Fatalf("missing load file: exit %d", code)
 	}
 }
@@ -179,7 +179,7 @@ func TestRunEndLoadRefuses(t *testing.T) {
 	// the commands themselves raise the load while they run
 	a := r.script("a", "echo '99.0 1 1 1/1 1' > "+r.path("loadavg")+"\n")
 	r.specs("a", a, "b", a)
-	code := Run(r.cfg)
+	code := runSafe(t, r.cfg)
 	if code != ExitLoadEnd {
 		t.Fatalf("exit %d", code)
 	}
@@ -196,7 +196,7 @@ func TestRunEndLoadUnreadable(t *testing.T) {
 	r := newRig(t)
 	a := r.script("a", "rm -f "+r.path("loadavg")+"\n")
 	r.specs("a", a, "b", a)
-	if code := Run(r.cfg); code != ExitOverloaded {
+	if code := runSafe(t, r.cfg); code != ExitOverloaded {
 		t.Fatalf("exit %d", code)
 	}
 }
@@ -212,7 +212,7 @@ func TestRunPMUUnavailable(t *testing.T) {
 	} {
 		r.out.Reset()
 		r.cfg.Perf = perf
-		if code := Run(r.cfg); code != 0 {
+		if code := runSafe(t, r.cfg); code != 0 {
 			t.Fatalf("%s: exit %d", name, code)
 		}
 		out := r.out.String()
@@ -224,7 +224,7 @@ func TestRunPMUUnavailable(t *testing.T) {
 	r.out.Reset()
 	r.cfg.Perf = ""
 	t.Setenv("PATH", r.path("empty-dir"))
-	if code := Run(r.cfg); code != 0 || !strings.Contains(r.out.String(), "PMU unavailable (perf is not installed)") {
+	if code := runSafe(t, r.cfg); code != 0 || !strings.Contains(r.out.String(), "PMU unavailable (perf is not installed)") {
 		t.Fatalf("no perf: %d\n%s", code, r.out.String())
 	}
 }
@@ -233,7 +233,7 @@ func TestRunNonzeroAndStartFailure(t *testing.T) {
 	r := newRig(t)
 	bad := r.script("bad", "exit 3\n")
 	r.specs("bad", bad, "bad2", bad)
-	if code := Run(r.cfg); code != 0 {
+	if code := runSafe(t, r.cfg); code != 0 {
 		t.Fatalf("exit %d: %s", code, r.err.String())
 	}
 	if out := r.out.String(); !strings.Contains(out, "Non-zero exits (still timed): bad x5 bad2 x5") {
@@ -245,7 +245,7 @@ func TestRunNonzeroAndStartFailure(t *testing.T) {
 	}
 	r.specs("a", r.path("plain"), "b", r.path("plain"))
 	r.out.Reset()
-	if code := Run(r.cfg); code != 1 || r.out.Len() != 0 {
+	if code := runSafe(t, r.cfg); code != 1 || r.out.Len() != 0 {
 		t.Fatalf("a command that cannot start: exit %d, out %q", code, r.out.String())
 	}
 }
@@ -257,7 +257,7 @@ func TestRunStdinAndFixtures(t *testing.T) {
 	r.write("fixture", "fx")
 	r.specs("a", a, "b", a)
 	r.cfg.Stdin = in
-	if code := Run(r.cfg); code != 0 {
+	if code := runSafe(t, r.cfg); code != 0 {
 		t.Fatalf("exit %d: %s", code, r.err.String())
 	}
 	for f, want := range map[string]string{"got-stdin": "payload", "got-fixture": "fx"} {
@@ -266,7 +266,7 @@ func TestRunStdinAndFixtures(t *testing.T) {
 		}
 	}
 	r.cfg.Stdin = r.path("missing")
-	if code := Run(r.cfg); code != 1 {
+	if code := runSafe(t, r.cfg); code != 1 {
 		t.Fatalf("missing stdin file: exit %d", code)
 	}
 }
@@ -294,7 +294,7 @@ func TestRunPinReports(t *testing.T) {
 		}
 		a := r.script("a", "exit 0\n")
 		r.specs("a", a, "b", a)
-		if code := Run(r.cfg); code != 0 {
+		if code := runSafe(t, r.cfg); code != 0 {
 			t.Fatalf("%s: exit %d", name, code)
 		}
 		want := c.want
