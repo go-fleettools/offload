@@ -129,15 +129,38 @@ func TestFindPairs(t *testing.T) {
 }
 
 func TestFloorAndVerdict(t *testing.T) {
-	m := map[string]time.Duration{"a": ms(10), "b": ms(12), "c": ms(10), "d": ms(9)}
-	if f := Floor(m, []Pair{{"a", "b"}, {"c", "d"}}); f != ms(2) {
+	m := map[string][]time.Duration{
+		"a": {ms(10), ms(10), ms(10)}, "b": {ms(12), ms(12), ms(12)},
+		"c": {ms(10), ms(10), ms(10)}, "d": {ms(9), ms(9), ms(9)},
+	}
+	// Constant samples: the null is zero, so the floor is the observed gap.
+	if f := Floor(m, []Pair{{"a", "b"}, {"c", "d"}}, 1); f != ms(2) {
 		t.Fatalf("floor %v", f)
 	}
-	if f := Floor(m, []Pair{{"b", "a"}}); f != ms(2) {
+	if f := Floor(m, []Pair{{"b", "a"}}, 1); f != ms(2) {
 		t.Fatalf("floor is not an absolute value: %v", f)
 	}
-	if f := Floor(m, nil); f != 0 {
+	if f := Floor(m, nil, 1); f != 0 {
 		t.Fatalf("floor %v", f)
+	}
+	if f := Floor(m, []Pair{{"a", "nope"}}, 1); f != 0 {
+		t.Fatalf("a pair without samples gave floor %v", f)
+	}
+	// Identical twins with spread: the floor is the null's 95th percentile,
+	// above zero, and the same seed replays it.
+	sp := map[string][]time.Duration{
+		"a": {ms(8), ms(9), ms(10), ms(11), ms(12), ms(10), ms(9), ms(13)},
+		"b": {ms(8), ms(9), ms(10), ms(11), ms(12), ms(10), ms(9), ms(13)},
+	}
+	f1 := Floor(sp, []Pair{{"a", "b"}}, 7)
+	if f1 <= 0 {
+		t.Fatalf("identical twins with spread gave floor %v", f1)
+	}
+	if f2 := Floor(sp, []Pair{{"a", "b"}}, 7); f2 != f1 {
+		t.Fatalf("same seed, floors %v and %v", f1, f2)
+	}
+	if !strings.Contains(FloorMethod, "bootstrap") {
+		t.Fatalf("method %q", FloorMethod)
 	}
 	for _, c := range []struct {
 		delta, floor time.Duration
@@ -164,6 +187,27 @@ func TestParsePerf(t *testing.T) {
 	hybrid := strings.Replace(ok, ",,cycles:u,", ",,cpu_core/cycles:u/,", 1)
 	if got, err = ParsePerf(strings.NewReader(hybrid)); err != nil || got["cycles:u"] != 1000 {
 		t.Fatalf("hybrid: %v %v", got, err)
+	}
+	// A captured hybrid `perf stat -x,` output: the core PMU counts, the atom
+	// PMU of the same event says <not counted>; the counted line must survive,
+	// whichever line comes last.
+	core := "# started on Mon Dec 12 2026\n\n" +
+		"1000,,cpu_core/cycles:u/,5000,100.00,,\n<not counted>,,cpu_atom/cycles:u/,0,0.00,,\n" +
+		"2000,,cpu_core/cycles:k/,5000,100.00,,\n<not counted>,,cpu_atom/cycles:k/,0,0.00,,\n" +
+		"7,,page-faults,5000,100.00,,\n" +
+		"900,,cpu_core/instructions:u/,5000,100.00,1.10,insn per cycle\n<not counted>,,cpu_atom/instructions:u/,0,0.00,,\n"
+	if got, err = ParsePerf(strings.NewReader(core)); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("hybrid, core counted: %v %v", got, err)
+	}
+	// The run migrated: both PMUs counted, the counters are summed.
+	both := core + "300,,cpu_atom/cycles:u/,100,50.00,,\n"
+	if got, err = ParsePerf(strings.NewReader(both)); err != nil || got["cycles:u"] != 1300 || got["cycles:k"] != 2000 {
+		t.Fatalf("hybrid, both counted: %v %v", got, err)
+	}
+	// Neither PMU counted an event: unavailable, never a zero.
+	none := strings.Replace(core, "1000,,cpu_core/cycles:u/", "<not counted>,,cpu_core/cycles:u/", 1)
+	if got, err = ParsePerf(strings.NewReader(none)); !errors.Is(err, ErrPMU) || got != nil {
+		t.Fatalf("hybrid, nothing counted: %v %v", got, err)
 	}
 	for name, bad := range map[string]string{
 		"not supported": strings.Replace(ok, "1000,,cycles:u", "<not supported>,,cycles:u", 1),
@@ -284,7 +328,11 @@ func TestRender(t *testing.T) {
 			{"fast", 50 * time.Microsecond, 1, 2},
 			{"same", 102 * time.Microsecond, 1, 2},
 		},
-		Nonzero: map[string]int{"slow": 2, "a": 1},
+		Samples: map[string][]time.Duration{
+			"a":  slices.Repeat([]time.Duration{100 * time.Microsecond}, 50),
+			"a2": slices.Repeat([]time.Duration{104 * time.Microsecond}, 50),
+		},
+		Nonzero: map[string]int{"slow": 2},
 		PMUErr:  errors.New("PMU unavailable: perf is not installed"),
 	}
 	out := r.Render()
@@ -294,17 +342,32 @@ func TestRender(t *testing.T) {
 		"| label | median µs | p10 | p90 | Δ vs a | verdict |",
 		"| a | 100.0 | 90.0 | 120.0 | - | baseline |",
 		"| a2 | 104.0 | 91.0 | 121.0 | +4.0 (+4.0%) | not measurable |",
-		"| slow | 150.0 | 0.0 | 0.0 | +50.0 (+50.0%) | slower |",
+		"| slow | 150.0 | 0.0 | 0.0 | +50.0 (+50.0%) | no verdict: 2 runs exited non-zero |",
 		"| fast | 50.0 | 0.0 | 0.0 | -50.0 (-50.0%) | faster |",
 		"| same | 102.0 | 0.0 | 0.0 | +2.0 (+2.0%) | not measurable |",
-		"A/A floor: 4.0 µs", "a/a2 4.0",
-		"Non-zero exits (still timed): a x1 slow x2",
+		"A/A floor: " + FloorMethod, "A/A floor: 4.0 µs", "a/a2 4.0",
+		"Non-zero exits (no verdict for these labels): slow x2",
 		"PMU unavailable (perf is not installed)",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
+	// The same table without the failure: slow gets its verdict.
+	r.Nonzero = nil
+	if out := r.Render(); !strings.Contains(out, "| slow | 150.0 | 0.0 | 0.0 | +50.0 (+50.0%) | slower |") {
+		t.Errorf("slower missing:\n%s", out)
+	}
+	// A failed baseline, or a failed twin, voids every verdict.
+	r.Nonzero = map[string]int{"a": 1}
+	if out := r.Render(); !strings.Contains(out, "| fast | 50.0 | 0.0 | 0.0 | -50.0 (-50.0%) | no verdict: the baseline failed |") {
+		t.Errorf("baseline failure:\n%s", out)
+	}
+	r.Nonzero = map[string]int{"a2": 1}
+	if out := r.Render(); !strings.Contains(out, "| fast | 50.0 | 0.0 | 0.0 | -50.0 (-50.0%) | no verdict: an A/A twin failed (a2) |") {
+		t.Errorf("twin failure:\n%s", out)
+	}
+	r.Nonzero = map[string]int{"slow": 2}
 	if strings.Contains(out, "cycles:u") {
 		t.Error("a PMU table was printed without a PMU")
 	}

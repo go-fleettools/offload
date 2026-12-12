@@ -78,7 +78,7 @@ printf '1000,,cycles:u,1,100.00,,\n2000,,cycles:k,1,100.00,,\n7,,page-faults,1,1
 	out := r.out.String()
 	for _, want := range []string{
 		"host: fakehost", "cpu: Test CPU", "kernel: 6.8.0-test", "load: 0.50 at start, 0.50 at end (gate 8.00)",
-		"seed 5", "rounds: 4 (+1 warm-up)", "pin: cpu 2, SMT sibling [3] owned and idle", "A/A pairs: a/a2",
+		"seed 5", "rounds: 4 (+1 warm-up)", "pin: driver thread pinned to cpu 2; SMT sibling [3] is in the lease, neither pinned nor checked idle by this run", "A/A pairs: a/a2",
 		"| a | ", "| b | ", "| a2 | ", "baseline", "A/A floor:",
 		"| a | 1000 | 2000 | 7 | 900 |", "| b | 1000 | 2000 | 7 | 900 |",
 	} {
@@ -196,8 +196,11 @@ func TestRunEndLoadUnreadable(t *testing.T) {
 	r := newRig(t)
 	a := r.script("a", "rm -f "+r.path("loadavg")+"\n")
 	r.specs("a", a, "b", a)
-	if code := runSafe(t, r.cfg); code != ExitOverloaded {
-		t.Fatalf("exit %d", code)
+	if code := runSafe(t, r.cfg); code != ExitLoadEnd {
+		t.Fatalf("exit %d, want %d (the start gate's %d is another failure)", code, ExitLoadEnd, ExitOverloaded)
+	}
+	if !strings.Contains(r.err.String(), "cannot be read at the end") {
+		t.Fatalf("stderr: %s", r.err.String())
 	}
 }
 
@@ -220,6 +223,16 @@ func TestRunPMUUnavailable(t *testing.T) {
 			t.Errorf("%s:\n%s", name, out)
 		}
 	}
+	// perf's own complaint is kept (bounded to its tail) and printed.
+	r.out.Reset()
+	r.cfg.Perf = r.script("perf4", "echo 'Error: unknown event cycles:u' >&2\nhead=0\nwhile [ $head -lt 400 ]; do echo 'noise noise noise noise' >&2; head=$((head+1)); done\necho 'LAST WORDS' >&2\nexit 1\n")
+	if code := runSafe(t, r.cfg); code != 0 {
+		t.Fatalf("perf stderr: exit %d", code)
+	}
+	if out := r.out.String(); !strings.Contains(out, "perf said: ") || !strings.Contains(out, "LAST WORDS") ||
+		strings.Contains(out, "unknown event") || len(out) > 4000 {
+		t.Errorf("perf stderr tail:\n%s", out)
+	}
 	// perf absent from PATH
 	r.out.Reset()
 	r.cfg.Perf = ""
@@ -236,8 +249,13 @@ func TestRunNonzeroAndStartFailure(t *testing.T) {
 	if code := runSafe(t, r.cfg); code != 0 {
 		t.Fatalf("exit %d: %s", code, r.err.String())
 	}
-	if out := r.out.String(); !strings.Contains(out, "Non-zero exits (still timed): bad x5 bad2 x5") {
+	out := r.out.String()
+	if !strings.Contains(out, "Non-zero exits (no verdict for these labels): bad x5 bad2 x5") {
 		t.Fatalf("5 runs each (4 + 1 warm-up):\n%s", out)
+	}
+	if !strings.Contains(out, "| no verdict: 5 runs exited non-zero |") ||
+		strings.Contains(out, "| not measurable |") || strings.Contains(out, "| slower |") || strings.Contains(out, "| faster |") {
+		t.Fatalf("a failing label got a verdict:\n%s", out)
 	}
 	r.write("plain", "not executable") // 0755 from write; make it unrunnable
 	if err := os.Chmod(r.path("plain"), 0o644); err != nil {

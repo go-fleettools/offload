@@ -166,14 +166,16 @@ func Run(cfg Config) int {
 		return fail(1, "%v", err)
 	}
 	rep.Nonzero = nonzero
+	rep.Samples = map[string][]time.Duration{}
 	for i, l := range labels {
 		rep.Stats = append(rep.Stats, Summarize(l, times[i]))
+		rep.Samples[l] = times[i]
 	}
 	rep.PMU, rep.PMUErr = cfg.pmu()
 
 	load1, err := readLoad(cfg.LoadAvg)
 	if err != nil {
-		return fail(ExitOverloaded, "the host's load cannot be read at the end: %v", err)
+		return fail(ExitLoadEnd, "the host's load cannot be read at the end, so the run cannot be shown valid: %v", err)
 	}
 	rep.Load1 = load1
 	io.WriteString(cfg.Out, rep.Render())
@@ -208,7 +210,7 @@ func (c *Config) pin() string {
 	case !owned:
 		return fmt.Sprintf("cpu %d, SMT sibling %v NOT owned by this run: noisy", cpu, others)
 	}
-	return fmt.Sprintf("cpu %d, SMT sibling %v owned and idle", cpu, others)
+	return fmt.Sprintf("driver thread pinned to cpu %d; SMT sibling %v is in the lease, neither pinned nor checked idle by this run", cpu, others)
 }
 
 func (c *Config) command(s Spec) (*exec.Cmd, func(), error) {
@@ -311,19 +313,47 @@ func (c *Config) perfOnce(perf string, s Spec) (map[string]float64, error) {
 		return nil, err
 	}
 	defer done()
+	var tail tailBuf
+	cmd.Stderr = &tail
 	// perf's exit status is the command's; only its counters matter here.
 	runErr := cmd.Run()
+	said := func(err error) error {
+		if s := tail.String(); s != "" {
+			return fmt.Errorf("%w; perf said: %s", err, s)
+		}
+		return err
+	}
 	r, err := os.Open(name)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrPMU, err)
+		return nil, said(fmt.Errorf("%w: %v", ErrPMU, err))
 	}
 	defer r.Close()
 	got, err := ParsePerf(r)
 	if err != nil {
 		if runErr != nil && errors.Is(err, ErrPMU) {
-			return nil, fmt.Errorf("%w: perf stat failed: %v", ErrPMU, runErr)
+			return nil, said(fmt.Errorf("%w: perf stat failed: %v", ErrPMU, runErr))
+		}
+		if errors.Is(err, ErrPMU) {
+			return nil, said(err)
 		}
 		return nil, err
 	}
 	return got, nil
 }
+
+// tailMax bounds what is kept of perf's standard error.
+const tailMax = 512
+
+// tailBuf keeps the last tailMax bytes written to it.
+type tailBuf struct{ b []byte }
+
+func (t *tailBuf) Write(p []byte) (int, error) {
+	t.b = append(t.b, p...)
+	if len(t.b) > tailMax {
+		t.b = append([]byte(nil), t.b[len(t.b)-tailMax:]...)
+	}
+	return len(p), nil
+}
+
+// String is the tail on one line.
+func (t *tailBuf) String() string { return strings.Join(strings.Fields(string(t.b)), " ") }

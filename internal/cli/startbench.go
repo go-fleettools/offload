@@ -30,20 +30,24 @@ host, interleaved, with an A/A control.
   offload startbench [flags] label=program [args...] label=program [args...] ...
 
 Every program (and --file fixture) is shipped; no module is needed. The
-commands run with GOMAXPROCS=1, pinned to one CPU of the lease whose SMT
-sibling is idle, with the working directory holding the --file fixtures.
+commands run with GOMAXPROCS=1; the driver thread is pinned to one CPU of the
+lease (its SMT sibling is in the lease too, but is neither pinned nor checked
+idle), with the working directory holding the --file fixtures.
 Warm-up rounds are dropped; every other round runs the labels in a fresh
 shuffled order (the seed is printed; --seed replays it). Per label: median,
 p10 and p90 in microseconds, then the difference from --baseline.
 
 An A/A control is mandatory: two labels running the same binary (same sha256),
-or a declared pair (--aa a,b) such as the same sources rebuilt. A difference not
-above the largest A/A gap is "not measurable", never a gain. perf stat
+or a declared pair (--aa a,b) such as the same sources rebuilt. The floor is
+the 95th percentile of the median difference of 1000 seeded bootstrap draws
+from the pair's pooled rounds, never below the twins' observed gap; a
+difference not above it is "not measurable", never a gain. A label whose
+commands exit non-zero gets no verdict. perf stat
 (cycles:u, cycles:k, page-faults, instructions:u) follows when the host has a
 PMU, "PMU unavailable" otherwise.
 
 Exit status: 78 no A/A pair (nothing measured), 72 host over --max-load at the
-start, 79 over it at the end (the run is invalid), 64 usage, plus offload's
+start, 79 over it at the end or unreadable then (the run is invalid), 64 usage, plus offload's
 usual 71..77.`
 
 func addStartbench(root *cobra.Command, d Deps) {

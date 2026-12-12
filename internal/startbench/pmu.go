@@ -21,8 +21,14 @@ var ErrPMU = errors.New("PMU unavailable")
 // ("value,unit,event,runtime,percent,..."). Every event of PerfEvents must be
 // there with a number; a missing event or a "<not supported>" / "<not
 // counted>" value is ErrPMU, so a counter that did not count is never a zero.
+//
+// A hybrid CPU prints one line per core type ("cpu_core/cycles:u/",
+// "cpu_atom/cycles:u/"); the core type the run was not on says "<not counted>".
+// The lines of one event are summed, and an event with at least one counted
+// line is counted; only an event with no counted line at all is ErrPMU.
 func ParsePerf(r io.Reader) (map[string]float64, error) {
 	got := map[string]float64{}
+	why := map[string]error{} // an event no line of which counted
 	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -39,15 +45,19 @@ func ParsePerf(r io.Reader) (map[string]float64, error) {
 		}
 		v, err := strconv.ParseFloat(strings.TrimSpace(f[0]), 64)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s is %q", ErrPMU, ev, f[0])
+			why[ev] = fmt.Errorf("%w: %s is %q", ErrPMU, ev, f[0])
+			continue
 		}
-		got[ev] = v
+		got[ev] += v
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
 	}
 	for _, ev := range PerfEvents {
 		if _, ok := got[ev]; !ok {
+			if err, bad := why[ev]; bad {
+				return nil, err
+			}
 			return nil, fmt.Errorf("%w: no %s line", ErrPMU, ev)
 		}
 	}

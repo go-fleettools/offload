@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -125,13 +126,54 @@ func FindPairs(labels []string, hashes map[string]string, declared []Pair) ([]Pa
 	return out, nil
 }
 
-// Floor is the largest median difference between the two members of an A/A
-// pair: the smallest difference that this host, this core and this run can
-// tell from nothing.
-func Floor(medians map[string]time.Duration, pairs []Pair) time.Duration {
+// NullDraws is the number of bootstrap draws behind the A/A floor.
+const NullDraws = 1000
+
+// FloorMethod describes the floor in the report.
+const FloorMethod = "95th percentile of |median difference| over 1000 seeded bootstrap draws from each A/A pair's pooled rounds, never below the observed twin gap"
+
+// medianOf sorts s in place and returns its median.
+func medianOf(s []time.Duration) time.Duration {
+	slices.Sort(s)
+	n := len(s)
+	return (s[(n-1)/2] + s[n/2]) / 2
+}
+
+// nullGap is the 95th percentile (nearest rank) of the median difference of
+// two samples of the sizes of a and b drawn with replacement from their pool:
+// what two runs of one and the same program differ by, 19 times out of 20.
+func nullGap(a, b []time.Duration, seed uint64) time.Duration {
+	pool := append(append([]time.Duration(nil), a...), b...)
+	rng := rand.New(rand.NewPCG(seed, seed^0xd1b54a32d192ed03))
+	da, db := make([]time.Duration, len(a)), make([]time.Duration, len(b))
+	gaps := make([]time.Duration, NullDraws)
+	for i := range gaps {
+		for j := range da {
+			da[j] = pool[rng.IntN(len(pool))]
+		}
+		for j := range db {
+			db[j] = pool[rng.IntN(len(pool))]
+		}
+		gaps[i] = abs(medianOf(da) - medianOf(db))
+	}
+	slices.Sort(gaps)
+	return gaps[(NullDraws*95+99)/100-1]
+}
+
+// Floor is the smallest median difference that this host, this core and this
+// run can tell from nothing. For every A/A pair it is the 95th percentile of
+// the null distribution of the median difference (nullGap, seeded by the run
+// seed so a replay gives the same answer), and never below the gap the twins
+// really showed; the floor is the largest over the pairs.
+func Floor(samples map[string][]time.Duration, pairs []Pair, seed uint64) time.Duration {
 	var f time.Duration
-	for _, p := range pairs {
-		f = max(f, abs(medians[p.A]-medians[p.B]))
+	for k, p := range pairs {
+		a, b := samples[p.A], samples[p.B]
+		if len(a) == 0 || len(b) == 0 {
+			continue
+		}
+		observed := abs(medianOf(slices.Clone(a)) - medianOf(slices.Clone(b)))
+		f = max(f, observed, nullGap(a, b, seed+uint64(k)))
 	}
 	return f
 }

@@ -51,8 +51,9 @@ offload startbench --aa old,twin --baseline old \
 ```
 
 Each `label="path args..."` is shipped once per distinct file (the ELF type is
-checked locally). On the host the driver pins one physical core with its SMT
-sibling left idle, sets `GOMAXPROCS=1`, checks the load, runs `--warmup`
+checked locally). On the host the driver thread is pinned to one CPU of the
+lease (its SMT sibling is in the lease but neither pinned nor checked idle),
+sets `GOMAXPROCS=1`, checks the load, runs `--warmup`
 rounds then `--rounds` rounds in a shuffled order (the seed is printed;
 `--seed` replays it) and prints a markdown table: median, p10 and p90 in
 microseconds, delta against `--baseline` and a verdict. `--file` fixtures are
@@ -60,8 +61,11 @@ placed in each program's working directory; `--stdin` defaults to /dev/null.
 
 An A/A control is mandatory: two labels must run the same sha256, or be
 declared with `--aa a,b`. Without one the command exits 78 before contacting
-the host. A delta no larger than the A/A spread is reported as "not
-measurable", never as a gain. `perf stat` counters (cycles:u, cycles:k,
+the host. The A/A floor is the 95th percentile of the median difference of
+1000 seeded bootstrap draws from the pair's pooled rounds, never below the
+twins' observed gap (the method is printed in the report header); a delta no
+larger than it is "not measurable", never a gain. A label whose commands exit
+non-zero gets no verdict. `perf stat` counters (cycles:u, cycles:k,
 page-faults, instructions:u) are added when the host has a PMU; otherwise the
 report says "PMU unavailable" and keeps the wall table. Exit 79: the load at
 the end exceeded `--max-load`, the table is marked INVALID.
