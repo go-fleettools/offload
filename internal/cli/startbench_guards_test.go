@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,6 +15,28 @@ import (
 	"github.com/go-fleettools/offload/internal/client"
 	"github.com/go-fleettools/offload/internal/wire"
 )
+
+// safely runs fn and turns a panic into an error that is no usage refusal, so
+// a guard whose removal crashes the code after it fails an assertion instead
+// of killing the test binary (a crash is luck, not a test of the guard).
+func safely(fn func() error) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("panic: %v", p)
+		}
+	}()
+	return fn()
+}
+
+// launcherSafe is writeLauncher with a panic turned into an error.
+func launcherSafe(p string) (name string, rm func(), err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			name, rm, err = "", nil, fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return writeLauncher(p)
+}
 
 // Every refusal says what it refused: a later check would also exit with a
 // usage code, so the code alone cannot tell the guards apart.
@@ -53,7 +76,7 @@ func TestStartbenchGetwdFails(t *testing.T) {
 	root.SetOut(&bytes.Buffer{})
 	root.SetErr(&bytes.Buffer{})
 	root.SetArgs([]string{"startbench", "x=" + a, "y=" + a})
-	if err := root.ExecuteContext(context.Background()); exitCode(err) != wire.CodeUsage || !strings.Contains(err.Error(), "gone") {
+	if err := safely(func() error { return root.ExecuteContext(context.Background()) }); exitCode(err) != wire.CodeUsage || !strings.Contains(err.Error(), "gone") {
 		t.Fatalf("%v", err)
 	}
 }
@@ -84,7 +107,7 @@ func TestStartbenchTransportAndDriverFail(t *testing.T) {
 		root.SetOut(&bytes.Buffer{})
 		root.SetErr(&bytes.Buffer{})
 		root.SetArgs([]string{"startbench", "x=" + a, "y=" + a})
-		return root.ExecuteContext(context.Background())
+		return safely(func() error { return root.ExecuteContext(context.Background()) })
 	}
 	boom := errors.New("no transport")
 	if err := run(Deps{Transport: func(*Options) (client.Transport, error) { return nil, boom }}); !errors.Is(err, boom) {
@@ -126,7 +149,7 @@ func TestWriteLauncherFailures(t *testing.T) {
 	t.Run("no cache dir", func(t *testing.T) {
 		t.Setenv("HOME", "")
 		t.Setenv("XDG_CACHE_HOME", "")
-		if _, _, err := writeLauncher("/x"); err == nil {
+		if _, _, err := launcherSafe("/x"); err == nil {
 			t.Fatal("no cache directory, no launcher")
 		}
 	})
@@ -135,7 +158,7 @@ func TestWriteLauncherFailures(t *testing.T) {
 		os.WriteFile(f, []byte("x"), 0o644)
 		t.Setenv("HOME", f)
 		t.Setenv("XDG_CACHE_HOME", f)
-		if _, _, err := writeLauncher("/x"); err == nil || !strings.Contains(err.Error(), "mkdir") {
+		if _, _, err := launcherSafe("/x"); err == nil || !strings.Contains(err.Error(), "mkdir") {
 			t.Fatalf("a directory cannot be made under a file: %v", err)
 		}
 	})
@@ -157,14 +180,14 @@ func TestWriteLauncherFailures(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer os.Chmod(dir, 0o755)
-		if _, _, err := writeLauncher("/x"); err == nil {
+		if _, _, err := launcherSafe("/x"); err == nil {
 			t.Fatal("no temporary file in a read-only directory")
 		}
 	})
 	t.Run("launcher is runnable", func(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
 		t.Setenv("XDG_CACHE_HOME", t.TempDir())
-		name, rm, err := writeLauncher("/x")
+		name, rm, err := launcherSafe("/x")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -182,7 +205,7 @@ func TestWriteLauncherFailures(t *testing.T) {
 		// succeed, the chmod by name cannot.
 		launcherOut = func(f *os.File) io.Writer { os.Remove(f.Name()); return f }
 		defer func() { launcherOut = old }()
-		name, rm, err := writeLauncher("/x")
+		name, rm, err := launcherSafe("/x")
 		if err == nil || !errors.Is(err, os.ErrNotExist) || name != "" || rm != nil {
 			t.Fatalf("%q %v", name, err)
 		}
@@ -194,7 +217,7 @@ func TestWriteLauncherFailures(t *testing.T) {
 		old := launcherOut
 		launcherOut = func(*os.File) io.Writer { return badWriter{werr: boom} }
 		defer func() { launcherOut = old }()
-		if _, _, err := writeLauncher("/x"); !errors.Is(err, boom) {
+		if _, _, err := launcherSafe("/x"); !errors.Is(err, boom) {
 			t.Fatalf("%v", err)
 		}
 		c, _ := os.UserCacheDir()

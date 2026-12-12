@@ -49,7 +49,7 @@ func runSB(t *testing.T, dir string, tr client.Transport, args ...string) (strin
 	root.SetOut(&so)
 	root.SetErr(&se)
 	root.SetArgs(append([]string{"startbench"}, args...))
-	err := root.ExecuteContext(context.Background())
+	err := safely(func() error { return root.ExecuteContext(context.Background()) })
 	return so.String(), se.String(), err
 }
 
@@ -173,7 +173,7 @@ func TestDriverProgram(t *testing.T) {
 		"driver quote":  {Deps{DriverPath: `/a"b`}, &scripted{}},
 		"driver dollar": {Deps{DriverPath: `/a$b`}, &scripted{}},
 	} {
-		if _, err := driverProgram(c.d, c.tr); exitCode(err) != wire.CodeUsage {
+		if err := safely(func() error { _, err := driverProgram(c.d, c.tr); return err }); exitCode(err) != wire.CodeUsage {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -182,7 +182,7 @@ func TestDriverProgram(t *testing.T) {
 func TestWriteLauncher(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	p, cleanup, err := writeLauncher("/x/offload")
+	p, cleanup, err := launcherSafe("/x/offload")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +219,7 @@ func runDriver(t *testing.T, args ...string) (string, string, error) {
 	root.SetOut(&so)
 	root.SetErr(&se)
 	root.SetArgs(append([]string{"startbench-run"}, args...))
-	err := root.ExecuteContext(context.Background())
+	err := safely(func() error { return root.ExecuteContext(context.Background()) })
 	return so.String(), se.String(), err
 }
 
