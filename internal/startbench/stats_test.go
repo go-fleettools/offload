@@ -206,7 +206,7 @@ func TestParsePerf(t *testing.T) {
 	}
 	// Neither PMU counted an event: unavailable, never a zero.
 	none := strings.Replace(core, "1000,,cpu_core/cycles:u/", "<not counted>,,cpu_core/cycles:u/", 1)
-	if got, err = ParsePerf(strings.NewReader(none)); !errors.Is(err, ErrPMU) || got != nil {
+	if got, err = ParsePerf(strings.NewReader(none)); !errors.Is(err, ErrPMU) || got != nil || !strings.Contains(err.Error(), `cycles:u is "<not counted>"`) {
 		t.Fatalf("hybrid, nothing counted: %v %v", got, err)
 	}
 	for name, bad := range map[string]string{
