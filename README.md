@@ -42,7 +42,8 @@ Offload flags: `--host` (default `$OFFLOAD_HOST` or `fractal`), `--cores N`
 ## Start-up benchmark
 
 `offload startbench` measures the start-up wall time of several linux/amd64
-programs, interleaved on one exclusive core of an offload host:
+programs, interleaved on one exclusive core of an offload host. POSIX hosts
+only; refused on Windows.
 
 ```sh
 offload startbench --aa old,twin --baseline old \

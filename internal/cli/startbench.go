@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +24,19 @@ import (
 var elfCheck = checkLinuxAMD64
 
 var safeProg = regexp.MustCompile(`^[A-Za-z0-9._+/_-]+$`)
+
+// hostOS is the platform the client runs on; a test replaces it.
+var hostOS = runtime.GOOS
+
+// posixOnly refuses startbench on Windows, before anything touches the file
+// system: the launcher it writes is an sh script, the host half is driven by sh
+// scripts and pinned with taskset, and the counters come from perf.
+func posixOnly() error {
+	if hostOS == "windows" {
+		return fail(wire.CodeUsage, "startbench is POSIX-only and is refused on Windows: it needs a POSIX shell launcher (sh-script drivers, taskset, perf)")
+	}
+	return nil
+}
 
 const startbenchLong = `Time the start-up of several linux/amd64 programs on one exclusive core of the
 host, interleaved, with an A/A control.
@@ -46,6 +60,8 @@ commands exit non-zero gets no verdict. perf stat
 (cycles:u, cycles:k, page-faults, instructions:u) follows when the host has a
 PMU, "PMU unavailable" otherwise.
 
+POSIX hosts only; refused on Windows.
+
 Exit status: 78 no A/A pair (nothing measured), 72 host over --max-load at the
 start, 79 over it at the end or unreadable then (the run is invalid), 64 usage, plus offload's
 usual 71..77.`
@@ -66,6 +82,9 @@ func addStartbench(root *cobra.Command, d Deps) {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := posixOnly(); err != nil {
+				return err
+			}
 			var oa []string
 			add := func(k, v string) {
 				if v != "" {

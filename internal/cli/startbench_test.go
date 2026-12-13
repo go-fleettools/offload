@@ -26,8 +26,63 @@ func noELF(t *testing.T) {
 	t.Cleanup(func() { elfCheck = old })
 }
 
+// skipWindows skips a test that needs the POSIX shell launcher.
+func skipWindows(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("startbench is POSIX-only: refused on windows, see TestStartbenchRefusesWindows")
+	}
+}
+
+// TestStartbenchRefusesWindows: on Windows the command is a usage error (64)
+// that names the reason, before the host is contacted and before any directory
+// is created (the launcher cache, the working directory).
+func TestStartbenchRefusesWindows(t *testing.T) {
+	old := hostOS
+	hostOS = "windows"
+	t.Cleanup(func() { hostOS = old })
+	cache := t.TempDir()
+	for _, k := range []string{"HOME", "XDG_CACHE_HOME", "LocalAppData"} {
+		t.Setenv(k, cache)
+	}
+	work := t.TempDir()
+	tr := &scripted{}
+	root := NewRoot(Deps{
+		Transport:  func(*Options) (client.Transport, error) { return tr, nil },
+		Getwd:      func() (string, error) { return work, nil },
+		Getenv:     noenv,
+		Version:    "v0.0.0",
+		DriverPath: "/stub/driver",
+	})
+	var so, se bytes.Buffer
+	root.SetOut(&so)
+	root.SetErr(&se)
+	root.SetArgs([]string{"startbench", "--aa", "x,y", "x=./a", "y=./b"})
+	err := safely(func() error { return root.ExecuteContext(context.Background()) })
+	if err == nil || exitCode(err) != wire.CodeUsage {
+		t.Fatalf("want exit %d, got %v", wire.CodeUsage, err)
+	}
+	for _, w := range []string{"POSIX", "Windows", "sh-script drivers", "taskset", "perf"} {
+		if !strings.Contains(err.Error(), w) {
+			t.Errorf("the message lacks %q: %v", w, err)
+		}
+	}
+	if tr.started != 0 {
+		t.Errorf("the host was contacted %d times", tr.started)
+	}
+	for _, d := range []string{cache, work} {
+		if ents, rerr := os.ReadDir(d); rerr != nil || len(ents) != 0 {
+			t.Errorf("%s was touched: %v %v", d, ents, rerr)
+		}
+	}
+	if !strings.Contains(startbenchLong, "POSIX hosts only; refused on Windows.") {
+		t.Error("the help does not say the command is POSIX-only")
+	}
+}
+
 func sbScript(t *testing.T, dir, name, body string) string {
 	t.Helper()
+	skipWindows(t)
 	p := filepath.Join(dir, name)
 	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
 		t.Fatal(err)
@@ -38,6 +93,7 @@ func sbScript(t *testing.T, dir, name, body string) string {
 // runSB runs `offload startbench` against tr with a stub driver path.
 func runSB(t *testing.T, dir string, tr client.Transport, args ...string) (string, string, error) {
 	t.Helper()
+	skipWindows(t)
 	root := NewRoot(Deps{
 		Transport:  func(*Options) (client.Transport, error) { return tr, nil },
 		Getwd:      func() (string, error) { return dir, nil },
@@ -214,6 +270,7 @@ func host(t *testing.T, load string) string {
 
 func runDriver(t *testing.T, args ...string) (string, string, error) {
 	t.Helper()
+	skipWindows(t)
 	root := NewRoot(Deps{Getwd: os.Getwd, Getenv: noenv, Version: "v0.0.0"})
 	var so, se bytes.Buffer
 	root.SetOut(&so)
