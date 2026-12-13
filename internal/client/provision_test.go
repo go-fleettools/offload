@@ -2,8 +2,13 @@ package client
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/go-fleettools/offload/internal/wire"
 )
 
 type noRemote struct{ t *testing.T }
@@ -49,6 +54,48 @@ func TestSSHRunRefusesBadHost(t *testing.T) {
 	}
 }
 
+// provSSH writes an ssh stand-in that prints its arguments and exits code.
+func provSSH(t *testing.T, code string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "ssh")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\necho \"$@\"\nexit "+code+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestSSHRunBadHostNeverRuns(t *testing.T) {
+	// The stand-in would succeed: only the refusal can make this an error.
+	_, err := (&SSH{Host: "a b", Command: provSSH(t, "0")}).Run(t.Context(), []string{"true"})
+	wantErr(t, err, wire.CodeUsage, `host "a b" is not a plain host name`)
+	_, err = (&SSH{Host: "ok", Command: provSSH(t, "0")}).Run(t.Context(), nil)
+	wantErr(t, err, wire.CodeUsage, "empty remote command")
+}
+
+func TestSSHRunQuotesAndReportsStatus(t *testing.T) {
+	out, err := (&SSH{Host: "h", Command: provSSH(t, "0")}).Run(t.Context(), []string{"echo", "it's $HOME"})
+	if err != nil || !strings.Contains(string(out), `-- h 'echo' 'it'\''s $HOME'`) {
+		t.Fatalf("%q %v", out, err)
+	}
+	_, err = (&SSH{Host: "h", Command: provSSH(t, "3")}).Run(t.Context(), []string{"x"})
+	var re *RunError
+	if !errors.As(err, &re) || re.Code != 3 {
+		t.Fatalf("want RunError 3, got %v", err)
+	}
+	_, err = (&SSH{Host: "h", Command: filepath.Join(t.TempDir(), "nossh")}).Run(t.Context(), []string{"x"})
+	wantErr(t, err, wire.CodeUnreachable, "cannot run ssh")
+}
+
+func TestLsblkFSTypeBothSides(t *testing.T) {
+	ext := "ext4"
+	if got := (lsblkDevice{}).fstype(); got != "" {
+		t.Errorf("nil fstype = %q", got)
+	}
+	if got := (lsblkDevice{FSType: &ext}).fstype(); got != "ext4" {
+		t.Errorf("fstype = %q", got)
+	}
+}
+
 func TestGoArchiveSHA256(t *testing.T) {
 	sha := strings.Repeat("ab", 32)
 	doc := `[{"version":"go1.27.5","files":[{"filename":"go1.27.5.linux-amd64.tar.gz","os":"linux","arch":"amd64","kind":"archive","sha256":"` + sha + `"}]},
@@ -57,6 +104,8 @@ func TestGoArchiveSHA256(t *testing.T) {
 	if err != nil || got != sha {
 		t.Fatalf("%q %v", got, err)
 	}
+	_, err = GoArchiveSHA256(strings.NewReader(doc), "1.27.5; id")
+	wantErr(t, err, wire.CodeUsage, `go version "1.27.5; id"`)
 	if _, err := GoArchiveSHA256(strings.NewReader(doc), "1.27.6"); err == nil {
 		t.Error("unknown version accepted")
 	}

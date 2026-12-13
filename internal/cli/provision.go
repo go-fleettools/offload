@@ -12,10 +12,10 @@ import (
 	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
-const (
-	goReleasesURL   = "https://go.dev/dl/?mode=json&include=all"
-	goReleasesLimit = 32 << 20
-)
+const goReleasesLimit = 32 << 20
+
+// goReleasesURL is a variable only so a test can point it at httptest.
+var goReleasesURL = "https://go.dev/dl/?mode=json&include=all"
 
 // httpGoReleases fetches go.dev's release list over HTTPS only.
 func httpGoReleases(ctx context.Context) (io.ReadCloser, error) {

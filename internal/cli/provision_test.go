@@ -257,6 +257,98 @@ func TestProvisionUnreachable(t *testing.T) {
 	}
 }
 
+// failing wraps a fakeHost and fails the first command match selects.
+type failing struct {
+	*fakeHost
+	match func(argv []string) bool
+	err   error
+}
+
+func (f *failing) Run(ctx context.Context, argv []string) ([]byte, error) {
+	if f.match(argv) {
+		f.calls = append(f.calls, argv)
+		return nil, f.err
+	}
+	return f.fakeHost.Run(ctx, argv)
+}
+
+func script(prefix string) func([]string) bool {
+	return func(a []string) bool { return a[0] == "sh" && strings.HasPrefix(a[2], prefix) }
+}
+
+func TestProvisionStepFailures(t *testing.T) {
+	boom := &client.RunError{Code: 9, Stderr: "boom"}
+	apt := func(verb string) func([]string) bool {
+		return func(a []string) bool {
+			return a[0] == "sudo" && a[len(a)-1] == verb || a[0] == "sudo" && verb == "install" && len(a) > 6 && a[6] == "install"
+		}
+	}
+	cases := []struct {
+		name  string
+		prep  func(*fakeHost)
+		match func([]string) bool
+		then  func(*fakeHost) bool // must hold: nothing past the failure ran
+		want  string
+	}{
+		{"apt update", func(*fakeHost) {}, apt("update"), func(f *fakeHost) bool { return !f.pkgs }, "apt-get update"},
+		{"apt install", func(*fakeHost) {}, func(a []string) bool { return a[0] == "sudo" && a[len(a)-1] == "ca-certificates" }, func(f *fakeHost) bool { return !f.pkgs }, "apt-get install"},
+		{"lsblk", func(f *fakeHost) { f.pkgs, f.goOK, f.goOut = true, true, "go version go1.27.5 linux/amd64" }, func(a []string) bool { return a[0] == "lsblk" }, func(f *fakeHost) bool { return !f.mounted }, "lsblk: exit status 9"},
+		{"mkfs", func(f *fakeHost) { f.pkgs, f.goOK, f.goOut = true, true, "go version go1.27.5 linux/amd64" }, func(a []string) bool { return a[0] == "sh" && a[len(a)-2] == "provision" }, func(f *fakeHost) bool { return !f.mounted }, "mkfs /dev/vdb"},
+		{"mount", func(f *fakeHost) { f.pkgs, f.goOK, f.goOut = true, true, "go version go1.27.5 linux/amd64" }, script("mkdir -p"), func(f *fakeHost) bool { return !f.mounted }, "mount"},
+		{"cache probe", func(f *fakeHost) { f.pkgs, f.goOK, f.goOut = true, true, "go version go1.27.5 linux/amd64" }, script("[ -z"), func(f *fakeHost) bool {
+			for _, c := range f.calls {
+				if c[0] == "lsblk" {
+					return false
+				}
+			}
+			return true
+		}, "~/.cache"},
+		{"go install", func(f *fakeHost) { f.pkgs = true }, script("v=$1"), func(f *fakeHost) bool { return !f.goOK }, "go install"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHost()
+			c.prep(h)
+			f := &failing{fakeHost: h, match: c.match, err: boom}
+			_, err := runProv2(t, f)
+			if err == nil || exitOf(t, err) != 77 || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("want 77 containing %q, got %v", c.want, err)
+			}
+			if !c.then(h) {
+				t.Fatalf("a step ran after the failure: %v", h.calls)
+			}
+		})
+	}
+}
+
+// A client.Error from the runner keeps its own exit status.
+func TestProvisionKeepsClientErrorCode(t *testing.T) {
+	f := &failing{fakeHost: newHost(), match: func(a []string) bool { return a[0] == "uname" }, err: &client.Error{Code: 71, Msg: "gone"}}
+	_, err := runProv2(t, f)
+	if err == nil || exitOf(t, err) != 71 {
+		t.Fatal(err)
+	}
+}
+
+func TestProvisionInstallThatDoesNotTake(t *testing.T) {
+	h := newHost()
+	h.pkgs = true
+	f := &failing{fakeHost: h, match: script("v=$1"), err: nil}
+	_, err := runProv2(t, f) // the installer "succeeds" and installs nothing
+	if err == nil || exitOf(t, err) != 77 || !strings.Contains(err.Error(), "does not report") {
+		t.Fatal(err)
+	}
+}
+
+func TestProvisionGarbageLsblkSaysSo(t *testing.T) {
+	h := newHost()
+	h.pkgs, h.goOK, h.goOut, h.lsblk = true, true, "go version go1.27.5 linux/amd64", "nope"
+	_, err := runProv2(t, h)
+	if err == nil || !strings.Contains(err.Error(), "cannot read lsblk") {
+		t.Fatal(err)
+	}
+}
+
 type unreachable struct{}
 
 func (unreachable) Run(context.Context, []string) ([]byte, error) {
