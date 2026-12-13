@@ -7,9 +7,34 @@ running locally.
 
 ```
 GOBIN=~/.local/bin go install github.com/go-fleettools/offload/cmd/offload@v0.2.0
+offload provision --host H --go 1.27.5   # a NEW host: Go SDK, git, gcc, data volume
 offload setup            # installs the matching agent on the host (needs ~/sdk/go<ver> there)
 offload status           # cores, load, what is running
 ```
+
+## Provisioning a host
+
+`offload provision --host ALIAS --go VERSION` brings a Debian/Ubuntu linux/amd64
+host to what `setup` needs, over ssh with the alias's pinned host keys (never
+disable `StrictHostKeyChecking`; `osvm hostkeys` pins a new server). Both flags
+are required; there is no default host. It:
+
+- installs `git`, `gcc`, `curl` and `ca-certificates` with `sudo -n apt-get`
+  when `dpkg -s` says one is missing;
+- installs `~/sdk/go<VERSION>`: the SHA-256 is read from
+  `https://go.dev/dl/?mode=json` on this machine, the archive is downloaded
+  on the host and a mismatch is refused (exit 77, nothing installed); an
+  existing but broken `~/sdk/go<VERSION>` is refused, never deleted;
+- mounts the data volume on `~/.cache`: only if `~/.cache` is empty and not
+  already a mount point, and only if exactly one whole disk has no partition,
+  no mount and no filesystem (it is formatted ext4, label `offload-cache`,
+  after `blkid` is re-checked) or already carries ext4 `offload-cache` (then
+  it is only mounted). A disk with any other filesystem is never touched.
+  An `/etc/fstab` line with `nofail` makes the mount survive a reboot.
+
+It is idempotent: a second run prints `nothing changed on HOST`. Every remote
+argument is single-quoted; the fixed scripts take their values as positional
+parameters, never by interpolation.
 
 ## Use
 
