@@ -35,6 +35,10 @@ type Config struct {
 	Hostname                                    func() (string, error)
 	Pin                                         func(cpu int) error // nil = sched_setaffinity
 	Perf                                        string              // perf program; "" = look it up in PATH
+
+	UsageOf func(*os.ProcessState) (Usage, bool) // nil = the wait4 rusage of the platform
+
+	usage map[string][]Usage // wait4 rusage of every timed round, per label; filled by measure
 }
 
 func (c *Config) defaults() {
@@ -54,6 +58,13 @@ func (c *Config) defaults() {
 	if c.Pin == nil {
 		c.Pin = setAffinity
 	}
+}
+
+func (c *Config) usageOf(ps *os.ProcessState) (Usage, bool) {
+	if c.UsageOf != nil {
+		return c.UsageOf(ps)
+	}
+	return usageOf(ps)
 }
 
 func sha256File(path string) (string, error) {
@@ -167,7 +178,14 @@ func Run(cfg Config) int {
 	}
 	rep.Nonzero = nonzero
 	rep.Samples = map[string][]time.Duration{}
+	rep.Usage = map[string]Usage{}
 	for i, l := range labels {
+		// a label missing any round's usage is n/a, never a median of the rest
+		if len(cfg.usage[l]) == len(times[i]) {
+			if m, ok := MedianUsage(cfg.usage[l]); ok {
+				rep.Usage[l] = m
+			}
+		}
 		rep.Stats = append(rep.Stats, Summarize(l, times[i]))
 		rep.Samples[l] = times[i]
 	}
@@ -235,6 +253,7 @@ func (c *Config) command(s Spec) (*exec.Cmd, func(), error) {
 func (c *Config) measure() ([][]time.Duration, map[string]int, error) {
 	times := make([][]time.Duration, len(c.Specs))
 	nonzero := map[string]int{}
+	c.usage = map[string][]Usage{}
 	for r, ord := range Schedule(c.Seed, len(c.Specs), c.Warmup+c.Rounds) {
 		for _, i := range ord {
 			cmd, done, err := c.command(c.Specs[i])
@@ -245,6 +264,7 @@ func (c *Config) measure() ([][]time.Duration, map[string]int, error) {
 			err = cmd.Run()
 			d := time.Since(t0)
 			done()
+			u, uok := c.usageOf(cmd.ProcessState) // after the timed window
 			var ee *exec.ExitError
 			switch {
 			case errors.As(err, &ee):
@@ -254,6 +274,9 @@ func (c *Config) measure() ([][]time.Duration, map[string]int, error) {
 			}
 			if r >= c.Warmup {
 				times[i] = append(times[i], d)
+				if uok {
+					c.usage[c.Specs[i].Label] = append(c.usage[c.Specs[i].Label], u)
+				}
 			}
 		}
 	}

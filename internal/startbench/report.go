@@ -20,6 +20,7 @@ type Report struct {
 	Stats                                  []Stat
 	Samples                                map[string][]time.Duration // every timed round of every label
 	Nonzero                                map[string]int
+	Usage                                  map[string]Usage // median wait4 rusage per label; absent = n/a
 	PMU                                    map[string]map[string]float64
 	PMUErr                                 error
 }
@@ -118,6 +119,7 @@ func (r *Report) Render() string {
 	}
 
 	b.WriteString("\n")
+	r.renderUsage(&b)
 	if r.PMUErr != nil {
 		fmt.Fprintf(&b, "%v (%v)\n", ErrPMU, strings.TrimPrefix(r.PMUErr.Error(), ErrPMU.Error()+": "))
 		return b.String()
