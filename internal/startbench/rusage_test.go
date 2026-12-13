@@ -105,11 +105,40 @@ func TestUsageBaselineUnavailableDelta(t *testing.T) {
 }
 
 func TestMedianUsage(t *testing.T) {
+	m, ok := MedianUsage([]Usage{{Minflt: 1, Nvcsw: 2}, {Minflt: 9, Nvcsw: 8}, {Minflt: 5, Nvcsw: 4}})
+	if !ok || m.Minflt != 5 || m.Nvcsw != 4 {
+		t.Errorf("%+v", m)
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			t.Errorf("no runs must report ok=false, not panic: %v", p)
+		}
+	}()
 	if _, ok := MedianUsage(nil); ok {
 		t.Error("no runs has no median")
 	}
-	m, ok := MedianUsage([]Usage{{Minflt: 1}, {Minflt: 9}, {Minflt: 5}})
-	if !ok || m.Minflt != 5 {
-		t.Errorf("%+v", m)
+}
+
+func TestRunUsageSeam(t *testing.T) {
+	r := newRig(t)
+	a := r.script("a", "exit 0\n")
+	r.specs("x", a, "y", a)
+	r.cfg.Baseline = "x"
+	r.cfg.UsageOf = func(*os.ProcessState) (Usage, bool) { return Usage{Minflt: 100}, true }
+	if code := runSafe(t, r.cfg); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.err.String())
+	}
+	if !strings.Contains(r.out.String(), "| x | 100 | 0 | 0 | 0 | 0 |") || !strings.Contains(r.out.String(), "| y | 100 (+0) |") {
+		t.Errorf("%s", r.out.String())
+	}
+	// a round without usage makes the label n/a, not a median of the others
+	r.out.Reset()
+	calls := 0
+	r.cfg.UsageOf = func(*os.ProcessState) (Usage, bool) { calls++; return Usage{Minflt: 5}, calls != 6 }
+	if code := runSafe(t, r.cfg); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.err.String())
+	}
+	if got := strings.Count(r.out.String(), "n/a"); got < 5 {
+		t.Errorf("one label must read n/a (got %d):\n%s", got, r.out.String())
 	}
 }

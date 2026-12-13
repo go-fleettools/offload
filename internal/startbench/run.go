@@ -36,6 +36,8 @@ type Config struct {
 	Pin                                         func(cpu int) error // nil = sched_setaffinity
 	Perf                                        string              // perf program; "" = look it up in PATH
 
+	UsageOf func(*os.ProcessState) (Usage, bool) // nil = the wait4 rusage of the platform
+
 	usage map[string][]Usage // wait4 rusage of every timed round, per label; filled by measure
 }
 
@@ -56,6 +58,13 @@ func (c *Config) defaults() {
 	if c.Pin == nil {
 		c.Pin = setAffinity
 	}
+}
+
+func (c *Config) usageOf(ps *os.ProcessState) (Usage, bool) {
+	if c.UsageOf != nil {
+		return c.UsageOf(ps)
+	}
+	return usageOf(ps)
 }
 
 func sha256File(path string) (string, error) {
@@ -255,7 +264,7 @@ func (c *Config) measure() ([][]time.Duration, map[string]int, error) {
 			err = cmd.Run()
 			d := time.Since(t0)
 			done()
-			u, uok := usageOf(cmd.ProcessState) // after the timed window
+			u, uok := c.usageOf(cmd.ProcessState) // after the timed window
 			var ee *exec.ExitError
 			switch {
 			case errors.As(err, &ee):
