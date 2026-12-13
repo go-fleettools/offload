@@ -146,7 +146,26 @@ var allowedPathFuncs = map[string]string{
 	"internal/tree archive/tar.NewReader":     "reads an open stream; every entry goes through CleanRel and SafeCreate",
 	"internal/agent io/fs.FileInfoToDirEntry": "wraps a FileInfo already read",
 	"internal/cli debug/elf.Open":             "reads the header of the binary the user named",
-	"internal/client debug/pe.NewFile":        "parses an open file",
+	// startbench: a benchmark the user runs on their own machine, on binaries they
+	// named and in an output directory they chose. It is not the remote agent, so
+	// the user is not an adversary of their own files; every name below is the
+	// user's own, none arrives over the wire.
+	"internal/cli os.MkdirAll":                     "the user's own output directory (--dir) and the launcher cache under os.UserCacheDir",
+	"internal/cli os.Stat":                         "metadata of a file the user named; nothing is opened",
+	"internal/cli os.Remove":                       "unlinks the launcher file this command created; acts on the name, never follows a link",
+	"internal/cli os.Chmod":                        "marks the launcher this command just created runnable (0700)",
+	"internal/cli os.CreateTemp":                   "creates a fresh launcher file (O_EXCL) in the user's own cache directory",
+	"internal/startbench os.Open":                  "opens read-only a /proc or /sys file of the user's own machine, or the stdin file the user named",
+	"internal/startbench os.ReadFile":              "reads a /proc or /sys file of the user's own machine; an unreadable one reads as unknown",
+	"internal/startbench os.CreateTemp":            "creates a fresh file (O_EXCL) for the output of perf, removed after",
+	"internal/startbench os.Remove":                "unlinks the perf output file created above; acts on the name",
+	"internal/startbench os/exec.Command":          "runs the benchmarked binary the user named, in their own directory; startbench exists to start it",
+	"internal/startbench os/exec.Cmd.Run":          "runs that command, or perf, and waits",
+	"internal/startbench os/exec.Cmd#type":         "the command value above; no path is opened by the type",
+	"internal/startbench syscall.RawSyscall":       "the one use, in pin_linux.go (reviewed; the row names the package, not the file): the number is the constant SYS_SCHED_SETAFFINITY with pid 0 (the calling thread) and a mask held in a local array; no path, no descriptor",
+	"internal/startbench os/exec.LookPath":         "finds perf on the user's own PATH; nothing is opened by the program",
+	"internal/startbench debug/buildinfo.ReadFile": "reads the module build info of the binary the user named",
+	"internal/client debug/pe.NewFile":             "parses an open file",
 }
 
 // pureFuncs are functions of the tracked packages that never touch a file: they
@@ -299,6 +318,9 @@ func importsTracked(files []*ast.File) bool {
 var inertStd = []string{
 	"bufio", "bytes", "context", "crypto/rand", "crypto/sha256", "encoding/binary",
 	"encoding/hex", "encoding/json", "errors", "fmt", "io", "math", "math/bits",
+	// path works on the text of a slash name and opens nothing; math/rand/v2 is a
+	// generator seeded by the runtime and reads no file
+	"path", "math/rand/v2",
 	"os/signal", "regexp", "runtime", "runtime/debug", "slices", "sort", "strconv",
 	"strings", "sync", "sync/atomic", "time", "unicode/utf8",
 }
@@ -323,14 +345,39 @@ func importAllowed(p string) bool {
 	return slices.Contains(dependencyPkgs, p)
 }
 
+// unsafeFiles are the only files that may import unsafe, by the REAL file name
+// (a //line directive cannot grant it), each with what it does with it. The match
+// is on the slash-separated path ending in the name below, never a prefix.
+var unsafeFiles = map[string]string{
+	"/internal/startbench/pin_linux.go": "startbench, run by the user on their own machine, not the agent: " +
+		"passes the address of a local []uint64 CPU mask to syscall.RawSyscall(SYS_SCHED_SETAFFINITY, 0, ...) " +
+		"to pin the calling thread; the standard library has no wrapper and x/sys is not a dependency; " +
+		"no path is opened, only a pid-0 (self) scheduling call",
+}
+
+// unsafeAllowed reports whether the file at name may import unsafe.
+func unsafeAllowed(name string) bool {
+	name = filepath.ToSlash(name)
+	for suffix := range unsafeFiles {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 // forbiddenImports lists what a file must not import or declare at all: an
 // import that is on no list (importAllowed; this includes the x/sys packages, cgo
-// "C", unsafe and the template packages), and a go:linkname.
+// "C", unsafe (except the files of unsafeFiles) and the template packages), and
+// a go:linkname.
 func forbiddenImports(fset *token.FileSet, files []*ast.File) []string {
 	var out []string
 	for _, f := range files {
 		for _, s := range f.Imports {
 			p := strings.Trim(s.Path.Value, `"`)
+			if p == "unsafe" && unsafeAllowed(realPos(fset, s.Pos()).Filename) {
+				continue
+			}
 			if !importAllowed(p) {
 				out = append(out, realPos(fset, s.Pos()).String()+" imports "+p+" (on no list: review it, then name it in inertStd; a package under testdata, vendor or a dot directory is never scanned)")
 			}
@@ -704,6 +751,28 @@ func ok(file *o.File, fi o.FileInfo, de o.DirEntry) {
 	}
 	if got := forbiddenImports(fset, []*ast.File{f2}); len(got) != 5 {
 		t.Errorf("x/sys, template, html/template, unsafe imports and go:linkname: found %v, want all five", got)
+	}
+}
+
+// unsafe is allowed in the named file only: the same source under any other name
+// stays a finding, so the allowance is not a way in for the rest of the module.
+func TestUnsafeIsAllowedInItsNamedFileOnly(t *testing.T) {
+	const src = "package pkg\n\nimport \"unsafe\"\n\nvar _ unsafe.Pointer\n"
+	for name, want := range map[string]int{
+		"/r/internal/startbench/pin_linux.go":      0,
+		"/r/internal/startbench/pin_linux.go.evil": 1,
+		"/r/internal/startbench/other.go":          1,
+		"/r/internal/agent/pin_linux.go":           1,
+		"/r/internal/startbench/xpin_linux.go":     1,
+	} {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := forbiddenImports(fset, []*ast.File{f}); len(got) != want {
+			t.Errorf("%s: %d findings, want %d: %v", name, len(got), want, got)
+		}
 	}
 }
 
