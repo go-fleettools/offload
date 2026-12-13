@@ -19,7 +19,6 @@ func usageOf(ps *os.ProcessState) (Usage, bool) {
 	}
 	return Usage{
 		Minflt: float64(ru.Minflt), Majflt: float64(ru.Majflt),
-		MaxRSS: float64(ru.Maxrss), // KiB on Linux
-		Nvcsw:  float64(ru.Nvcsw), Nivcsw: float64(ru.Nivcsw),
+		Nvcsw: float64(ru.Nvcsw), Nivcsw: float64(ru.Nivcsw),
 	}, true
 }

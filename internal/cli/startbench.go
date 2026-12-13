@@ -59,8 +59,8 @@ difference not above it is "not measurable", never a gain. A label whose
 commands exit non-zero gets no verdict. perf stat
 (cycles:u, cycles:k, page-faults, instructions:u) follows when the host has a
 PMU, "PMU unavailable" otherwise. A table of the child's wait4 resource usage
-(median minflt, majflt, maxrss KiB, nvcsw, nivcsw, and the difference from
---baseline; counts, not times) is always given, "n/a" where unreadable.
+(median minflt, majflt, nvcsw, nivcsw, and the difference from
+--baseline; counts, not times; no maxrss, which wait4 reports as the driver's) is always given, "n/a" where unreadable.
 
 POSIX hosts only; refused on Windows.
 

@@ -69,9 +69,10 @@ larger than it is "not measurable", never a gain. A label whose commands exit
 non-zero gets no verdict. A second table, after the timing table, gives the
 child's resource usage taken from `wait4` (no PMU or perf needed): the median
 over the timed rounds of minor faults (`minflt`), major faults (`majflt`),
-`maxrss` (KiB), voluntary and involuntary context switches (`nvcsw`,
-`nivcsw`), each with its difference from `--baseline`. These are counts (and a
-size), not times. The usage is read after the timed window closes, so it adds
+voluntary and involuntary context switches (`nvcsw`, `nivcsw`), each with its
+difference from `--baseline`. These are counts, not times. `maxrss` is not
+reported: Go starts the child with vfork semantics, so wait4's `ru_maxrss`
+inherits the driver's peak and is not the child's. The usage is read after the timed window closes, so it adds
 nothing to it; a field that cannot be read (non-Linux host, or a missing
 round) prints `n/a`, never a zero. It is the way to attribute a start-up gap
 to page faults when the host has no PMU. `perf stat` counters (cycles:u, cycles:k,

@@ -24,11 +24,31 @@ func TestHelperTouch(t *testing.T) {
 	if !helperOn() {
 		return
 	}
-	b := make([]byte, helperPages*4096)
-	for i := 0; i < len(b); i += 4096 {
-		b[i] = 1
+	touchPages(helperPages)
+}
+
+func TestUsageCellNoNegativeZero(t *testing.T) {
+	for _, c := range []struct {
+		v, base float64
+		want    string
+	}{
+		{5, 5, "5 (+0)"}, {5, 5.4, "5 (+0)"}, {5, 4.6, "5 (+0)"},
+		{9, 4, "9 (+5)"}, {4, 9, "4 (-5)"},
+	} {
+		if got := usageCell(c.v, c.base); got != c.want {
+			t.Errorf("usageCell(%v, %v) = %q, want %q", c.v, c.base, got, c.want)
+		}
 	}
-	sink = b
+}
+
+func TestUsageHasNoMaxRSS(t *testing.T) {
+	r := &Report{Baseline: "a", Labels: []string{"a"}, Usage: map[string]Usage{"a": {Minflt: 1}}}
+	var b strings.Builder
+	r.renderUsage(&b)
+	s := b.String()
+	if strings.Contains(s, "maxrss KiB") || !strings.Contains(s, "maxrss is not reported") {
+		t.Errorf("maxrss must not be a column, and the table must say why:\n%s", s)
+	}
 }
 
 const helperPages = 2048 // 8 MiB: at least this many extra minor faults
@@ -38,6 +58,7 @@ func TestRunUsageMinorFaults(t *testing.T) {
 		t.Skip("rusage fields are read on Linux only")
 	}
 	r := newRig(t)
+	touchPages(25600) // the driver's own 100 MiB peak must not show up as the child's
 	t.Setenv("STARTBENCH_HELPER", "1")
 	self, err := os.Executable()
 	if err != nil {
@@ -55,7 +76,7 @@ func TestRunUsageMinorFaults(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, r.err.String())
 	}
 	out := r.out.String()
-	for _, want := range []string{"COUNTS", "not times", "| label | minflt | majflt | maxrss KiB | nvcsw | nivcsw |"} {
+	for _, want := range []string{"COUNTS", "not times", "| label | minflt | majflt | nvcsw | nivcsw |"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
@@ -87,7 +108,7 @@ func TestUsageNotAvailableIsNA(t *testing.T) {
 	var b strings.Builder
 	r.renderUsage(&b)
 	s := b.String()
-	if !strings.Contains(s, "| a | n/a | n/a | n/a | n/a | n/a |") || !strings.Contains(s, "| b | n/a | n/a | n/a | n/a | n/a |") {
+	if !strings.Contains(s, "| a | n/a | n/a | n/a | n/a |") || !strings.Contains(s, "| b | n/a | n/a | n/a | n/a |") {
 		t.Errorf("unavailable usage must read n/a, never 0:\n%s", s)
 	}
 	if strings.Contains(s, "| 0 ") {
@@ -128,7 +149,7 @@ func TestRunUsageSeam(t *testing.T) {
 	if code := runSafe(t, r.cfg); code != 0 {
 		t.Fatalf("exit %d: %s", code, r.err.String())
 	}
-	if !strings.Contains(r.out.String(), "| x | 100 | 0 | 0 | 0 | 0 |") || !strings.Contains(r.out.String(), "| y | 100 (+0) |") {
+	if !strings.Contains(r.out.String(), "| x | 100 | 0 | 0 | 0 |") || !strings.Contains(r.out.String(), "| y | 100 (+0) |") {
 		t.Errorf("%s", r.out.String())
 	}
 	// a round without usage makes the label n/a, not a median of the others
