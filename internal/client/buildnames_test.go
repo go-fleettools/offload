@@ -20,7 +20,7 @@ func TestBuildResultNames(t *testing.T) {
 			t.Errorf("buildResultName(%q) = true, want false", n)
 		}
 	}
-	for _, n := range []string{"prog", "prog.exe", "my-tool_2", "a.b.c", "x+y", "console", "com10", "_x"} {
+	for _, n := range []string{"prog", "prog.exe", "my-tool_2", "a.b.d", "x+y", "console", "com10", "_x"} {
 		if !buildResultName(n) {
 			t.Errorf("buildResultName(%q) = false, want true", n)
 		}
