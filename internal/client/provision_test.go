@@ -1,9 +1,29 @@
 package client
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
+
+type noRemote struct{ t *testing.T }
+
+func (n noRemote) Run(context.Context, []string) ([]byte, error) {
+	n.t.Error("a remote command ran for an invalid plan")
+	return nil, nil
+}
+
+func TestProvisionRefusesInvalidPlanBeforeAnyCommand(t *testing.T) {
+	for _, p := range []Plan{
+		{GoVersion: "1.27.5; id", GoSHA256: strings.Repeat("ab", 32)},
+		{GoVersion: "1.27.5", GoSHA256: "ABC"},
+		{GoVersion: "1.27.5", GoSHA256: strings.Repeat("AB", 32)},
+	} {
+		if _, err := Provision(t.Context(), noRemote{t}, p); err == nil {
+			t.Errorf("%+v accepted", p)
+		}
+	}
+}
 
 func TestShQuote(t *testing.T) {
 	for in, want := range map[string]string{
