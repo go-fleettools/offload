@@ -2,7 +2,10 @@ package agent
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
+	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"sort"
@@ -33,71 +36,237 @@ type cacheUnit struct {
 // error and keeps going.
 func trimUnits(units []cacheUnit, now time.Time, maxAge time.Duration, maxBytes int64) error {
 	var first error
-	var total int64
+	var total sizeSum
 	kept := units[:0:0]
 	for _, u := range units {
 		if maxAge > 0 && now.Sub(u.mod) > maxAge {
-			if err := removeWritable(u.path); err != nil && first == nil {
+			if err := removeTree(u.path); err != nil && first == nil {
 				first = err
 			}
 			continue
 		}
 		kept = append(kept, u)
-		total += u.size
+		total.add(u.size)
 	}
-	if maxBytes <= 0 || total <= maxBytes {
+	if maxBytes <= 0 || !total.over(maxBytes) {
 		return first
 	}
-	sort.Slice(kept, func(i, j int) bool { return kept[i].mod.Before(kept[j].mod) })
+	sort.Slice(kept, func(i, j int) bool { return evictsBefore(kept[i].size, kept[i].mod, kept[j].size, kept[j].mod) })
 	for _, u := range kept {
-		if total <= maxBytes {
+		if !total.over(maxBytes) {
 			break
 		}
-		if err := removeWritable(u.path); err != nil {
+		if err := removeTree(u.path); err != nil {
 			if first == nil {
 				first = err
 			}
 			continue
 		}
-		total -= u.size
+		total.sub(u.size)
 	}
 	return first
 }
 
+// sizeSum is a running total of sizes that neither wraps nor loses what an
+// eviction subtracts. A size of math.MaxInt64 is "unknown, over any cap"
+// (a tree the walk could not bound): it is counted apart, and the total is over
+// every cap until it is removed. The rest is summed exactly in 128 bits.
+type sizeSum struct {
+	hi, lo uint64
+	sat    int
+}
+
+func (s *sizeSum) add(size int64) {
+	if size == math.MaxInt64 {
+		s.sat++
+		return
+	}
+	var c uint64
+	s.lo, c = bits.Add64(s.lo, uint64(max(size, 0)), 0)
+	s.hi += c
+}
+
+func (s *sizeSum) sub(size int64) {
+	if size == math.MaxInt64 {
+		s.sat--
+		return
+	}
+	var b uint64
+	s.lo, b = bits.Sub64(s.lo, uint64(max(size, 0)), 0)
+	s.hi -= b
+}
+
+func (s *sizeSum) over(max int64) bool {
+	return s.sat > 0 || s.hi > 0 || s.lo > uint64(max)
+}
+
+// evictsBefore orders evictions: an unbounded tree first (it alone keeps the
+// total over the cap), then the oldest.
+func evictsBefore(sizeA int64, modA time.Time, sizeB int64, modB time.Time) bool {
+	if satA, satB := sizeA == math.MaxInt64, sizeB == math.MaxInt64; satA != satB {
+		return satA
+	}
+	return modA.Before(modB)
+}
+
+// removeTree is removeWritable; tests substitute one that fails or watches.
+var removeTree = removeWritable
+
 // removeWritable removes a tree whose directories may be read-only (the module
 // cache is created 0555).
 func removeWritable(path string) error {
-	_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+	_ = safeWalk(path, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && d.IsDir() {
-			_ = os.Chmod(p, 0o700)
+			// before the walk lists it: a directory at mode 0000 cannot be listed
+			// (or opened) until its mode is reset by name.
+			makeRemovable(p)
 		}
 		return nil
 	})
 	return os.RemoveAll(path)
 }
 
+// maxTreeEntries bounds the walk of one tree; a tree with more entries reports
+// the largest size, so every cap reads it as over.
+var maxTreeEntries = 1 << 22
+
+// treeSize is the disk space a tree occupies (allocated blocks, a hard-linked
+// file once), saturating at math.MaxInt64, and the latest mtime in it. A tree
+// of more than maxTreeEntries entries is reported as maximal.
 func treeSize(root string) (size int64, mod time.Time) {
-	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
+	seen := map[fileID]bool{}
+	entries := 0
+	visit := func(fi os.FileInfo) error {
+		if entries++; entries > maxTreeEntries {
+			size = math.MaxInt64
+			return fs.SkipAll
 		}
-		if fi, err := d.Info(); err == nil {
-			if !d.IsDir() {
-				size += fi.Size()
+		n, id, linked := fileUsage(fi)
+		if linked && !fi.IsDir() { // a directory's link count is its subdirectories
+			if seen[id] {
+				n = 0
 			}
-			if fi.ModTime().After(mod) {
-				mod = fi.ModTime()
-			}
+			seen[id] = true
+		}
+		size = addSat(size, n)
+		if fi.ModTime().After(mod) {
+			mod = fi.ModTime()
 		}
 		return nil
-	})
+	}
+	if fi, err := os.Lstat(root); err == nil {
+		if visit(fi) != nil || (fi.IsDir() && !walkDir(root, 0, visit)) {
+			size = math.MaxInt64
+		}
+	}
 	return size, mod
 }
+
+// addSat is the only way a size is added to a running total: it saturates at
+// math.MaxInt64 instead of wrapping negative, which would read as "under the
+// cap". TestSizesAreSummedWithAddSat fails on any other `+=` over a size.
+func addSat(a, b int64) int64 {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// treeBatch and maxTreeDepth bound what one directory costs the walk: its
+// listing is read treeBatch entries at a time (a directory of millions of
+// files never sits in memory whole) and one descriptor is held per level.
+var (
+	treeBatch    = 256
+	maxTreeDepth = 128
+)
+
+// reportUnreadable records a directory the walk was not allowed to list; tests
+// substitute one that collects.
+var reportUnreadable = func(dir string) {
+	fmt.Fprintf(os.Stderr, "offload: cannot list %s: its contents are not counted\n", dir)
+}
+
+// walkDir calls visit on every entry under dir (not dir itself), in listing
+// batches. It returns false when visit does, or when the tree is deeper than
+// maxTreeDepth. Symbolic links are visited, not followed.
+func walkDir(dir string, depth int, visit func(os.FileInfo) error) bool {
+	if depth >= maxTreeDepth {
+		return false
+	}
+	f, err := openDir(dir)
+	if err != nil {
+		switch {
+		case errors.Is(err, fs.ErrNotExist), notADir(err):
+			// Removed since it was listed (a build deletes its temporary
+			// directories while the walk runs), or replaced by a file, a FIFO
+			// or a symlink: nothing is there to count, and nothing is opened
+			// that could block.
+			return true
+		case errors.Is(err, fs.ErrPermission):
+			// Its own blocks were counted by the caller; what it holds cannot be
+			// listed, so it is not counted and the run is not killed for it. A
+			// run that chmods a subdirectory to 000 hides its content from the
+			// run-directory cap (README, "Limits").
+			reportUnreadable(dir)
+			return true
+		}
+		// Any other failure to OPEN (descriptors, I/O): the tree cannot be
+		// measured and counts as over any cap. A failure while LISTING an open
+		// directory is different: see the end of the loop.
+		return false
+	}
+	defer f.Close()
+	denied := false
+	for {
+		ents, err := listBatch(f, treeBatch)
+		for _, e := range ents {
+			fi, ierr := e.Info()
+			if ierr != nil {
+				switch {
+				case errors.Is(ierr, fs.ErrNotExist), notADir(ierr):
+					continue // removed since it was listed
+				case errors.Is(ierr, fs.ErrPermission):
+					// Listed but not searchable (mode 0400): the entries cannot be
+					// measured. Same limit as an unlistable directory; recorded once.
+					if !denied {
+						denied = true
+						reportUnreadable(dir)
+					}
+					continue
+				}
+				// Any other failure (a path too long for the system, I/O): the
+				// entry cannot be measured, so the tree counts as over any cap.
+				return false
+			}
+			if visit(fi) != nil {
+				return false
+			}
+			if fi.IsDir() && !walkDir(filepath.Join(dir, e.Name()), depth+1, visit) {
+				return false
+			}
+		}
+		if err != nil { // io.EOF, or a read error (EIO): what was listed counts; the rest of that directory is not counted, as for an unlistable one (README, "Limits")
+			return true
+		}
+		if len(ents) == 0 {
+			// ReadDir(n>0) answers io.EOF, never an empty batch with no error:
+			// a listing that does would be read forever, so it counts as over any cap.
+			return false
+		}
+	}
+}
+
+// listBatch reads one batch of a directory listing; a seam for the test of a
+// listing that never ends.
+var listBatch = func(f *os.File, n int) ([]os.DirEntry, error) { return f.ReadDir(n) }
 
 // fileUnits lists every regular file under root.
 func fileUnits(root string) []cacheUnit {
 	var us []cacheUnit
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	_ = safeWalk(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
@@ -124,7 +293,7 @@ func modUnits(root string) []cacheUnit {
 	// Each cache/vcs/<hash> is one bare git repository: cutting single packs or
 	// objects out of it corrupts it, so it goes whole or stays. The tiny
 	// <hash>.info and <hash>.lock files beside it are left alone.
-	if ents, err := os.ReadDir(vcsDir); err == nil {
+	if ents, err := safeReadDir(vcsDir); err == nil {
 		for _, e := range ents {
 			if ext := filepath.Ext(e.Name()); ext == ".lock" || ext == ".info" {
 				continue
@@ -134,7 +303,7 @@ func modUnits(root string) []cacheUnit {
 			us = append(us, cacheUnit{p, mod, size})
 		}
 	}
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	_ = safeWalk(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() || p == root {
 			return nil
 		}

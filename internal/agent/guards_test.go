@@ -1,3 +1,8 @@
+// Not built on windows: the agent is a stub there (sys_windows.go), and these
+// tests drive the real agent with POSIX file modes, locks and shell scripts.
+
+//go:build !windows
+
 package agent
 
 // Tests that pin the refusal guards of this package: each asserts the
@@ -312,7 +317,7 @@ func TestMaterializeErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		err := s.materialize([]wire.Entry{{Path: "a", Mode: 0o644, Size: 3, Hash: h}}, t.TempDir())
-		if !errors.Is(err, syscall.EISDIR) {
+		if !errors.Is(err, errNotSafe) {
 			t.Fatalf("%v", err)
 		}
 	})
@@ -1404,11 +1409,13 @@ func TestSendArtifactsTransientFailure(t *testing.T) {
 		}
 		return d
 	}
-	// The failing frame is the first; the error must be the writer's, not
-	// that of a later, unreadable file the loop would otherwise reach.
+	// The failing frame is the first, flushed by the header of the second file
+	// (a file is opened before its header is written, so the second one must be
+	// readable here); the error must be the writer's.
 	t.Run("header", func(t *testing.T) {
-		notRoot(t)
-		err := sendArtifacts(&out{w: &onceWriter{}}, h, t.TempDir(), dirWith(chunk-1024, true))
+		d := dirWith(chunk-1024, false)
+		write(t, filepath.Join(d, "b"), make([]byte, 1), time.Time{})
+		err := sendArtifacts(&out{w: &onceWriter{}}, h, t.TempDir(), d)
 		if !errors.Is(err, errBoom) {
 			t.Fatalf("%v", err)
 		}
@@ -1437,14 +1444,32 @@ func TestSendArtifactsTransientFailure(t *testing.T) {
 func TestSendArtifactsReadFailure(t *testing.T) {
 	d := t.TempDir()
 	write(t, filepath.Join(d, "a"), make([]byte, 100), time.Time{})
-	orig := openArtifact
-	t.Cleanup(func() { openArtifact = orig })
-	openArtifact = func(string) (io.ReadCloser, error) {
-		return io.NopCloser(io.MultiReader(bytes.NewReader(make([]byte, 10)), iotest.ErrReader(errBoom))), nil
+	orig := artifactReader
+	t.Cleanup(func() { artifactReader = orig })
+	artifactReader = func(*os.File) io.Reader {
+		return io.MultiReader(bytes.NewReader(make([]byte, 10)), iotest.ErrReader(errBoom))
 	}
 	err := sendArtifacts(&out{w: io.Discard}, &wire.Hello{Op: "build", BuildOut: true}, t.TempDir(), d)
 	if !errors.Is(err, errBoom) {
 		t.Fatalf("a read error must surface as itself: %v", err)
+	}
+}
+
+// An open that fails for a reason other than "no longer there" is an error of
+// the run, not a skipped file (the stand-in returns a usable file with its
+// error, so ignoring the error would not crash but send the file).
+func TestSendArtifactsOpenFailure(t *testing.T) {
+	d := t.TempDir()
+	write(t, filepath.Join(d, "a"), make([]byte, 100), time.Time{})
+	orig := openArtifact
+	t.Cleanup(func() { openArtifact = orig })
+	openArtifact = func(p string) (*os.File, os.FileInfo, error) {
+		f, fi, _ := orig(p)
+		return f, fi, errBoom
+	}
+	err := sendArtifacts(&out{w: io.Discard}, &wire.Hello{Op: "build", BuildOut: true}, t.TempDir(), d)
+	if !errors.Is(err, errBoom) {
+		t.Fatalf("an open failure must surface as itself: %v", err)
 	}
 }
 
