@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -123,28 +125,82 @@ func createLockFile(path string) (*os.File, error) { return safeOpen(path, os.O_
 // openDir opens a directory to list it, refusing anything else.
 func openDir(path string) (*os.File, error) { return safeOpen(path, os.O_RDONLY, wantDir) }
 
-// makeRemovable gives the directory at path mode 0700 BEFORE it is listed, so a
-// directory the run left at 0000, 0100 or 0300 (no read permission: openDir
-// cannot open it) is reset like a 0555 one. A directory openDir can open is
-// chmod'ed on its descriptor. One it cannot is judged by Lstat: a symlink or
-// anything but a directory is refused, then chmod'ed by name. The standard
-// library has no fchmodat(AT_SYMLINK_NOFOLLOW) (and x/sys is on no import list),
-// so a swap of that name for a link between the Lstat and the chmod is not closed;
-// the run is the same user as the agent, so it gains nothing it cannot already do.
-func makeRemovable(path string) {
-	if f, err := openDir(path); err == nil {
-		_ = f.Chmod(0o700)
+// makeRemovable gives the directory at path (under base) mode 0700 BEFORE it is
+// listed, so a directory the run left at 0000, 0100 or 0300 (no read permission)
+// is reset like a 0555 one. The parent chain from base is resolved by
+// openParentRoot, never through a symlink. A directory that can be opened is
+// chmod'ed on its descriptor. One that cannot (no read permission) is chmod'ed
+// through the os.Root of its parent, which the standard library implements with
+// fchmodat(dirfd, name, mode, AT_SYMLINK_NOFOLLOW) on darwin and the BSDs, and on
+// Linux with fchmodat2 or, on a kernel older than 6.6, an O_PATH|O_NOFOLLOW
+// descriptor chmod'ed through /proc/self/fd (refused when /proc is not mounted:
+// there is no by-name fallback, the directory then stays and counts against the
+// cap). The name is never followed out of the parent: a link swapped in for it
+// after the Lstat is never chmod'ed itself, and a target outside the parent is
+// refused by the Root. What a swapped link can still reach is a sibling inside
+// the same parent, in the tree being deleted.
+func makeRemovable(base, path string) {
+	parent, name, err := openParentRoot(base, path)
+	if err != nil {
+		return
+	}
+	defer parent.Close()
+	if fi, err := parent.Lstat(name); err != nil || !fi.IsDir() {
+		return
+	}
+	if f, err := parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0); err == nil {
+		if fi, err := fstat(f); err == nil && fi.IsDir() {
+			_ = f.Chmod(0o700)
+		}
 		f.Close()
 		return
 	}
-	if fi, err := os.Lstat(path); err == nil && fi.IsDir() {
-		chmodByName(path)
-	}
+	beforeChmod()
+	_ = chmodInRoot(parent, name)
 }
 
-// chmodByName is the by-name fallback of makeRemovable, a variable so a test
-// can observe that a directory openDir can open never takes it.
-var chmodByName = func(path string) { _ = os.Chmod(path, 0o700) }
+// openParentRoot resolves path, which must lie under base, one component at a
+// time from base: every directory between them must be a real directory (a
+// symlink there is refused, never followed), and each step is an os.Root, so a
+// component swapped for a link after its check can still not lead out of the
+// tree. It returns the Root of path's parent and path's own name. base itself is
+// trusted (the caller guards it); when path is base, the Root is its parent's.
+func openParentRoot(base, path string) (*os.Root, string, error) {
+	rel, err := filepath.Rel(base, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, "", fmt.Errorf("%s is not under %s", path, base)
+	}
+	if rel == "." {
+		base, rel = filepath.Dir(base), filepath.Base(base)
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	cur, err := os.OpenRoot(base)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, c := range parts[:len(parts)-1] {
+		fi, err := cur.Lstat(c)
+		if err != nil || !fi.IsDir() {
+			cur.Close()
+			return nil, "", fmt.Errorf("%s: %q is not a real directory", path, c)
+		}
+		next, err := cur.OpenRoot(c)
+		cur.Close()
+		if err != nil {
+			return nil, "", err
+		}
+		cur = next
+	}
+	return cur, parts[len(parts)-1], nil
+}
+
+// chmodInRoot and beforeChmod are variables so a test can observe that a
+// directory openDir can open never takes the Root path, and swap the name
+// between the check and the chmod.
+var (
+	chmodInRoot = func(r *os.Root, name string) error { return r.Chmod(name, 0o700) }
+	beforeChmod = func() {}
+)
 
 // openRead opens a regular file to read it.
 func openRead(path string) (*os.File, error) { return safeOpen(path, os.O_RDONLY, wantFile) }

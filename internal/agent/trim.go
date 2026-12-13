@@ -119,7 +119,7 @@ func removeWritable(path string) error {
 		if err == nil && d.IsDir() {
 			// before the walk lists it: a directory at mode 0000 cannot be listed
 			// (or opened) until its mode is reset by name.
-			makeRemovable(p)
+			makeRemovable(path, p)
 		}
 		return nil
 	})
@@ -324,10 +324,40 @@ func modUnits(root string) []cacheUnit {
 func trimCaches(base string, now time.Time, p GCPolicy) error {
 	var errs []error
 	if p.ModMax > 0 || p.ModAge > 0 {
-		errs = append(errs, trimUnits(modUnits(filepath.Join(base, "gomod")), now, p.ModAge, p.ModMax))
+		if err := realChain(base, "gomod", "cache", "vcs"); err != nil {
+			errs = append(errs, err)
+		} else {
+			errs = append(errs, trimUnits(modUnits(filepath.Join(base, "gomod")), now, p.ModAge, p.ModMax))
+		}
 	}
 	if p.FuzzMax > 0 || p.FuzzAge > 0 {
-		errs = append(errs, trimUnits(fileUnits(filepath.Join(base, "gocache", "fuzz")), now, p.FuzzAge, p.FuzzMax))
+		if err := realChain(base, "gocache", "fuzz"); err != nil {
+			errs = append(errs, err)
+		} else {
+			errs = append(errs, trimUnits(fileUnits(filepath.Join(base, "gocache", "fuzz")), now, p.FuzzAge, p.FuzzMax))
+		}
 	}
 	return errors.Join(errs...)
+}
+
+// realChain refuses a cache root that a run turned into a symlink: openDir's
+// O_NOFOLLOW guards the last component only, so a listing of base/gomod/cache/vcs
+// through a base/gomod/cache that is a link would walk, measure and delete
+// outside base. Each component below base is lstat'd; one that exists and is not
+// a real directory refuses the whole root (a missing one is fine: nothing to trim).
+func realChain(base string, rel ...string) error {
+	cur := base
+	for _, c := range rel {
+		cur = filepath.Join(cur, c)
+		fi, err := os.Lstat(cur)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return nil
+		case err != nil:
+			return err
+		case !fi.IsDir():
+			return fmt.Errorf("%s is not a real directory (a symlink or a file): the cache under it is not trimmed", cur)
+		}
+	}
+	return nil
 }

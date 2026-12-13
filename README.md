@@ -223,9 +223,22 @@ failure) is reported as 75.
   (`gc.stamp`), removes run directories older than 24 hours and unused blobs,
   and caps `runs/` at 8 GiB by evicting the oldest finished run directories
   first. A directory a build or test left unreadable (mode 000, 100, 300) is
-  made removable by name, through its descriptor and never through a symlink in
-  the last path component, before it is listed, so it cannot pin the cap. A
-  symlink in a parent component is not covered yet (go-fleettools/offload#15).
+  made removable before it is listed, so it cannot pin the cap. The path is
+  resolved one component at a time from the tree being removed through an
+  `os.Root` (a symlink on the way is refused, and a component swapped for one
+  after its check cannot lead out of the tree); a directory that can be opened
+  is chmod'ed on its descriptor, one that cannot by `fchmodat` with
+  `AT_SYMLINK_NOFOLLOW` on its parent's `os.Root` (macOS and the BSDs; Linux
+  uses `fchmodat2`, or an `O_PATH|O_NOFOLLOW` descriptor through
+  `/proc/self/fd`, and refuses when neither exists: the directory then stays).
+  There is no by-name fallback. Limit: the standard library documents that a
+  `Root.Chmod` on Unix can race; a name swapped for a link after the check is
+  never chmod'ed itself and never followed out of its parent, but a link to a
+  sibling inside the same parent, in the tree being deleted, can be. The cache
+  trim also refuses a cache root (`gomod/cache/vcs`, `gocache/fuzz`) that has
+  a symlink on the way below the agent base, and trims nothing under it. Limit:
+  the units found under a checked root are then removed by path, so a link
+  swapped in for the root between the check and the removal is not caught.
 - With `-o dir/`, a build result is written only under a plain file name: never
   a Go source file (`*.go`), `go.mod`, `go.sum`, `go.work`, a makefile
   (`makefile`, `GNUmakefile`, `BSDmakefile`) or `*.mk`, nor any file the go
