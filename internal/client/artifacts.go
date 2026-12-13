@@ -189,16 +189,31 @@ func buildResultName(name string) bool {
 
 // buildInputName says whether a name is one the next go or make run would
 // read as input: a Go source file (a planted zz_init_test.go runs code in the
-// next `go test`), go.mod, go.sum, go.work, or a makefile. With `-o dir/` a
-// hostile agent chooses the names, so a build result may not take them; a
+// next `go test`), go.mod, go.sum, go.work, a makefile, or any file the go
+// command reads from a package directory (`go help filetype`). With `-o dir/`
+// a hostile agent chooses the names, so a build result may not take them; a
 // real binary is named after its package and has none of these shapes.
 func buildInputName(name string) bool {
 	l := strings.ToLower(name)
 	switch l {
-	case "go.mod", "go.sum", "go.work", "go.work.sum", "makefile", "gnumakefile":
+	case "go.mod", "go.sum", "go.work", "go.work.sum", "makefile", "gnumakefile", "bsdmakefile":
 		return true
 	}
-	return strings.HasSuffix(l, ".go") || strings.HasSuffix(l, ".mk")
+	// The list is lowered, so .S and .s, .C and .c collapse: both are refused.
+	for _, ext := range buildInputExts {
+		if strings.HasSuffix(l, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildInputExts is every extension `go help filetype` says the go command
+// reads (lowercase), plus .go and .mk.
+var buildInputExts = []string{
+	".go", ".mk",
+	".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".m",
+	".s", ".sx", ".swig", ".swigcxx", ".syso",
 }
 
 // replaceable says whether an existing file may be replaced by a build

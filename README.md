@@ -111,11 +111,15 @@ failure) is reported as 75.
   (`gc.stamp`), removes run directories older than 24 hours and unused blobs,
   and caps `runs/` at 8 GiB by evicting the oldest finished run directories
   first. A directory a build or test left unreadable (mode 000, 100, 300) is
-  made removable by name, through its descriptor and never through a symlink,
-  before it is listed, so it cannot pin the cap.
+  made removable by name, through its descriptor and never through a symlink in
+  the last path component, before it is listed, so it cannot pin the cap. A
+  symlink in a parent component is not covered yet (go-fleettools/offload#15).
 - With `-o dir/`, a build result is written only under a plain file name: never
-  a Go source file (`*.go`), `go.mod`, `go.sum`, `go.work`, a makefile or
-  `*.mk` (a planted `zz_init_test.go` would run in your next `go test`), and
+  a Go source file (`*.go`), `go.mod`, `go.sum`, `go.work`, a makefile
+  (`makefile`, `GNUmakefile`, `BSDmakefile`) or `*.mk`, nor any file the go
+  command reads from a package directory (`go help filetype`: `.c .h .cc .cpp
+  .cxx .hh .hpp .hxx .m .s .S .sx .swig .swigcxx .syso`; a planted
+  `zz_init_test.go` or `.c` constructor would run in your next `go test`), and
   on Windows never a device name, including `COM¹`..`COM³` and `LPT¹`..`LPT³`.
 - Every run holds an exclusive lock on `.run.lock` in its directory for its
   whole life. The collector never evicts a run whose lock is held, however old
