@@ -82,9 +82,6 @@ var sha256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // Packages offload and the fleet's builds need on a host.
 var provisionPackages = []string{"git", "gcc", "curl", "ca-certificates"}
 
-// cacheMount is the path, under $HOME, of the data volume.
-const cacheMount = ".cache"
-
 const volumeLabel = "offload-cache"
 
 // goScript downloads the SDK, refuses a SHA-256 mismatch and moves it into
@@ -105,11 +102,40 @@ mv "$t/x/go" "$d/go$v"`
 const cacheEmptyScript = `[ -z "$(ls -A "$HOME/.cache" 2>/dev/null)" ] || exit 5`
 
 // mkfsScript formats only a device that carries no filesystem and no partition
-// table signature, whatever the caller probed.
+// table signature, whatever the caller probed. A device is blank only when
+// blkid says so: exit 2 (nothing found) with no output. sh -e ignores a failing
+// command substitution inside a test, so the status is captured by hand and
+// every other answer (exit 8 ambivalent, 4 error, 127 absent...) is a refusal
+// (exit 7), never a licence to format.
 const mkfsScript = `dev=$1
-[ -z "$(sudo -n blkid -p -o value -s TYPE "$dev")" ] || { echo "$dev already carries a filesystem" >&2; exit 6; }
-[ -z "$(sudo -n blkid -p -o value -s PTTYPE "$dev")" ] || { echo "$dev already carries a partition table" >&2; exit 6; }
+probe() {
+	rc=0; out=$(sudo -n blkid -p -o value -s "$1" "$dev") || rc=$?
+	if [ "$rc" = 2 ] && [ -z "$out" ]; then return 0; fi
+	if [ "$rc" = 0 ] && [ -n "$out" ]; then echo "$dev already carries a $2" >&2; exit 6; fi
+	echo "cannot tell whether $dev is blank (blkid $1 exit $rc)" >&2; exit 7
+}
+probe TYPE filesystem
+probe PTTYPE "partition table"
 sudo -n mkfs.ext4 -q -L offload-cache "$dev"`
+
+// mountProbeScript says whether ~/.cache is a mount point. mountpoint(1) exits 0
+// for a mount point and 32 for a directory that is not one; any other status is
+// an error. A missing ~/.cache makes mountpoint fail with 1, which is not "not
+// mounted" either, so it is told apart here with exit 10. Exits: 0 the labelled
+// ext4 volume is mounted and owned by the user; 10 no ~/.cache; 32 not a mount
+// point; 11 a mount point that is not the offload-cache ext4 volume (tmpfs,
+// another disk); 12 the right volume, owned by someone else (an earlier chown
+// failed); 13 mountpoint itself failed.
+const mountProbeScript = `c="$HOME/.cache"
+[ -e "$c" ] || exit 10
+rc=0; mountpoint -q "$c" || rc=$?
+[ "$rc" = 0 ] || { [ "$rc" = 32 ] && exit 32; echo "mountpoint $c failed (exit $rc)" >&2; exit 13; }
+src=$(findmnt -n -o SOURCE -T "$c"); fst=$(findmnt -n -o FSTYPE -T "$c")
+[ "$fst" = ext4 ] && [ "$(lsblk -n -o LABEL "$src")" = offload-cache ] || { echo "$c is mounted from $src ($fst), not the offload-cache volume" >&2; exit 11; }
+[ "$(stat -c %u "$c")" = "$(id -u)" ] || exit 12`
+
+// chownScript hands the mounted volume to the user.
+const chownScript = `sudo -n chown "$(id -u):$(id -g)" "$HOME/.cache"`
 
 // mountScript mounts the labelled volume on ~/.cache, persistently.
 const mountScript = `mkdir -p "$HOME/.cache"
@@ -148,14 +174,65 @@ func (d lsblkDevice) fstype() string {
 
 var devNameRE = regexp.MustCompile(`^[a-z][a-z0-9]{0,31}$`)
 
+// checkDeviceKeys refuses a device object whose mountpoints or fstype key is
+// absent, or in which any key is repeated: encoding/json keeps the last of a
+// repeated key and leaves an absent one at its zero value, which would read as
+// "unmounted" and "no filesystem". Keys are compared the way encoding/json
+// matches them, ignoring case.
+func checkDeviceKeys(raw json.RawMessage) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return errors.New("a block device is not an object")
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		// One home for a decoder error: they are sticky, so a failed Token
+		// makes Decode fail with the same error, and either one reaching the
+		// check below is a refusal.
+		t, err := dec.Token()
+		var skip json.RawMessage
+		if err == nil {
+			err = dec.Decode(&skip)
+		}
+		if err != nil {
+			return err
+		}
+		k, _ := t.(string)
+		k = strings.ToLower(k)
+		if seen[k] {
+			return fmt.Errorf("block device key %q is repeated", k)
+		}
+		seen[k] = true
+	}
+	for _, k := range []string{"mountpoints", "fstype"} {
+		if !seen[k] {
+			return fmt.Errorf("block device has no %q column", k)
+		}
+	}
+	return nil
+}
+
 // pickVolume reads lsblk's JSON and decides what to do with the data volume.
 // Candidates are whole disks without partitions and without a mount. Exactly
 // one must exist: one that already holds ext4 labelled offload-cache is only
 // mounted; one with no filesystem is formatted.
 func pickVolume(raw []byte) (dev string, format bool, err error) {
-	var out lsblkOut
-	if err := json.Unmarshal(raw, &out); err != nil {
+	var top struct {
+		Blockdevices []json.RawMessage `json:"blockdevices"`
+	}
+	if err := json.Unmarshal(raw, &top); err != nil {
 		return "", false, fmt.Errorf("cannot read lsblk: %w", err)
+	}
+	var out lsblkOut
+	for _, rd := range top.Blockdevices {
+		if err := checkDeviceKeys(rd); err != nil {
+			return "", false, fmt.Errorf("cannot read lsblk: %w", err)
+		}
+		var d lsblkDevice
+		if err := json.Unmarshal(rd, &d); err != nil {
+			return "", false, fmt.Errorf("cannot read lsblk: %w", err)
+		}
+		out.Blockdevices = append(out.Blockdevices, d)
 	}
 	type cand struct {
 		dev    string
@@ -180,6 +257,20 @@ func pickVolume(raw []byte) (dev string, format bool, err error) {
 		return cs[0].dev, cs[0].format, nil
 	}
 	return "", false, fmt.Errorf("%d candidate data volumes; refusing to choose", len(cs))
+}
+
+// allInstalled reports whether dpkg-query printed n status lines, all "ii".
+func allInstalled(out []byte, n int) bool {
+	lines := strings.Fields(string(out))
+	if len(lines) != n {
+		return false
+	}
+	for _, l := range lines {
+		if l != "ii" {
+			return false
+		}
+	}
+	return true
 }
 
 func exitCode(err error) (int, bool) {
@@ -221,11 +312,13 @@ func Provision(ctx context.Context, r Remote, p Plan) ([]Step, error) {
 	}
 
 	// Packages.
-	_, err = r.Run(ctx, append([]string{"dpkg", "-s"}, provisionPackages...))
+	// dpkg -s exits 0 for a removed-but-not-purged package (rc), so the
+	// status of each one is read and only "ii" counts as installed.
+	pout, err := r.Run(ctx, append([]string{"dpkg-query", "-W", "-f", "${db:Status-Abbrev}\\n"}, provisionPackages...))
 	switch code, isRun := exitCode(err); {
-	case err == nil:
+	case err == nil && allInstalled(pout, len(provisionPackages)):
 		steps = append(steps, Step{Name: "packages", Detail: strings.Join(provisionPackages, ", ") + " installed"})
-	case isRun && code == 1:
+	case err == nil || isRun && code == 1:
 		env := []string{"sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "DPkg::Lock::Timeout=900"}
 		if _, err := r.Run(ctx, append(append([]string{}, env...), "update")); err != nil {
 			return steps, fail("apt-get update", err)
@@ -264,11 +357,18 @@ func Provision(ctx context.Context, r Remote, p Plan) ([]Step, error) {
 	}
 
 	// Data volume on ~/.cache.
-	_, err = r.Run(ctx, []string{"mountpoint", "-q", cacheMount})
+	_, err = r.Run(ctx, []string{"sh", "-ec", mountProbeScript})
 	switch code, isRun := exitCode(err); {
 	case err == nil:
-		steps = append(steps, Step{Name: "volume", Detail: "~/.cache is a mount point"})
-	case isRun && (code == 1 || code == 32): // 1: not a mount point; 32: no such directory
+		steps = append(steps, Step{Name: "volume", Detail: "~/.cache is the " + volumeLabel + " volume"})
+	case isRun && code == 11:
+		return steps, &Error{wire.CodeSetup, "~/.cache is a mount point, but not the " + volumeLabel + " ext4 volume; refusing to use it"}
+	case isRun && code == 12:
+		if _, err := r.Run(ctx, []string{"sh", "-ec", chownScript}); err != nil {
+			return steps, fail("chown", err)
+		}
+		steps = append(steps, Step{Name: "volume", Changed: true, Detail: "~/.cache was not owned by the user; chowned"})
+	case isRun && (code == 10 || code == 32): // 10: no ~/.cache yet; 32: a directory that is not a mount point
 		if _, err := r.Run(ctx, []string{"sh", "-ec", cacheEmptyScript}); err != nil {
 			if c, ok := exitCode(err); ok && c == 5 {
 				return steps, &Error{wire.CodeSetup, "~/.cache holds files and is not a mount point; refusing to mount over it"}

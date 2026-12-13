@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,7 +26,9 @@ func httpGoReleases(ctx context.Context) (io.ReadCloser, error) {
 		cancel()
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	c := *http.DefaultClient
+	c.CheckRedirect = httpsOnly
+	resp, err := c.Do(req)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -36,6 +39,18 @@ func httpGoReleases(ctx context.Context) (io.ReadCloser, error) {
 		return nil, fmt.Errorf("go.dev answered %s", resp.Status)
 	}
 	return &limitedBody{io.LimitReader(resp.Body, goReleasesLimit), resp.Body, cancel}, nil
+}
+
+// httpsOnly refuses a redirect to anything but https, so a checksum is never
+// taken from a downgraded connection, and keeps net/http's limit of 10 hops.
+func httpsOnly(req *http.Request, via []*http.Request) error {
+	if req.URL.Scheme != "https" {
+		return fmt.Errorf("refusing a redirect to %s", req.URL.Redacted())
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
 }
 
 type limitedBody struct {

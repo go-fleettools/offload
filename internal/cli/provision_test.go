@@ -26,6 +26,9 @@ type fakeHost struct {
 	goOut     string
 	goExit    int // exit code of the installer script
 	mounted   bool
+	chowned   bool   // ~/.cache is owned by the user
+	foreign   bool   // ~/.cache is mounted from something that is not the volume
+	pkgStatus string // dpkg-query status of the last package, "" = ii
 	cacheFull bool
 	lsblk     string
 	blkidType string
@@ -37,10 +40,14 @@ func (f *fakeHost) Run(_ context.Context, argv []string) ([]byte, error) {
 	switch argv[0] {
 	case "uname":
 		return []byte(f.arch + "\n"), nil
-	case "dpkg":
+	case "dpkg-query":
 		if !f.pkgs {
-			return nil, rc(1)
+			return []byte("ii \n"), rc(1)
 		}
+		if f.pkgStatus != "" {
+			return []byte(strings.Repeat("ii \n", 3) + f.pkgStatus + "\n"), nil
+		}
+		return []byte(strings.Repeat("ii \n", 4)), nil
 	case "sudo":
 		if argv[4] == "apt-get" && argv[len(argv)-1] != "update" {
 			f.pkgs = true
@@ -50,10 +57,6 @@ func (f *fakeHost) Run(_ context.Context, argv []string) ([]byte, error) {
 			return nil, rc(127)
 		}
 		return []byte(f.goOut), nil
-	case "mountpoint":
-		if !f.mounted {
-			return nil, rc(32)
-		}
 	case "lsblk":
 		return []byte(f.lsblk), nil
 	case "sh":
@@ -63,12 +66,23 @@ func (f *fakeHost) Run(_ context.Context, argv []string) ([]byte, error) {
 				return nil, rc(f.goExit)
 			}
 			f.goOK, f.goOut = true, "go version go1.27.5 linux/amd64\n"
+		case strings.HasPrefix(argv[2], `c="$HOME`): // mount probe
+			switch {
+			case !f.mounted:
+				return nil, rc(32)
+			case f.foreign:
+				return nil, rc(11)
+			case !f.chowned:
+				return nil, rc(12)
+			}
+		case strings.HasPrefix(argv[2], "sudo -n chown"):
+			f.chowned = true
 		case strings.HasPrefix(argv[2], "[ -z"):
 			if f.cacheFull {
 				return nil, rc(5)
 			}
 		case strings.HasPrefix(argv[2], "mkdir -p"):
-			f.mounted = true
+			f.mounted, f.chowned = true, true
 		}
 	}
 	return nil, nil
@@ -125,6 +139,9 @@ func TestProvisionFreshThenIdempotent(t *testing.T) {
 	for _, c := range f.calls[n:] {
 		switch c[0] {
 		case "sh", "sudo":
+			if c[0] == "sh" && strings.HasPrefix(c[2], `c="$HOME`) {
+				continue // the read-only mount probe
+			}
 			t.Errorf("second run mutated: %v", c)
 		}
 	}
