@@ -36,7 +36,7 @@ func httpGoReleases(ctx context.Context) (io.ReadCloser, error) {
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
 		cancel()
-		return nil, fmt.Errorf("go.dev answered %s", resp.Status)
+		return nil, fmt.Errorf("go.dev answered HTTP %d", resp.StatusCode)
 	}
 	return &limitedBody{io.LimitReader(resp.Body, goReleasesLimit), resp.Body, cancel}, nil
 }
@@ -70,7 +70,8 @@ func provisionCmd(d Deps) *cobra.Command {
 the Go SDK at ~/sdk/go<VERSION> (its SHA-256 is read from go.dev and a
 mismatch is refused), git, gcc, curl, and the data volume on ~/.cache (formatted
 only when it carries no filesystem at all, never reformatted). Idempotent: a
-second run changes nothing and says so. Both flags are required; no default
+second run changes nothing and says so. Data blkid cannot recognise (plain
+dm-crypt, a raw database device) looks blank to it: check the spare disk. Both flags are required; no default
 host is assumed.`,
 		Args: func(_ *cobra.Command, args []string) error {
 			if len(args) != 0 {

@@ -20,7 +20,8 @@ disable `StrictHostKeyChecking`; `osvm hostkeys` pins a new server). Both flags
 are required; there is no default host. It:
 
 - installs `git`, `gcc`, `curl` and `ca-certificates` with `sudo -n apt-get`
-  when `dpkg -s` says one is missing;
+  when `dpkg-query` does not report each as installed (status `i`, blank
+  error flag; a held package counts as installed);
 - installs `~/sdk/go<VERSION>`: the SHA-256 is read from
   `https://go.dev/dl/?mode=json` on this machine, the archive is downloaded
   on the host and a mismatch is refused (exit 77, nothing installed); an
@@ -30,7 +31,12 @@ are required; there is no default host. It:
   no mount and no filesystem (it is formatted ext4, label `offload-cache`,
   after `blkid` is re-checked) or already carries ext4 `offload-cache` (then
   it is only mounted). A disk with any other filesystem is never touched.
-  An `/etc/fstab` line with `nofail` makes the mount survive a reboot.
+  The volume is mounted by UUID, and an `/etc/fstab` line with
+  `nosuid,nodev,nofail` makes the mount survive a reboot. The device is read
+  before every decision and again right before `mkfs`; an unreadable device,
+  an unlistable `~/.cache` or a second device carrying the label is refused.
+  Caveat: data `blkid` cannot recognise (plain dm-crypt, a raw database
+  device) looks blank to it, so check that the spare disk is really unused.
 
 It is idempotent: a second run prints `nothing changed on HOST`. Every remote
 argument is single-quoted; the fixed scripts take their values as positional

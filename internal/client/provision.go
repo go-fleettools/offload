@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/go-fleettools/offload/internal/wire"
 )
@@ -91,7 +92,7 @@ const goScript = `v=$1; want=$2; d=sdk
 [ ! -e "$d/go$v" ] || { echo "$d/go$v exists but does not run; remove it by hand" >&2; exit 4; }
 mkdir -p "$d"
 t=$(mktemp -d "$d/.provision.XXXXXX"); trap 'rm -rf "$t"' EXIT
-curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 900 -o "$t/go.tgz" "https://go.dev/dl/go$v.linux-amd64.tar.gz"
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 900 --max-filesize 536870912 -o "$t/go.tgz" "https://go.dev/dl/go$v.linux-amd64.tar.gz"
 echo "$want  $t/go.tgz" | sha256sum -c - >/dev/null 2>&1 || { echo "sha256 of the download is not $want" >&2; exit 3; }
 mkdir "$t/x"; tar -xzf "$t/go.tgz" -C "$t/x"
 [ -x "$t/x/go/bin/go" ] || { echo "the archive holds no go/bin/go" >&2; exit 5; }
@@ -99,15 +100,23 @@ mv "$t/x/go" "$d/go$v"`
 
 // cacheEmptyScript refuses a ~/.cache that holds files: mounting over it would
 // hide them.
-const cacheEmptyScript = `[ -z "$(ls -A "$HOME/.cache" 2>/dev/null)" ] || exit 5`
+// A ~/.cache that cannot be listed is not an empty one: exit 5 as well.
+const cacheEmptyScript = `[ -d "$HOME/.cache" ] || exit 0
+l=$(ls -A "$HOME/.cache") || exit 5
+[ -z "$l" ] || exit 5`
 
 // mkfsScript formats only a device that carries no filesystem and no partition
 // table signature, whatever the caller probed. A device is blank only when
 // blkid says so: exit 2 (nothing found) with no output. sh -e ignores a failing
 // command substitution inside a test, so the status is captured by hand and
 // every other answer (exit 8 ambivalent, 4 error, 127 absent...) is a refusal
-// (exit 7), never a licence to format.
+// (exit 7), never a licence to format. blkid also exits 2 with no output for a
+// device it cannot open (missing node, no permission), so the device is first
+// read (one block, which fails on a missing, unreadable or non-device path) and
+// read again right before mkfs.
 const mkfsScript = `dev=$1
+readable() { sudo -n dd if="$dev" bs=4096 count=1 of=/dev/null 2>/dev/null || { echo "cannot read $dev" >&2; exit 7; }; }
+readable
 probe() {
 	rc=0; out=$(sudo -n blkid -p -o value -s "$1" "$dev") || rc=$?
 	if [ "$rc" = 2 ] && [ -z "$out" ]; then return 0; fi
@@ -116,6 +125,7 @@ probe() {
 }
 probe TYPE filesystem
 probe PTTYPE "partition table"
+readable
 sudo -n mkfs.ext4 -q -L offload-cache "$dev"`
 
 // mountProbeScript says whether ~/.cache is a mount point. mountpoint(1) exits 0
@@ -135,13 +145,19 @@ src=$(findmnt -n -o SOURCE -T "$c"); fst=$(findmnt -n -o FSTYPE -T "$c")
 [ "$(stat -c %u "$c")" = "$(id -u)" ] || exit 12`
 
 // chownScript hands the mounted volume to the user.
-const chownScript = `sudo -n chown "$(id -u):$(id -g)" "$HOME/.cache"`
+const chownScript = `sudo -n chown -h "$(id -u):$(id -g)" "$HOME/.cache"`
 
-// mountScript mounts the labelled volume on ~/.cache, persistently.
-const mountScript = `mkdir -p "$HOME/.cache"
-grep -q "^LABEL=offload-cache " /etc/fstab || echo "LABEL=offload-cache $HOME/.cache ext4 defaults,nofail 0 2" | sudo -n tee -a /etc/fstab >/dev/null
+// mountScript mounts the selected device on ~/.cache, persistently. The fstab
+// entry names the device by UUID, not by label: another device carrying the
+// label could otherwise be the one mounted and chowned. nosuid,nodev: the
+// volume holds build caches, never device nodes or setuid programs.
+const mountScript = `dev=$1
+uuid=$(sudo -n blkid -p -o value -s UUID "$dev") || uuid=
+case "$uuid" in ""|*[!0-9A-Fa-f-]*) echo "cannot read the UUID of $dev" >&2; exit 7;; esac
+mkdir -p "$HOME/.cache"
+grep -q "^UUID=$uuid " /etc/fstab || echo "UUID=$uuid $HOME/.cache ext4 defaults,nosuid,nodev,nofail 0 2" | sudo -n tee -a /etc/fstab >/dev/null
 sudo -n mount "$HOME/.cache"
-sudo -n chown "$(id -u):$(id -g)" "$HOME/.cache"`
+sudo -n chown -h "$(id -u):$(id -g)" "$HOME/.cache"`
 
 type lsblkDevice struct {
 	Name        string          `json:"name"`
@@ -178,7 +194,8 @@ var devNameRE = regexp.MustCompile(`^[a-z][a-z0-9]{0,31}$`)
 // absent, or in which any key is repeated: encoding/json keeps the last of a
 // repeated key and leaves an absent one at its zero value, which would read as
 // "unmounted" and "no filesystem". Keys are compared the way encoding/json
-// matches them, ignoring case.
+// matches them: by Unicode simple case folding (so "mountpointſ", with U+017F,
+// is the same key as "mountpoints"), see foldKey.
 func checkDeviceKeys(raw json.RawMessage) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
@@ -186,9 +203,10 @@ func checkDeviceKeys(raw json.RawMessage) error {
 	}
 	seen := map[string]bool{}
 	for dec.More() {
-		// One home for a decoder error: they are sticky, so a failed Token
-		// makes Decode fail with the same error, and either one reaching the
-		// check below is a refusal.
+		// One home for a decoder error. Decode is never called after a
+		// failed Token (whether the decoder keeps a Token error differs
+		// between encoding/json implementations), so the first error of
+		// either call is the one returned, and it is a refusal.
 		t, err := dec.Token()
 		var skip json.RawMessage
 		if err == nil {
@@ -198,14 +216,14 @@ func checkDeviceKeys(raw json.RawMessage) error {
 			return err
 		}
 		k, _ := t.(string)
-		k = strings.ToLower(k)
+		k = foldKey(k)
 		if seen[k] {
 			return fmt.Errorf("block device key %q is repeated", k)
 		}
 		seen[k] = true
 	}
 	for _, k := range []string{"mountpoints", "fstype"} {
-		if !seen[k] {
+		if !seen[foldKey(k)] {
 			return fmt.Errorf("block device has no %q column", k)
 		}
 	}
@@ -225,14 +243,21 @@ func pickVolume(raw []byte) (dev string, format bool, err error) {
 	}
 	var out lsblkOut
 	for _, rd := range top.Blockdevices {
-		if err := checkDeviceKeys(rd); err != nil {
-			return "", false, fmt.Errorf("cannot read lsblk: %w", err)
-		}
 		var d lsblkDevice
 		if err := json.Unmarshal(rd, &d); err != nil {
 			return "", false, fmt.Errorf("cannot read lsblk: %w", err)
 		}
 		out.Blockdevices = append(out.Blockdevices, d)
+	}
+	// Every device of the tree is key-checked here (labelCount does it), so a
+	// repeated or folded column is refused before any candidate is chosen.
+	n := 0
+	for _, rd := range top.Blockdevices {
+		c, err := labelCount(rd, 0)
+		if err != nil {
+			return "", false, fmt.Errorf("cannot read lsblk: %w", err)
+		}
+		n += c
 	}
 	type cand struct {
 		dev    string
@@ -254,19 +279,76 @@ func pickVolume(raw []byte) (dev string, format bool, err error) {
 	case 0:
 		return "", false, errors.New("no unused data volume found (a whole disk with no partitions, no mount, and either no filesystem or ext4 labelled " + volumeLabel + ")")
 	case 1:
+		// Only the chosen disk may carry the label, anywhere in the tree: a
+		// partition or a mounted disk labelled the same is a second claimant
+		// that a mount by label could resolve to.
+		want := 0
+		if !cs[0].format {
+			want = 1
+		}
+		if n != want {
+			return "", false, fmt.Errorf("%d devices carry the label %s besides the chosen disk; refusing to choose", n-want, volumeLabel)
+		}
 		return cs[0].dev, cs[0].format, nil
 	}
 	return "", false, fmt.Errorf("%d candidate data volumes; refusing to choose", len(cs))
 }
 
-// allInstalled reports whether dpkg-query printed n status lines, all "ii".
+// labelCount counts the devices of one lsblk subtree (the device itself and
+// every descendant) whose label is the offload volume's. The depth is bounded.
+func labelCount(raw json.RawMessage, depth int) (int, error) {
+	if depth > 8 {
+		return 0, errors.New("block devices nest too deeply")
+	}
+	if err := checkDeviceKeys(raw); err != nil {
+		return 0, err
+	}
+	var d struct {
+		Label    *string           `json:"label"`
+		Children []json.RawMessage `json:"children"`
+	}
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return 0, err
+	}
+	n := 0
+	if d.Label != nil && *d.Label == volumeLabel {
+		n++
+	}
+	for _, c := range d.Children {
+		k, err := labelCount(c, depth+1)
+		if err != nil {
+			return 0, err
+		}
+		n += k
+	}
+	return n, nil
+}
+
+// foldKey maps a key to the smallest rune of each rune's simple-folding orbit,
+// so two keys that encoding/json would match (strings.EqualFold) share a form.
+func foldKey(s string) string {
+	return strings.Map(func(r rune) rune {
+		m := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < m {
+				m = f
+			}
+		}
+		return m
+	}, s)
+}
+
+// allInstalled reports whether dpkg-query printed n ${db:Status-Abbrev} lines,
+// each of three characters (want, status, error flag) with status "i"
+// (installed) and a blank error flag. The want column is free: a package put
+// on hold with apt-mark reads "hi " and is installed.
 func allInstalled(out []byte, n int) bool {
-	lines := strings.Fields(string(out))
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
 	if len(lines) != n {
 		return false
 	}
 	for _, l := range lines {
-		if l != "ii" {
+		if len(l) != 3 || l[1] != 'i' || l[2] != ' ' {
 			return false
 		}
 	}
@@ -313,7 +395,8 @@ func Provision(ctx context.Context, r Remote, p Plan) ([]Step, error) {
 
 	// Packages.
 	// dpkg -s exits 0 for a removed-but-not-purged package (rc), so the
-	// status of each one is read and only "ii" counts as installed.
+	// status of each one is read and only status "i" with a blank error flag
+	// counts as installed (a held package, "hi ", is installed).
 	pout, err := r.Run(ctx, append([]string{"dpkg-query", "-W", "-f", "${db:Status-Abbrev}\\n"}, provisionPackages...))
 	switch code, isRun := exitCode(err); {
 	case err == nil && allInstalled(pout, len(provisionPackages)):
@@ -371,7 +454,7 @@ func Provision(ctx context.Context, r Remote, p Plan) ([]Step, error) {
 	case isRun && (code == 10 || code == 32): // 10: no ~/.cache yet; 32: a directory that is not a mount point
 		if _, err := r.Run(ctx, []string{"sh", "-ec", cacheEmptyScript}); err != nil {
 			if c, ok := exitCode(err); ok && c == 5 {
-				return steps, &Error{wire.CodeSetup, "~/.cache holds files and is not a mount point; refusing to mount over it"}
+				return steps, &Error{wire.CodeSetup, "~/.cache holds files (or cannot be listed) and is not a mount point; refusing to mount over it"}
 			}
 			return steps, fail("~/.cache", err)
 		}
@@ -390,7 +473,7 @@ func Provision(ctx context.Context, r Remote, p Plan) ([]Step, error) {
 			}
 			detail = "formatted " + dev + " (ext4, label " + volumeLabel + ") and mounted"
 		}
-		if _, err := r.Run(ctx, []string{"sh", "-ec", mountScript}); err != nil {
+		if _, err := r.Run(ctx, []string{"sh", "-ec", mountScript, "provision", dev}); err != nil {
 			return steps, fail("mount", err)
 		}
 		steps = append(steps, Step{Name: "volume", Changed: true, Detail: detail + " on ~/.cache"})

@@ -13,7 +13,7 @@ type chownFails struct{ *fakeHost }
 
 func (c chownFails) Run(ctx context.Context, argv []string) ([]byte, error) {
 	out, err := c.fakeHost.Run(ctx, argv)
-	if argv[0] == "sh" && strings.HasPrefix(argv[2], "mkdir -p") {
+	if argv[0] == "sh" && strings.HasPrefix(argv[2], "dev=$1\nuuid=") {
 		c.fakeHost.chowned = false // the mount happened, the chown did not
 		return out, &client.RunError{Code: 1, Stderr: "sudo: a password is required"}
 	}

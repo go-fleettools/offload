@@ -22,8 +22,15 @@ func sec14Bin(t *testing.T, dir, name, body string) {
 // DEV) with stand-ins for sudo, blkid and mkfs.ext4, and reports whether
 // mkfs.ext4 was reached.
 func runMkfs(t *testing.T, blkid string) (formatted bool, code int, stderr string) {
+	return runMkfsDD(t, blkid, `exit 0`)
+}
+
+// runMkfsDD also stands in for dd, which the script uses to prove that the
+// device can be read.
+func runMkfsDD(t *testing.T, blkid, dd string) (formatted bool, code int, stderr string) {
 	t.Helper()
 	dir := t.TempDir()
+	sec14Bin(t, dir, "dd", dd)
 	marker := filepath.Join(dir, "FORMATTED")
 	sec14Bin(t, dir, "sudo", `[ "$1" = -n ] && shift; exec "$@"`)
 	sec14Bin(t, dir, "blkid", blkid)
@@ -62,6 +69,24 @@ func TestSec14MkfsGuard(t *testing.T) {
 		if f != c.formatted || code != c.code {
 			t.Errorf("%s: formatted=%v exit=%d (want %v, %d) stderr=%q", c.name, f, code, c.formatted, c.code, strings.TrimSpace(se))
 		}
+	}
+}
+
+// blkid exits 2 with no output for a device it cannot open, exactly as it does
+// for a blank one: the script must prove the device readable by itself, both
+// before the probes and again right before mkfs.
+func TestMkfsRequiresReadableDevice(t *testing.T) {
+	// dd fails every time: never formatted.
+	f, code, se := runMkfsDD(t, `exit 2`, `exit 1`)
+	if f || code != 7 {
+		t.Errorf("unreadable device: formatted=%v exit=%d stderr=%q", f, code, se)
+	}
+	// dd works once (before the probes), then the device vanishes: the second
+	// read, right before mkfs, refuses.
+	n := filepath.Join(t.TempDir(), "n")
+	f, code, se = runMkfsDD(t, `exit 2`, `[ -e "`+n+`" ] && exit 1; : > "`+n+`"`)
+	if f || code != 7 {
+		t.Errorf("device gone before mkfs: formatted=%v exit=%d stderr=%q", f, code, se)
 	}
 }
 
@@ -141,7 +166,16 @@ func TestAllInstalled(t *testing.T) {
 		{"ii \nii \nii \n", 4, false},
 		{"", 4, false},
 		{"ii \nii \nii \nii \nii \n", 4, false},
-		{"ii \nii \nii \nhi \n", 4, false},
+		{"ii \nii \nii \nhi \n", 4, true}, // held and installed
+		{"hi \nhi \nhi \nhi \n", 4, true},
+		{"ii \nii \nii \niU \n", 4, false}, // unpacked, not configured
+		{"ii \nii \nii \niF \n", 4, false}, // half-configured
+		{"ii \nii \nii \nrc \n", 4, false},
+		{"ii \nii \nii \nun \n", 4, false},
+		{"ii \nii \nii \niiR\n", 4, false}, // error flag set
+		{"ii \nii \nii \nhiR\n", 4, false},
+		{"ii \nii \nii \nii\n", 4, false}, // short line
+		{"ii \nii \nii \niii \n", 4, false},
 	} {
 		if got := allInstalled([]byte(c.out), c.n); got != c.want {
 			t.Errorf("%q: %v, want %v", c.out, got, c.want)

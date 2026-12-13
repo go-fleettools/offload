@@ -77,11 +77,11 @@ func (f *fakeHost) Run(_ context.Context, argv []string) ([]byte, error) {
 			}
 		case strings.HasPrefix(argv[2], "sudo -n chown"):
 			f.chowned = true
-		case strings.HasPrefix(argv[2], "[ -z"):
+		case strings.HasPrefix(argv[2], `[ -d "$HOME/.cache" ]`): // cacheEmptyScript
 			if f.cacheFull {
 				return nil, rc(5)
 			}
-		case strings.HasPrefix(argv[2], "mkdir -p"):
+		case strings.HasPrefix(argv[2], "dev=$1\nuuid="): // mountScript
 			f.mounted, f.chowned = true, true
 		}
 	}
@@ -311,8 +311,8 @@ func TestProvisionStepFailures(t *testing.T) {
 		{"apt install", func(*fakeHost) {}, func(a []string) bool { return a[0] == "sudo" && a[len(a)-1] == "ca-certificates" }, func(f *fakeHost) bool { return !f.pkgs }, "apt-get install"},
 		{"lsblk", func(f *fakeHost) { f.pkgs, f.goOK, f.goOut = true, true, "go version go1.27.5 linux/amd64" }, func(a []string) bool { return a[0] == "lsblk" }, func(f *fakeHost) bool { return !f.mounted }, "lsblk: exit status 9"},
 		{"mkfs", func(f *fakeHost) { f.pkgs, f.goOK, f.goOut = true, true, "go version go1.27.5 linux/amd64" }, func(a []string) bool { return a[0] == "sh" && a[len(a)-2] == "provision" }, func(f *fakeHost) bool { return !f.mounted }, "mkfs /dev/vdb"},
-		{"mount", func(f *fakeHost) { f.pkgs, f.goOK, f.goOut = true, true, "go version go1.27.5 linux/amd64" }, script("mkdir -p"), func(f *fakeHost) bool { return !f.mounted }, "mount"},
-		{"cache probe", func(f *fakeHost) { f.pkgs, f.goOK, f.goOut = true, true, "go version go1.27.5 linux/amd64" }, script("[ -z"), func(f *fakeHost) bool {
+		{"mount", func(f *fakeHost) { f.pkgs, f.goOK, f.goOut = true, true, "go version go1.27.5 linux/amd64" }, script("dev=$1\nuuid="), func(f *fakeHost) bool { return !f.mounted }, "mount"},
+		{"cache probe", func(f *fakeHost) { f.pkgs, f.goOK, f.goOut = true, true, "go version go1.27.5 linux/amd64" }, script(`[ -d "$HOME/.cache" ]`), func(f *fakeHost) bool {
 			for _, c := range f.calls {
 				if c[0] == "lsblk" {
 					return false

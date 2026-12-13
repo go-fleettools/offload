@@ -51,7 +51,7 @@ func (s *SSH) check() error {
 func (s *SSH) base() []string {
 	return []string{
 		"-T", "-o", "BatchMode=yes", "-o", "ForwardX11=no", "-o", "ForwardAgent=no",
-		"-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
+		"-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
 		"-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR",
 	}
 }
