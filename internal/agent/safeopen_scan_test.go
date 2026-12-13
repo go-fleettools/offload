@@ -176,15 +176,23 @@ var pureFuncs = map[string]bool{
 //
 // A method is keyed "<package>.<Type>.<Method>". The hamadryad rows are the
 // path-taking functions of v0.16.3 (cobra/*_completions.go: os.Create(filename);
-// cobra/completions.go: os.OpenFile on $BASH_COMP_DEBUG_FILE).
+// cobra/completions.go: os.OpenFile on $BASH_COMP_DEBUG_FILE). The list is NOT
+// kept complete by hand: TestEveryOpeningFuncOfADependencyIsNamed derives the
+// functions that reach a path sink from the dependency's source and fails on any
+// that is missing here or in reachExempt.
 var openingFuncs = map[string]bool{
-	"time.LoadLocation":                                     true,
-	hamadryadCobra + ".CompDebug":                           true,
-	hamadryadCobra + ".Command.GenBashCompletionFile":       true,
-	hamadryadCobra + ".Command.GenBashCompletionFileV2":     true,
-	hamadryadCobra + ".Command.GenZshCompletionFile":        true,
-	hamadryadCobra + ".Command.GenFishCompletionFile":       true,
-	hamadryadCobra + ".Command.GenPowerShellCompletionFile": true,
+	"time.LoadLocation":                                             true,
+	hamadryadCobra + ".CompDebug":                                   true,
+	hamadryadCobra + ".CompDebugln":                                 true,
+	hamadryadCobra + ".CompError":                                   true,
+	hamadryadCobra + ".CompErrorln":                                 true,
+	hamadryadCobra + ".Command.GenBashCompletionFile":               true,
+	hamadryadCobra + ".Command.GenBashCompletionFileV2":             true,
+	hamadryadCobra + ".Command.GenZshCompletionFile":                true,
+	hamadryadCobra + ".Command.GenZshCompletionFileNoDesc":          true,
+	hamadryadCobra + ".Command.GenFishCompletionFile":               true,
+	hamadryadCobra + ".Command.GenPowerShellCompletionFile":         true,
+	hamadryadCobra + ".Command.GenPowerShellCompletionFileWithDesc": true,
 }
 
 const hamadryadCobra = "github.com/go-hamadryad/hamadryad/cobra"
@@ -794,10 +802,11 @@ var dependencies = []string{"github.com/go-hamadryad/hamadryad"}
 
 // dependencyPkgs are the packages of those modules the module imports, and only
 // those: a package below the module (cobra/gen calls os.WriteFile) is refused at
-// its import until it is read and named here. Checked against hamadryad v0.16.3:
-// cobra and pflag open no path of their own except through the functions named
-// in openingFuncs (the cobra Command Gen*File methods call os.Create on their
-// argument; CompDebug appends to the file BASH_COMP_DEBUG_FILE names).
+// its import until it is read and named here. The functions of these packages
+// that open a path are DERIVED, not listed by hand, by
+// TestEveryOpeningFuncOfADependencyIsNamed (type-checked source, transitive
+// reach of os/syscall/filepath/exec functions); each is a row of openingFuncs or
+// of reachExempt. Calls through an interface are not followed.
 var dependencyPkgs = []string{
 	"github.com/go-hamadryad/hamadryad/cobra",
 	"github.com/go-hamadryad/hamadryad/pflag",

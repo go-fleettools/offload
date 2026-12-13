@@ -208,11 +208,14 @@ func buildInputName(name string) bool {
 	return false
 }
 
-// buildInputExts is every extension `go help filetype` says the go command
-// reads (lowercase), plus .go and .mk.
+// buildInputExts is every extension go/build's own `switch ext` files from a
+// package directory (lowercase), plus .mk. go/build is the authority, not
+// `go help filetype`, which omits Fortran; TestBuildResultRefusesEveryGoBuildExtension
+// reads the installed GOROOT and fails when go/build learns one not listed here.
 var buildInputExts = []string{
 	".go", ".mk",
 	".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".m",
+	".f", ".for", ".f90",
 	".s", ".sx", ".swig", ".swigcxx", ".syso",
 }
 

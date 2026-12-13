@@ -117,9 +117,11 @@ failure) is reported as 75.
 - With `-o dir/`, a build result is written only under a plain file name: never
   a Go source file (`*.go`), `go.mod`, `go.sum`, `go.work`, a makefile
   (`makefile`, `GNUmakefile`, `BSDmakefile`) or `*.mk`, nor any file the go
-  command reads from a package directory (`go help filetype`: `.c .h .cc .cpp
-  .cxx .hh .hpp .hxx .m .s .S .sx .swig .swigcxx .syso`; a planted
-  `zz_init_test.go` or `.c` constructor would run in your next `go test`), and
+  command reads from a package directory (the extensions of go/build's own
+  switch, which is the authority and a test reads from the installed GOROOT:
+  `.c .h .cc .cpp .cxx .hh .hpp .hxx .m .f .F .for .f90 .s .S .sx .swig
+  .swigcxx .syso`; a planted `zz_init_test.go` or `.c` constructor would run in
+  your next `go test`), and
   on Windows never a device name, including `COM¹`..`COM³` and `LPT¹`..`LPT³`.
 - Every run holds an exclusive lock on `.run.lock` in its directory for its
   whole life. The collector never evicts a run whose lock is held, however old
