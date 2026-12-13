@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/go-fleettools/offload/internal/cli"
 	"github.com/go-fleettools/offload/internal/wire"
@@ -29,12 +31,24 @@ func run(args []string) int {
 	var ee *cli.ExitError
 	if errors.As(err, &ee) {
 		if ee.Msg != "" {
-			fmt.Fprintln(os.Stderr, "offload:", ee.Msg)
+			fmt.Fprintln(os.Stderr, "offload:", printable(ee.Msg))
 		}
 		return exitStatus(ee.Code)
 	}
-	fmt.Fprintln(os.Stderr, "offload:", err)
+	fmt.Fprintln(os.Stderr, "offload:", printable(err.Error()))
 	return 64
+}
+
+// printable replaces every control character of a message with '?': a message
+// can carry text from a peer (an HTTP status line, a remote stderr), and the
+// terminal must never interpret it as escape sequences.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '?'
+		}
+		return r
+	}, s)
 }
 
 // exitStatus keeps a failure a failure. The code may come from the remote

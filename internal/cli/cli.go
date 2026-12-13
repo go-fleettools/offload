@@ -44,6 +44,10 @@ type Deps struct {
 	Getenv    func(string) string
 	Version   string
 	Reserve   int // agent: physical cores never taken
+	// Remote runs commands on a host (provision); nil = ssh.
+	Remote func(host string, stderr io.Writer) client.Remote
+	// GoReleases opens go.dev's release list (provision); nil = HTTPS.
+	GoReleases func(ctx context.Context) (io.ReadCloser, error)
 }
 
 // Options are offload's own flags, parsed from the front of the arguments.
@@ -147,6 +151,7 @@ func NewRoot(d Deps) *cobra.Command {
 		SilenceErrors:      true,
 		RunE:               func(cmd *cobra.Command, args []string) error { return runSetup(cmd, d, args) },
 	})
+	root.AddCommand(provisionCmd(d))
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
 		Short: "Print the version",
