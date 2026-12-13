@@ -123,7 +123,7 @@ func TestImportThroughAnUnscannedDirectoryIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := forbiddenImports(fset, []*ast.File{f}); len(got) != 1 || !strings.Contains(got[0], "testdata/fablepkg") {
+	if got := forbiddenImports(fset, "internal/pkg", []*ast.File{f}); len(got) != 1 || !strings.Contains(got[0], "testdata/fablepkg") {
 		t.Errorf("found %v, want the testdata import", got)
 	}
 }

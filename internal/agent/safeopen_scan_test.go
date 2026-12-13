@@ -346,36 +346,35 @@ func importAllowed(p string) bool {
 }
 
 // unsafeFiles are the only files that may import unsafe, by the REAL file name
-// (a //line directive cannot grant it), each with what it does with it. The match
-// is on the slash-separated path ending in the name below, never a prefix.
+// (a //line directive cannot grant it), each with what it does with it. The key
+// is the module-relative path, matched EXACTLY against the scanned package's
+// directory joined with the file's base name: never a suffix, so a package nested
+// elsewhere (internal/agent/internal/startbench) cannot borrow the allowance.
 var unsafeFiles = map[string]string{
-	"/internal/startbench/pin_linux.go": "startbench, run by the user on their own machine, not the agent: " +
+	"internal/startbench/pin_linux.go": "startbench, run by the user on their own machine, not the agent: " +
 		"passes the address of a local []uint64 CPU mask to syscall.RawSyscall(SYS_SCHED_SETAFFINITY, 0, ...) " +
 		"to pin the calling thread; the standard library has no wrapper and x/sys is not a dependency; " +
 		"no path is opened, only a pid-0 (self) scheduling call",
 }
 
-// unsafeAllowed reports whether the file at name may import unsafe.
-func unsafeAllowed(name string) bool {
-	name = filepath.ToSlash(name)
-	for suffix := range unsafeFiles {
-		if strings.HasSuffix(name, suffix) {
-			return true
-		}
-	}
-	return false
+// unsafeAllowed reports whether the file at name, in the module-relative package
+// directory dir, may import unsafe.
+func unsafeAllowed(dir, name string) bool {
+	_, ok := unsafeFiles[filepath.ToSlash(filepath.Join(dir, filepath.Base(name)))]
+	return ok
 }
 
 // forbiddenImports lists what a file must not import or declare at all: an
 // import that is on no list (importAllowed; this includes the x/sys packages, cgo
 // "C", unsafe (except the files of unsafeFiles) and the template packages), and
 // a go:linkname.
-func forbiddenImports(fset *token.FileSet, files []*ast.File) []string {
+// dir is the module-relative directory of the package the files belong to.
+func forbiddenImports(fset *token.FileSet, dir string, files []*ast.File) []string {
 	var out []string
 	for _, f := range files {
 		for _, s := range f.Imports {
 			p := strings.Trim(s.Path.Value, `"`)
-			if p == "unsafe" && unsafeAllowed(realPos(fset, s.Pos()).Filename) {
+			if p == "unsafe" && unsafeAllowed(dir, realPos(fset, s.Pos()).Filename) {
 				continue
 			}
 			if !importAllowed(p) {
@@ -576,7 +575,7 @@ func scanPackage(root, dir, goos string, read, used map[string]bool) (bad []stri
 		// imports like every file; only its path rows are exempt (below)
 		files = append(files, f)
 	}
-	bad = append(bad, forbiddenImports(fset, files)...)
+	bad = append(bad, forbiddenImports(fset, dir, files)...)
 	// the source importer reads build.Default: the platform being scanned
 	// must be the one whose standard library it type-checks against
 	refs, resolved, importErrs := pathRefsAs(goos, fset, files)
@@ -749,29 +748,38 @@ func ok(file *o.File, fi o.FileInfo, de o.DirEntry) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := forbiddenImports(fset, []*ast.File{f2}); len(got) != 5 {
+	if got := forbiddenImports(fset, "internal/pkg", []*ast.File{f2}); len(got) != 5 {
 		t.Errorf("x/sys, template, html/template, unsafe imports and go:linkname: found %v, want all five", got)
 	}
 }
 
-// unsafe is allowed in the named file only: the same source under any other name
-// stays a finding, so the allowance is not a way in for the rest of the module.
+// unsafe is allowed in the named file only: the same source under any other name,
+// or under the same name in any other package directory (a package nested inside
+// the agent included), stays a finding, so the allowance is not a way in for the
+// rest of the module.
 func TestUnsafeIsAllowedInItsNamedFileOnly(t *testing.T) {
 	const src = "package pkg\n\nimport \"unsafe\"\n\nvar _ unsafe.Pointer\n"
-	for name, want := range map[string]int{
-		"/r/internal/startbench/pin_linux.go":      0,
-		"/r/internal/startbench/pin_linux.go.evil": 1,
-		"/r/internal/startbench/other.go":          1,
-		"/r/internal/agent/pin_linux.go":           1,
-		"/r/internal/startbench/xpin_linux.go":     1,
+	for _, c := range []struct {
+		dir, name string
+		want      int
+	}{
+		{"internal/startbench", "pin_linux.go", 0},
+		{"internal/startbench", "pin_linux.go.evil", 1},
+		{"internal/startbench", "other.go", 1},
+		{"internal/startbench", "xpin_linux.go", 1},
+		{"internal/agent", "pin_linux.go", 1},
+		{"internal/agent/internal/startbench", "pin_linux.go", 1},
+		{"x/internal/startbench", "pin_linux.go", 1},
+		{"startbench", "pin_linux.go", 1},
 	} {
 		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
+		// the parsed name carries a root, as the real scan's does
+		f, err := parser.ParseFile(fset, filepath.Join("/r", c.dir, c.name), src, parser.ParseComments)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := forbiddenImports(fset, []*ast.File{f}); len(got) != want {
-			t.Errorf("%s: %d findings, want %d: %v", name, len(got), want, got)
+		if got := forbiddenImports(fset, c.dir, []*ast.File{f}); len(got) != c.want {
+			t.Errorf("%s/%s: %d findings, want %d: %v", c.dir, c.name, len(got), c.want, got)
 		}
 	}
 }
@@ -860,7 +868,7 @@ func TestImportOfAnUnlistedPackageIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := forbiddenImports(fset, []*ast.File{f}); len(got) != 1 || !strings.Contains(got[0], "crypto/tls") {
+	if got := forbiddenImports(fset, "internal/pkg", []*ast.File{f}); len(got) != 1 || !strings.Contains(got[0], "crypto/tls") {
 		t.Errorf("found %v, want only crypto/tls", got)
 	}
 }
