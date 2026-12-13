@@ -1,0 +1,115 @@
+package startbench
+
+import (
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// The helpers run only when this test binary is re-executed as a measured
+// child (STARTBENCH_HELPER=1); in a normal run they return at once.
+func helperOn() bool { return os.Getenv("STARTBENCH_HELPER") == "1" }
+
+func TestHelperTrivial(t *testing.T) {
+	if !helperOn() {
+		return
+	}
+}
+
+var sink []byte
+
+func TestHelperTouch(t *testing.T) {
+	if !helperOn() {
+		return
+	}
+	b := make([]byte, helperPages*4096)
+	for i := 0; i < len(b); i += 4096 {
+		b[i] = 1
+	}
+	sink = b
+}
+
+const helperPages = 2048 // 8 MiB: at least this many extra minor faults
+
+func TestRunUsageMinorFaults(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("rusage fields are read on Linux only")
+	}
+	r := newRig(t)
+	t.Setenv("STARTBENCH_HELPER", "1")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.cfg.Specs = []Spec{
+		{Label: "trivial", Argv: []string{self, "-test.run=^TestHelperTrivial$"}},
+		{Label: "touch", Argv: []string{self, "-test.run=^TestHelperTouch$"}},
+		{Label: "trivial2", Argv: []string{self, "-test.run=^TestHelperTrivial$"}},
+	}
+	r.cfg.Declared = []Pair{{A: "trivial", B: "trivial2"}}
+	r.cfg.Baseline = "trivial"
+	r.cfg.Rounds, r.cfg.Warmup = 5, 1
+	if code := runSafe(t, r.cfg); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.err.String())
+	}
+	out := r.out.String()
+	for _, want := range []string{"COUNTS", "not times", "| label | minflt | majflt | maxrss KiB | nvcsw | nivcsw |"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	// the touch row reads "| touch | <minflt> (+<delta>) | ..."
+	var minflt, delta float64
+	found := false
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "| touch | ") && strings.Contains(l, "(+") && !strings.Contains(l, " µs") {
+			f := strings.Fields(l)
+			minflt, err = strconv.ParseFloat(f[3], 64)
+			if err != nil {
+				continue
+			}
+			delta, err = strconv.ParseFloat(strings.Trim(f[4], "(+)"), 64)
+			found = err == nil
+		}
+	}
+	if !found {
+		t.Fatalf("no usage row for touch in:\n%s", out)
+	}
+	if delta < helperPages/2 || minflt <= delta {
+		t.Errorf("touching %d pages gave %.0f minor faults, %+.0f over the trivial child", helperPages, minflt, delta)
+	}
+}
+
+func TestUsageNotAvailableIsNA(t *testing.T) {
+	r := &Report{Baseline: "a", Labels: []string{"a", "b"}, Usage: map[string]Usage{}}
+	var b strings.Builder
+	r.renderUsage(&b)
+	s := b.String()
+	if !strings.Contains(s, "| a | n/a | n/a | n/a | n/a | n/a |") || !strings.Contains(s, "| b | n/a | n/a | n/a | n/a | n/a |") {
+		t.Errorf("unavailable usage must read n/a, never 0:\n%s", s)
+	}
+	if strings.Contains(s, "| 0 ") {
+		t.Errorf("fabricated zero:\n%s", s)
+	}
+}
+
+func TestUsageBaselineUnavailableDelta(t *testing.T) {
+	r := &Report{Baseline: "a", Labels: []string{"a", "b"}, Usage: map[string]Usage{"b": {Minflt: 7}}}
+	var b strings.Builder
+	r.renderUsage(&b)
+	if !strings.Contains(b.String(), "| b | 7 (Δ n/a) |") || !strings.Contains(b.String(), "| a | n/a |") {
+		t.Errorf("%s", b.String())
+	}
+}
+
+func TestMedianUsage(t *testing.T) {
+	if _, ok := MedianUsage(nil); ok {
+		t.Error("no runs has no median")
+	}
+	m, ok := MedianUsage([]Usage{{Minflt: 1}, {Minflt: 9}, {Minflt: 5}})
+	if !ok || m.Minflt != 5 {
+		t.Errorf("%+v", m)
+	}
+}

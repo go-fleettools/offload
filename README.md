@@ -66,7 +66,15 @@ the host. The A/A floor is the 95th percentile of the median difference of
 1000 seeded bootstrap draws from the pair's pooled rounds, never below the
 twins' observed gap (the method is printed in the report header); a delta no
 larger than it is "not measurable", never a gain. A label whose commands exit
-non-zero gets no verdict. `perf stat` counters (cycles:u, cycles:k,
+non-zero gets no verdict. A second table, after the timing table, gives the
+child's resource usage taken from `wait4` (no PMU or perf needed): the median
+over the timed rounds of minor faults (`minflt`), major faults (`majflt`),
+`maxrss` (KiB), voluntary and involuntary context switches (`nvcsw`,
+`nivcsw`), each with its difference from `--baseline`. These are counts (and a
+size), not times. The usage is read after the timed window closes, so it adds
+nothing to it; a field that cannot be read (non-Linux host, or a missing
+round) prints `n/a`, never a zero. It is the way to attribute a start-up gap
+to page faults when the host has no PMU. `perf stat` counters (cycles:u, cycles:k,
 page-faults, instructions:u) are added when the host has a PMU; otherwise the
 report says "PMU unavailable" and keeps the wall table. Exit 79: the load at
 the end exceeded `--max-load`, the table is marked INVALID.
