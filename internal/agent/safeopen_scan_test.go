@@ -173,7 +173,21 @@ var pureFuncs = map[string]bool{
 // openingFuncs are functions of packages that are otherwise inert but that open a
 // path: time.LoadLocation reads $ZONEINFO or the system zoneinfo directory, by a
 // plain open. A use is a finding like any tracked function.
-var openingFuncs = map[string]bool{"time.LoadLocation": true}
+//
+// A method is keyed "<package>.<Type>.<Method>". The hamadryad rows are the
+// path-taking functions of v0.16.3 (cobra/*_completions.go: os.Create(filename);
+// cobra/completions.go: os.OpenFile on $BASH_COMP_DEBUG_FILE).
+var openingFuncs = map[string]bool{
+	"time.LoadLocation":                                     true,
+	hamadryadCobra + ".CompDebug":                           true,
+	hamadryadCobra + ".Command.GenBashCompletionFile":       true,
+	hamadryadCobra + ".Command.GenBashCompletionFileV2":     true,
+	hamadryadCobra + ".Command.GenZshCompletionFile":        true,
+	hamadryadCobra + ".Command.GenFishCompletionFile":       true,
+	hamadryadCobra + ".Command.GenPowerShellCompletionFile": true,
+}
+
+const hamadryadCobra = "github.com/go-hamadryad/hamadryad/cobra"
 
 // ref is one finding of the scan. pos is the REAL position of the reference (a
 // //line directive does not move it) and file the real file name.
@@ -232,11 +246,14 @@ func pathRefs(fset *token.FileSet, files []*ast.File, imp types.Importer) (refs 
 				continue
 			}
 			tn := n.Obj().Pkg().Path() + "." + n.Obj().Name()
-			if !slices.Contains(methodTypes, tn) {
+			sym = tn + "." + fn.Name()
+			if openingFuncs[sym] {
+				resolved++
+			} else if slices.Contains(methodTypes, tn) {
+				resolved++
+			} else {
 				continue // a method of an open descriptor, of FileInfo, of DirEntry
 			}
-			sym = tn + "." + fn.Name()
-			resolved++
 		} else if tracked(path) {
 			resolved++
 			if pureFuncs[sym] {
@@ -295,12 +312,7 @@ func importAllowed(p string) bool {
 	if tracked(p) || slices.Contains(inertStd, p) {
 		return true
 	}
-	for _, d := range dependencies {
-		if p == d || strings.HasPrefix(p, d+"/") {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(dependencyPkgs, p)
 }
 
 // forbiddenImports lists what a file must not import or declare at all: an
@@ -779,6 +791,17 @@ func TestImportOfAnUnlistedPackageIsRefused(t *testing.T) {
 // dependencies are the modules go.mod requires, reviewed: hamadryad is the cobra
 // substitute (command-line parsing; its source is outside this scan).
 var dependencies = []string{"github.com/go-hamadryad/hamadryad"}
+
+// dependencyPkgs are the packages of those modules the module imports, and only
+// those: a package below the module (cobra/gen calls os.WriteFile) is refused at
+// its import until it is read and named here. Checked against hamadryad v0.16.3:
+// cobra and pflag open no path of their own except through the functions named
+// in openingFuncs (the cobra Command Gen*File methods call os.Create on their
+// argument; CompDebug appends to the file BASH_COMP_DEBUG_FILE names).
+var dependencyPkgs = []string{
+	"github.com/go-hamadryad/hamadryad/cobra",
+	"github.com/go-hamadryad/hamadryad/pflag",
+}
 
 // The control of the file-level findings: a directory holding a cgo file, a C
 // file, an assembly file, a syso object, a file behind a custom build tag, a

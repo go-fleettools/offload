@@ -54,6 +54,23 @@ func TestScanGateProbes(t *testing.T) {
 		{"os.Setenv steers what a later open reads", "linux",
 			map[string]string{"z.go": "package agent\n\nimport \"os\"\n\nfunc f(d string) { _ = os.Setenv(\"ZONEINFO\", d) }\n"},
 			"os.Setenv"},
+		// hamadryad is not trusted as a whole: its Gen*File methods call os.Create
+		// on their argument, which follows a symlink and blocks on a FIFO.
+		{"a cobra Gen*File method opens a path by name", "linux",
+			map[string]string{"c.go": "package agent\n\nimport \"github.com/go-hamadryad/hamadryad/cobra\"\n\nfunc f(p string) { _ = (&cobra.Command{}).GenBashCompletionFile(p) }\n"},
+			"cobra.Command.GenBashCompletionFile"},
+		{"a cobra Gen*File method through a method value", "linux",
+			map[string]string{"c.go": "package agent\n\nimport \"github.com/go-hamadryad/hamadryad/cobra\"\n\nvar g = (&cobra.Command{}).GenZshCompletionFile\n"},
+			"cobra.Command.GenZshCompletionFile"},
+		{"cobra.CompDebug appends to the file an environment variable names", "linux",
+			map[string]string{"c.go": "package agent\n\nimport \"github.com/go-hamadryad/hamadryad/cobra\"\n\nfunc f() { cobra.CompDebug(\"x\", false) }\n"},
+			"cobra.CompDebug"},
+		{"a hamadryad package the module does not use is refused at its import", "linux",
+			map[string]string{"c.go": "package agent\n\nimport _ \"github.com/go-hamadryad/hamadryad/cobra/gen\"\n"},
+			"imports github.com/go-hamadryad/hamadryad/cobra/gen"},
+		{"a cobra command that opens no path is not a finding (control)", "linux",
+			map[string]string{"c.go": "package agent\n\nimport \"github.com/go-hamadryad/hamadryad/cobra\"\n\nfunc f() { _ = (&cobra.Command{}).Execute() }\n"},
+			""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
