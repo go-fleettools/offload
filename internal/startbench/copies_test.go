@@ -367,9 +367,12 @@ func TestRunCopiesAndRuns(t *testing.T) {
 	}
 	out := r.out.String()
 	for _, want := range []string{"# startbench run 1/2", "# startbench run 2/2", "| old#1 |", "| old#2 |", "| new#2 |",
-		"A/A pairs: old#1/old#2, new#1/new#2", "| new | ", "slower |",
-		"## combined verdict (2 runs)", "- run 1 (seed 5): new slower", "- run 2 (seed ",
-		"combined vs old over 2 runs: new slower (2/2 runs agree)"} {
+		"A/A pairs: old#1/old#2, new#1/new#2", "| new | ",
+		// the verdict words themselves depend on the runner's noise (a loaded
+		// CI host widens the floor past a 30 ms gap); their logic is pinned by
+		// the pure tables, so only the structure is asserted here
+		"## combined verdict (2 runs)", "- run 1 (seed 5): new ", "- run 2 (seed ",
+		"combined vs old over 2 runs: new "} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
