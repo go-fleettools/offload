@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -200,7 +201,7 @@ func TestCopyFile(t *testing.T) {
 	if b, _ := os.ReadFile(dst); string(b) != "payload" {
 		t.Errorf("copy holds %q", b)
 	}
-	if st, _ := os.Stat(dst); st.Mode().Perm() != 0o755 {
+	if st, _ := os.Stat(dst); runtime.GOOS != "windows" && st.Mode().Perm() != 0o755 {
 		t.Errorf("mode %v: a copy must be runnable", st.Mode())
 	}
 	if err := copyFile(src, dst, want); err == nil {
