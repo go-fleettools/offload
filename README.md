@@ -60,9 +60,26 @@ rounds then `--rounds` rounds in a shuffled order (the seed is printed;
 microseconds, delta against `--baseline` and a verdict. `--file` fixtures are
 placed in each program's working directory; `--stdin` defaults to /dev/null.
 
-An A/A control is mandatory: two labels must run the same sha256, or be
-declared with `--aa a,b`. Without one the command exits 78 before contacting
-the host. The A/A floor is the 95th percentile of the median difference of
+`--copies N` (default 3, at least 1) runs each distinct program as N
+byte-identical copies under distinct names on the host (the host makes them
+from the shipped file, checks each sha256, and removes them afterwards), each
+interleaved as its own label `label#1..#N`. A file's place in the page cache
+biases its start-up, which one file per variant cannot see; the copies of one
+variant are A/A twins, so that bias lands in the floor. Copy k of a variant is
+compared with copy k of the baseline: the report has a row per copy and a
+"Verdict per variant" table, and a variant is faster or slower only when ALL
+its copies agree in sign and each clears the floor, otherwise "not measurable".
+`--runs R` (default 1, at least 1) repeats the whole interleaved measurement R
+times, with fresh copies and a new seed each time (run 1 uses `--seed`, so a
+single run replays), and ends with a combined verdict: faster or slower only if
+every run agrees. Counters (`perf stat`) are read in the last run only. The
+combined line reads
+`combined vs BASE over R runs: V faster (R/R runs agree), W not measurable (runs disagree)`.
+
+An A/A control is mandatory: two labels must run the same sha256 AND the same
+argument vector, or be declared with `--aa a,b`; with `--copies 2` or more the
+copies are that control. Without one (`--copies 1`) the command exits 78
+before contacting the host. The A/A floor is the 95th percentile of the median difference of
 1000 seeded bootstrap draws from the pair's pooled rounds, never below the
 twins' observed gap (the method is printed in the report header); a delta no
 larger than it is "not measurable", never a gain. A label whose commands exit

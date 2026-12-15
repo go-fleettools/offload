@@ -115,7 +115,7 @@ func TestStartbenchRefusesWithoutAA(t *testing.T) {
 	a := sbScript(t, d, "a", "echo a\n")
 	b := sbScript(t, d, "b", "echo b\n")
 	tr := &scripted{}
-	_, _, err := runSB(t, d, tr, "x="+a, "y="+b)
+	_, _, err := runSB(t, d, tr, "--copies", "1", "x="+a, "y="+b)
 	if exitCode(err) != startbench.ExitNoAA || tr.started != 0 {
 		t.Fatalf("exit %v, connections %d: the host must not be contacted", err, tr.started)
 	}
@@ -123,11 +123,27 @@ func TestStartbenchRefusesWithoutAA(t *testing.T) {
 		t.Fatal(err)
 	}
 	// the same file twice is the control, and a declared pair is too
-	if _, _, err = runSB(t, d, tr, "x="+a, "y="+a); err != nil {
+	if _, _, err = runSB(t, d, tr, "--copies", "1", "x="+a, "y="+a); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = runSB(t, d, tr, "x="+a, "y="+b, "--aa", "x,y"); err != nil {
+	if _, _, err = runSB(t, d, tr, "--copies", "1", "x="+a, "y="+b, "--aa", "x,y"); err != nil {
 		t.Fatal(err)
+	}
+	// the same file with different arguments is NOT a twin
+	n := tr.started
+	_, _, err = runSB(t, d, tr, "--copies", "1", "x="+a+" --help", "y="+a+" --version")
+	if exitCode(err) != startbench.ExitNoAA || tr.started != n {
+		t.Fatalf("same sha256, other arguments: exit %v", err)
+	}
+	// with copies, the copies of one variant are the control
+	if _, _, err = runSB(t, d, tr, "--copies", "2", "x="+a, "y="+b); err != nil {
+		t.Fatalf("copies are an A/A control: %v", err)
+	}
+	// but not with a single one, and the counts are validated
+	for _, bad := range [][]string{{"--copies", "0"}, {"--runs", "0"}} {
+		if _, _, err = runSB(t, d, tr, append(bad, "x="+a, "y="+a)...); exitCode(err) != wire.CodeUsage {
+			t.Errorf("%v: want usage error, got %v", bad, err)
+		}
 	}
 }
 
@@ -145,7 +161,7 @@ func TestStartbenchRequest(t *testing.T) {
 	os.WriteFile(other, []byte("3"), 0o644)
 	os.WriteFile(filepath.Join(d, "up"), []byte("4"), 0o644)
 	tr := &scripted{}
-	_, _, err := runSB(t, d, tr, "--rounds", "7", "--warmup", "2", "--seed", "9", "--max-load", "3.5",
+	_, _, err := runSB(t, d, tr, "--rounds", "7", "--warmup", "2", "--copies", "2", "--runs", "4", "--seed", "9", "--max-load", "3.5",
 		"--baseline", "y", "--aa", "x,z", "--file", "sub/fx", "--file", other, "--file", "up", "--stdin", "in",
 		"x=a -v 1", "y="+b+" k", "z=./a")
 	if err != nil {
@@ -155,7 +171,7 @@ func TestStartbenchRequest(t *testing.T) {
 	if h.Op != "exec" || h.Cores != 1 || h.MaxLoad != 3.5 {
 		t.Errorf("hello %+v", h)
 	}
-	want := []string{".offload-bin/startbench.sh", "--rounds", "7", "--warmup", "2", "--seed", "9", "--max-load", "3.5",
+	want := []string{".offload-bin/startbench.sh", "--rounds", "7", "--warmup", "2", "--copies", "2", "--runs", "4", "--seed", "9", "--max-load", "3.5",
 		"--baseline", "y", "--aa", "x,z", "--stdin", "stdin", "x=bin-0-a -v 1", "y=bin-1-b k", "z=bin-0-a"}
 	if !slices.Equal(h.Args, want) {
 		t.Errorf("args\n got %q\nwant %q", h.Args, want)
