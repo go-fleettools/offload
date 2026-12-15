@@ -1,6 +1,7 @@
 package startbench
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -297,8 +298,15 @@ func TestVerdictsCombineCopies(t *testing.T) {
 	}{
 		{"all faster, floor 0", map[string]int{"o#1": 1000, "o#2": 1000, "o#3": 1000, "n#1": 900, "n#2": 900, "n#3": 900}, "faster"},
 		{"all slower", map[string]int{"o#1": 1000, "o#2": 1000, "o#3": 1000, "n#1": 1100, "n#2": 1100, "n#3": 1100}, "slower"},
-		{"one copy equal to baseline", map[string]int{"o#1": 1000, "o#2": 1000, "o#3": 1000, "n#1": 900, "n#2": 900, "n#3": 1000}, "not measurable"},
-		{"one copy the other way", map[string]int{"o#1": 1000, "o#2": 1000, "o#3": 1000, "n#1": 900, "n#2": 900, "n#3": 1100}, "not measurable"},
+		// These two are decided by the FLOOR, not by the agreement rule: the
+		// variant's own copies are A/A twins, so a copy 100 µs off its twins
+		// sets a 100 µs floor that no delta clears. The agreement rule alone
+		// (all copies clear the floor yet disagree in sign) cannot arise:
+		// two deltas that differ by more than 2*floor would need twin gaps
+		// above the floor, and the floor is never below an observed twin gap.
+		// Combine's own table (TestCombine) pins the agreement rule.
+		{"one copy equal to baseline, floor decides", map[string]int{"o#1": 1000, "o#2": 1000, "o#3": 1000, "n#1": 900, "n#2": 900, "n#3": 1000}, "not measurable"},
+		{"one copy the other way, floor decides", map[string]int{"o#1": 1000, "o#2": 1000, "o#3": 1000, "n#1": 900, "n#2": 900, "n#3": 1100}, "not measurable"},
 		// the baseline's own copies differ by 50 µs: that is the floor, and -40 is under it
 		{"one copy under the per-file floor", map[string]int{"o#1": 1000, "o#2": 1050, "o#3": 1000, "n#1": 960, "n#2": 900, "n#3": 900}, "not measurable"},
 		{"all clear the per-file floor", map[string]int{"o#1": 1000, "o#2": 1050, "o#3": 1000, "n#1": 900, "n#2": 950, "n#3": 900}, "faster"},
@@ -397,18 +405,95 @@ func TestRunNoControlWithOneCopy(t *testing.T) {
 	}
 }
 
+// loadOnWrite raises the fake host's load the first time the report is
+// written: after run 1's end-of-run load was read (and passed), before run 2's
+// start gate reads it.
+type loadOnWrite struct {
+	w    *bytes.Buffer
+	path string
+	done bool
+}
+
+func (l *loadOnWrite) Write(p []byte) (int, error) {
+	if !l.done {
+		l.done = true
+		os.WriteFile(l.path, []byte("99.00 0 0 1/1 1\n"), 0o644)
+	}
+	return l.w.Write(p)
+}
+
 func TestRunLaterRunOverloaded(t *testing.T) {
 	r := newRig(t)
 	a := r.script("a", "exit 0\n")
 	r.specs("x", a, "y", a)
 	r.cfg.Runs = 2
-	r.cfg.Perf = r.script("perf-none", "exit 1\n")
-	// the load file turns bad once the first run has started
-	r.cfg.Specs[0] = Spec{Label: "x", Argv: []string{r.script("bump", "echo 99.0 0 0 1/1 1 > "+r.path("loadavg")+"\n")}}
-	r.cfg.Specs[1] = Spec{Label: "y", Argv: []string{r.cfg.Specs[0].Argv[0]}}
+	r.cfg.Out = &loadOnWrite{w: &r.out, path: r.path("loadavg")}
 	code := runSafe(t, r.cfg)
-	if code != ExitLoadEnd {
-		t.Fatalf("exit %d: %s", code, r.err.String())
+	if code != ExitOverloaded {
+		t.Fatalf("exit %d, want %d (the start gate, not the end gate's %d): %s", code, ExitOverloaded, ExitLoadEnd, r.err.String())
+	}
+	if !strings.Contains(r.err.String(), "before run 2") {
+		t.Errorf("the refusal must name the run: %q", r.err.String())
+	}
+	if strings.Contains(r.out.String(), "run 2/2") {
+		t.Error("run 2 was measured under a load above the gate")
+	}
+	ents, _ := os.ReadDir(r.dir)
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), "copies-") {
+			t.Errorf("%s was left behind", e.Name())
+		}
+	}
+}
+
+func TestCopySpecsCreationOrder(t *testing.T) {
+	r := newRig(t)
+	a := r.script("a", "echo a\n")
+	b := r.script("b", "echo b\n")
+	r.specs("x", a, "y", b)
+	ha, _ := sha256File(a)
+	hb, _ := sha256File(b)
+	var order []string
+	copyCreated = func(p string) { order = append(order, filepath.Base(p)) }
+	defer func() { copyCreated = nil }()
+	got, cleanup, err := r.cfg.copySpecs(1, 3, map[string]string{"x": ha, "y": hb})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	want := []string{"v0c1-a", "v1c1-b", "v0c2-a", "v1c2-b", "v0c3-a", "v1c3-b"}
+	if !slices.Equal(order, want) {
+		t.Errorf("created %v, want copy 1 of every variant, then copy 2, ...: %v", order, want)
+	}
+	var labels []string
+	for _, s := range got {
+		labels = append(labels, s.Label)
+	}
+	if !slices.Equal(labels, ExpandLabels([]string{"x", "y"}, 3)) {
+		t.Errorf("the specs must stay variant-major: %v", labels)
+	}
+}
+
+func TestCopyMark(t *testing.T) {
+	for in, want := range map[string]string{
+		"faster": "this copy only: faster", "slower": "this copy only: slower",
+		"not measurable":                  "this copy only: below floor",
+		"no verdict: the baseline failed": "no verdict: the baseline failed",
+	} {
+		if got := copyMark(in); got != want {
+			t.Errorf("copyMark(%q) = %q, want %q", in, got, want)
+		}
+	}
+	r := synthetic(2, map[string]int{"o#1": 1000, "o#2": 1000, "n#1": 900, "n#2": 900})
+	r.NoPMU = true
+	out := r.Render()
+	if !strings.Contains(out, "this copy only: faster") || !strings.Contains(out, "| n | -100.0, -100.0 | faster |") {
+		t.Errorf("%s", out)
+	}
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "| n#") && strings.HasSuffix(l, "| faster |") {
+			t.Errorf("a copy row must not carry the bare variant word: %s", l)
+		}
 	}
 }
 

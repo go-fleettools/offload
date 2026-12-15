@@ -67,7 +67,9 @@ interleaved as its own label `label#1..#N`. A file's place in the page cache
 biases its start-up, which one file per variant cannot see; the copies of one
 variant are A/A twins, so that bias lands in the floor. Copy k of a variant is
 compared with copy k of the baseline: the report has a row per copy and a
-"Verdict per variant" table, and a variant is faster or slower only when ALL
+"Verdict per variant" table (a copy's own row says "this copy only: faster",
+"slower" or "below floor", never the bare word: only the per-variant table is
+quotable), and a variant is faster or slower only when ALL
 its copies agree in sign and each clears the floor, otherwise "not measurable".
 `--runs R` (default 1, at least 1) repeats the whole interleaved measurement R
 times, with fresh copies and a new seed each time (run 1 uses `--seed`, so a

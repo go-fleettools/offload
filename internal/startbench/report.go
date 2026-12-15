@@ -113,6 +113,18 @@ func builtWith(specs []Spec) string {
 	return strings.Join(parts, ", ")
 }
 
+// copyMark words the verdict of one copy so that it cannot be quoted as the
+// variant's: the quotable word is the "Verdict per variant" table's alone.
+func copyMark(v string) string {
+	switch v {
+	case "faster", "slower":
+		return "this copy only: " + v
+	case "not measurable":
+		return "this copy only: below floor"
+	}
+	return v
+}
+
 // judge is the verdict of one label against the baseline. A label whose runs
 // failed, a failed baseline or a failed twin measured a failure, not a
 // program: no verdict is given and the reason is.
@@ -171,6 +183,9 @@ func (r *Report) Render() string {
 			d := s.Median - base
 			delta = fmt.Sprintf("%s (%s%%)", Signed(float64(d)/float64(time.Microsecond), 1), Signed(100*float64(d)/float64(base), 1))
 			verdict = r.judge(s.Label, d, floor, twin)
+			if r.Copies > 1 {
+				verdict = copyMark(verdict)
+			}
 		}
 		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s |\n", s.Label, us(s.Median), us(s.P10), us(s.P90), delta, verdict)
 	}
