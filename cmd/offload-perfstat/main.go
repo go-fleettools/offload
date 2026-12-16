@@ -5,25 +5,32 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/go-fleettools/offload/internal/perfstat"
 )
 
-var osExit = os.Exit
+var (
+	osExit               = os.Exit
+	executable           = os.Executable
+	geteuid              = os.Geteuid
+	stdout     io.Writer = os.Stdout
+	stderr     io.Writer = os.Stderr
+)
 
 func main() { osExit(run(os.Args[1:])) }
 
 func run(args []string) int {
 	p := perfstat.Default
-	self, err := os.Executable()
+	self, err := executable()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "offload-perfstat:", err)
+		fmt.Fprintln(stderr, "offload-perfstat:", err)
 		return 2
 	}
 	p.Self = self
 	if len(args) > 0 && args[0] == "--drop" {
-		return perfstat.Drop(p, args, os.Getenv, os.Geteuid(), os.Stderr)
+		return perfstat.Drop(p, args, os.Getenv, geteuid(), stderr)
 	}
-	return perfstat.Run(p, args, os.Getenv, os.Geteuid(), os.Stdout, os.Stderr)
+	return perfstat.Run(p, args, os.Getenv, geteuid(), stdout, stderr)
 }
