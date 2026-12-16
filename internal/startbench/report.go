@@ -23,6 +23,80 @@ type Report struct {
 	Usage                                  map[string]Usage // median wait4 rusage per label; absent = n/a
 	PMU                                    map[string]map[string]float64
 	PMUErr                                 error
+
+	Variants []string // the labels given on the command line, in order
+	Copies   int      // copies shipped per variant (<= 1: the labels are the variants)
+	RunNo    int      // 1-based number of this run when Runs > 1
+	Runs     int
+	NoPMU    bool // an earlier run of several: the counters are read once, in the last
+
+	floor    time.Duration
+	floorSet bool
+}
+
+// baseOf is the label a row's delta is taken from: with copies, copy k of a
+// variant is compared with copy k of the baseline.
+func (r *Report) baseOf(label string) string {
+	if r.Copies > 1 {
+		if _, k, ok := SplitCopy(label); ok {
+			return CopyLabel(r.Baseline, k)
+		}
+	}
+	return r.Baseline
+}
+
+func (r *Report) theFloor() time.Duration {
+	if !r.floorSet {
+		r.floor, r.floorSet = Floor(r.Samples, r.Pairs, r.Seed), true
+	}
+	return r.floor
+}
+
+func (r *Report) twins() map[string]bool {
+	twin := map[string]bool{}
+	for _, p := range r.Pairs {
+		twin[p.A], twin[p.B] = true, true
+	}
+	return twin
+}
+
+// VariantVerdict is the one verdict of a variant against the baseline.
+type VariantVerdict struct {
+	Variant string
+	Deltas  []time.Duration // one per copy
+	Verdict string
+}
+
+// Verdicts is the verdict of every variant but the baseline: the per-copy
+// verdicts combined, so a variant is faster or slower only when all its copies
+// agree and each clears the A/A floor.
+func (r *Report) Verdicts() []VariantVerdict {
+	med := map[string]time.Duration{}
+	for _, s := range r.Stats {
+		med[s.Label] = s.Median
+	}
+	floor, twin := r.theFloor(), r.twins()
+	copies := max(r.Copies, 1)
+	var out []VariantVerdict
+	for _, v := range r.Variants {
+		if v == r.Baseline {
+			continue
+		}
+		vv := VariantVerdict{Variant: v}
+		var each []string
+		for k := 1; k <= copies; k++ {
+			l := v
+			if r.Copies > 1 {
+				l = CopyLabel(v, k)
+			}
+			d := med[l] - med[r.baseOf(l)]
+			vv.Deltas = append(vv.Deltas, d)
+			each = append(each, r.judge(l, d, floor, twin))
+		}
+		vv.Verdict = Combine(each)
+		out = append(out, vv)
+	}
+	return out
 }
 
 // builtWith lists the Go toolchain that built each command's program, "-" for
@@ -39,6 +113,18 @@ func builtWith(specs []Spec) string {
 	return strings.Join(parts, ", ")
 }
 
+// copyMark words the verdict of one copy so that it cannot be quoted as the
+// variant's: the quotable word is the "Verdict per variant" table's alone.
+func copyMark(v string) string {
+	switch v {
+	case "faster", "slower":
+		return "this copy only: " + v
+	case "not measurable":
+		return "this copy only: below floor"
+	}
+	return v
+}
+
 // judge is the verdict of one label against the baseline. A label whose runs
 // failed, a failed baseline or a failed twin measured a failure, not a
 // program: no verdict is given and the reason is.
@@ -46,7 +132,7 @@ func (r *Report) judge(label string, delta, floor time.Duration, twin map[string
 	switch {
 	case r.Nonzero[label] > 0:
 		return fmt.Sprintf("no verdict: %d runs exited non-zero", r.Nonzero[label])
-	case r.Nonzero[r.Baseline] > 0:
+	case r.Nonzero[r.baseOf(label)] > 0:
 		return "no verdict: the baseline failed"
 	}
 	for _, l := range r.Labels {
@@ -63,7 +149,11 @@ func us(d time.Duration) string { return fmt.Sprintf("%.1f", float64(d)/float64(
 // its header is printed, its table is not.
 func (r *Report) Render() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# startbench\n\n")
+	if r.Runs > 1 {
+		fmt.Fprintf(&b, "# startbench run %d/%d\n\n", r.RunNo, r.Runs)
+	} else {
+		fmt.Fprintf(&b, "# startbench\n\n")
+	}
 	fmt.Fprintf(&b, "- host: %s\n- cpu: %s\n- kernel: %s\n", r.Host, r.CPUModel, r.Kernel)
 	fmt.Fprintf(&b, "- go: %s (driver); built with: %s\n", r.Go, r.Built)
 	fmt.Fprintf(&b, "- pin: %s\n", r.Pin)
@@ -84,19 +174,18 @@ func (r *Report) Render() string {
 	for _, s := range r.Stats {
 		med[s.Label] = s.Median
 	}
-	floor := Floor(r.Samples, r.Pairs, r.Seed)
-	base := med[r.Baseline]
-	twin := map[string]bool{}
-	for _, p := range r.Pairs {
-		twin[p.A], twin[p.B] = true, true
-	}
+	floor, twin := r.theFloor(), r.twins()
 	b.WriteString("| label | median µs | p10 | p90 | Δ vs " + r.Baseline + " | verdict |\n|---|---:|---:|---:|---:|---|\n")
 	for _, s := range r.Stats {
 		delta, verdict := "-", "baseline"
-		if s.Label != r.Baseline {
+		if bl := r.baseOf(s.Label); s.Label != bl {
+			base := med[bl]
 			d := s.Median - base
-			delta = fmt.Sprintf("%+.1f (%+.1f%%)", float64(d)/float64(time.Microsecond), 100*float64(d)/float64(base))
+			delta = fmt.Sprintf("%s (%s%%)", Signed(float64(d)/float64(time.Microsecond), 1), Signed(100*float64(d)/float64(base), 1))
 			verdict = r.judge(s.Label, d, floor, twin)
+			if r.Copies > 1 {
+				verdict = copyMark(verdict)
+			}
 		}
 		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s |\n", s.Label, us(s.Median), us(s.P10), us(s.P90), delta, verdict)
 	}
@@ -118,8 +207,23 @@ func (r *Report) Render() string {
 		b.WriteString("\n")
 	}
 
+	if r.Copies > 1 {
+		fmt.Fprintf(&b, "\nVerdict per variant: each ran as %d byte-identical copies, copy k against copy k of %s; faster or slower only when ALL copies agree in sign and each clears the floor, otherwise \"not measurable\".\n\n", r.Copies, r.Baseline)
+		b.WriteString("| variant | Δ µs per copy | verdict |\n|---|---|---|\n")
+		for _, v := range r.Verdicts() {
+			var ds []string
+			for _, d := range v.Deltas {
+				ds = append(ds, Signed(float64(d)/float64(time.Microsecond), 1))
+			}
+			fmt.Fprintf(&b, "| %s | %s | %s |\n", v.Variant, strings.Join(ds, ", "), v.Verdict)
+		}
+	}
+
 	b.WriteString("\n")
 	r.renderUsage(&b)
+	if r.NoPMU {
+		return b.String()
+	}
 	if r.PMUErr != nil {
 		fmt.Fprintf(&b, "%v (%v)\n", ErrPMU, strings.TrimPrefix(r.PMUErr.Error(), ErrPMU.Error()+": "))
 		return b.String()

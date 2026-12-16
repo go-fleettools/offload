@@ -50,15 +50,16 @@ func usageCell(v, base float64) string {
 func (r *Report) renderUsage(b *strings.Builder) {
 	b.WriteString("Resource usage of the child from wait4 (getrusage): COUNTS, not times; median of the timed rounds, Δ against " + r.Baseline + ".\n\n")
 	b.WriteString("| label | " + strings.Join(UsageFields, " | ") + " |\n|---|" + strings.Repeat("---:|", len(UsageFields)) + "\n")
-	base, baseOK := r.Usage[r.Baseline]
 	for _, l := range r.Labels {
+		bl := r.baseOf(l)
+		base, baseOK := r.Usage[bl]
 		u, ok := r.Usage[l]
 		fmt.Fprintf(b, "| %s |", l)
 		for i, v := range u.fields() {
 			switch {
 			case !ok:
 				b.WriteString(" n/a |")
-			case l == r.Baseline:
+			case l == bl:
 				fmt.Fprintf(b, " %.0f |", v)
 			case !baseOK:
 				fmt.Fprintf(b, " %.0f (Δ n/a) |", v)

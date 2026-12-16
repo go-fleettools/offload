@@ -51,8 +51,22 @@ Warm-up rounds are dropped; every other round runs the labels in a fresh
 shuffled order (the seed is printed; --seed replays it). Per label: median,
 p10 and p90 in microseconds, then the difference from --baseline.
 
-An A/A control is mandatory: two labels running the same binary (same sha256),
-or a declared pair (--aa a,b) such as the same sources rebuilt. The floor is
+--copies N (default 3, min 1): a file has a bias of its own (its place in the
+page cache and in memory), which one file per variant cannot see. Every program
+is made into N byte-identical copies under distinct names on the host (fresh in
+every run), measured as separate labels name#1..name#N; copy k of a variant is
+compared with copy k of the baseline, and the variant gets ONE verdict, "faster"
+or "slower" only when all copies agree in sign and each clears the A/A floor,
+"not measurable" otherwise. --runs R (default 1) repeats the whole interleaved
+measurement R times in one invocation (a fresh seed each, the first is --seed)
+and prints, after the per-run reports, one line per run and a combined verdict
+"combined vs BASE over R runs: V faster (R/R runs agree), ...": faster or slower
+only when every run says so.
+
+An A/A control is mandatory: two labels running the same binary (same sha256)
+AND the same arguments (prog --help and prog --version are not twins), or a
+declared pair (--aa a,b) such as the same sources rebuilt. With --copies >= 2 the
+copies of one variant are such twins. The floor is
 the 95th percentile of the median difference of 1000 seeded bootstrap draws
 from the pair's pooled rounds, never below the twins' observed gap; a
 difference not above it is "not measurable", never a gain. A label whose
@@ -73,7 +87,7 @@ func addStartbench(root *cobra.Command, d Deps) {
 		host, goVer, agentBin, wait, baseline, stdin string
 		maxLoad                                      string
 		files, aa                                    []string
-		warmup, rounds                               int
+		warmup, rounds, copies, runs                 int
 		seed                                         uint64
 		verbose                                      bool
 	)
@@ -109,7 +123,10 @@ func addStartbench(root *cobra.Command, d Deps) {
 				seed = uint64(time.Now().UnixNano())
 			}
 			sb := sbArgs{specs: args, files: files, stdin: stdin, aa: aa, baseline: baseline,
-				warmup: warmup, rounds: rounds, seed: seed, maxLoad: o.MaxLoad}
+				warmup: warmup, rounds: rounds, copies: copies, runs: runs, seed: seed, maxLoad: o.MaxLoad}
+			if copies < 1 || runs < 1 {
+				return fail(wire.CodeUsage, "--copies and --runs must be at least 1")
+			}
 			if sb.dir, err = d.Getwd(); err != nil {
 				return fail(wire.CodeUsage, "%v", err)
 			}
@@ -128,6 +145,8 @@ func addStartbench(root *cobra.Command, d Deps) {
 	f.StringVar(&baseline, "baseline", "", "label the differences are taken from (default the first)")
 	f.IntVar(&warmup, "warmup", 5, "warm-up rounds, dropped")
 	f.IntVar(&rounds, "rounds", 200, "measured rounds")
+	f.IntVar(&copies, "copies", 3, "byte-identical copies of every program, interleaved as labels name#1..#N; a variant is faster or slower only when all copies agree (min 1)")
+	f.IntVar(&runs, "runs", 1, "repeat the whole interleaved measurement R times, with fresh copies, and judge the runs as one verdict (min 1)")
 	f.Uint64Var(&seed, "seed", 0, "seed of the shuffled order (default: time; printed in the report)")
 	f.StringArrayVar(&aa, "aa", nil, "declare two labels an A/A pair, a,b (repeatable)")
 	root.AddCommand(c)
@@ -135,6 +154,7 @@ func addStartbench(root *cobra.Command, d Deps) {
 	var (
 		binDir, dStdin, dBaseline, dRoot string
 		dRounds, dWarmup, dPMU           int
+		dCopies, dRuns                   int
 		dSeed                            uint64
 		dLoad                            float64
 		dAA                              []string
@@ -150,7 +170,7 @@ func addStartbench(root *cobra.Command, d Deps) {
 			// then not found and the run says so.
 			abs, _ := filepath.Abs(binDir)
 			cfg := startbench.Config{
-				Baseline: dBaseline, Warmup: dWarmup, Rounds: dRounds, PMURounds: dPMU,
+				Baseline: dBaseline, Copies: dCopies, Runs: dRuns, Warmup: dWarmup, Rounds: dRounds, PMURounds: dPMU,
 				Seed: dSeed, MaxLoad: dLoad, Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr(),
 				Dir: filepath.Join(abs, "files"),
 				// where the host's /proc and /sys are (tests point it at a fixture)
@@ -193,6 +213,8 @@ func addStartbench(root *cobra.Command, d Deps) {
 	rf.StringVar(&dBaseline, "baseline", "", "baseline label")
 	rf.IntVar(&dRounds, "rounds", 200, "measured rounds")
 	rf.IntVar(&dWarmup, "warmup", 5, "warm-up rounds")
+	rf.IntVar(&dCopies, "copies", 1, "copies of every program")
+	rf.IntVar(&dRuns, "runs", 1, "repeated measurements")
 	rf.IntVar(&dPMU, "pmu-rounds", 20, "perf stat rounds per label")
 	rf.Uint64Var(&dSeed, "seed", 0, "seed")
 	rf.Float64Var(&dLoad, "max-load", 28, "load gate")
@@ -204,6 +226,7 @@ type sbArgs struct {
 	specs, files, aa     []string
 	stdin, baseline, dir string
 	warmup, rounds       int
+	copies, runs         int
 	seed                 uint64
 	maxLoad              float64
 }
@@ -225,7 +248,7 @@ func runStartbench(cmd *cobra.Command, d Deps, o *Options, a sbArgs) error {
 	}
 	var (
 		labels  []string
-		hashes  = map[string]string{}
+		keys    = map[string]string{} // label -> same program AND same arguments
 		shipped = map[string]string{} // local path -> name under .offload-bin
 		extras  []client.Extra
 		driver  []string
@@ -258,10 +281,10 @@ func runStartbench(cmd *cobra.Command, d Deps, o *Options, a sbArgs) error {
 			extras = append(extras, client.Extra{Name: name, Abs: bin})
 		}
 		labels = append(labels, s.Label)
-		hashes[s.Label] = hash
+		keys[s.Label] = startbench.PairKey(hash, s.Argv[1:])
 		driver = append(driver, s.Label+"="+strings.Join(append([]string{name}, s.Argv[1:]...), " "))
 	}
-	if _, err := startbench.FindPairs(labels, hashes, declared); err != nil {
+	if _, err := startbench.PairsFor(labels, keys, declared, max(a.copies, 1)); err != nil {
 		if errors.Is(err, startbench.ErrNoAA) {
 			return fail(startbench.ExitNoAA, "%v", err)
 		}
@@ -293,6 +316,7 @@ func runStartbench(cmd *cobra.Command, d Deps, o *Options, a sbArgs) error {
 	}
 
 	args := []string{"--rounds", strconv.Itoa(a.rounds), "--warmup", strconv.Itoa(a.warmup),
+		"--copies", strconv.Itoa(max(a.copies, 1)), "--runs", strconv.Itoa(max(a.runs, 1)),
 		"--seed", strconv.FormatUint(a.seed, 10), "--max-load", strconv.FormatFloat(a.maxLoad, 'g', -1, 64)}
 	if a.baseline != "" {
 		args = append(args, "--baseline", a.baseline)

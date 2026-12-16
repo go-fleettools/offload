@@ -7,10 +7,12 @@ package startbench
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -196,4 +198,155 @@ func Verdict(delta, floor time.Duration) string {
 	default:
 		return "slower"
 	}
+}
+
+// CopyLabel names copy k (1-based) of a variant: "new" becomes "new#1". A
+// label given on the command line never holds a '#' (labelRE), so a copy's
+// label cannot collide with a variant's.
+func CopyLabel(variant string, k int) string { return fmt.Sprintf("%s#%d", variant, k) }
+
+// SplitCopy is the inverse of CopyLabel; ok is false for a label that is not a
+// copy's.
+func SplitCopy(label string) (variant string, k int, ok bool) {
+	v, n, found := strings.Cut(label, "#")
+	if !found || v == "" {
+		return "", 0, false
+	}
+	k, err := strconv.Atoi(n)
+	if err != nil || k < 1 || strconv.Itoa(k) != n {
+		return "", 0, false
+	}
+	return v, k, true
+}
+
+// PairKey is what two commands must share to be an A/A pair on their own: the
+// sha256 of the program and the same argument vector (arguments after the
+// program, which is a path and differs between copies). `prog --help` and
+// `prog --version` run different code paths and are not twins.
+func PairKey(hash string, args []string) string {
+	if hash == "" {
+		return ""
+	}
+	return hash + "\x00" + strings.Join(args, "\x00")
+}
+
+// ExpandLabels is the label of every copy of every variant, variant-major.
+// One copy keeps the variant's own label.
+func ExpandLabels(variants []string, copies int) []string {
+	if copies <= 1 {
+		return slices.Clone(variants)
+	}
+	var out []string
+	for _, v := range variants {
+		for k := 1; k <= copies; k++ {
+			out = append(out, CopyLabel(v, k))
+		}
+	}
+	return out
+}
+
+// PairsFor is FindPairs for variants shipped as copies. keys maps a variant to
+// its PairKey; every copy of a variant shares it, so copies of one variant are
+// A/A pairs of one another (that is what lets the floor see a per-file bias). A
+// declared pair names variants and covers copy k of one with copy k of the other.
+func PairsFor(variants []string, keys map[string]string, declared []Pair, copies int) ([]Pair, error) {
+	labels := ExpandLabels(variants, copies)
+	ek := map[string]string{}
+	for _, l := range labels {
+		v := l
+		if x, _, ok := SplitCopy(l); ok && copies > 1 {
+			v = x
+		}
+		ek[l] = keys[v]
+	}
+	if copies <= 1 {
+		return FindPairs(labels, ek, declared)
+	}
+	known := map[string]bool{}
+	for _, v := range variants {
+		known[v] = true
+	}
+	var dec []Pair
+	for _, p := range declared {
+		if !known[p.A] || !known[p.B] {
+			return nil, fmt.Errorf("--aa %s,%s: unknown label", p.A, p.B)
+		}
+		for k := 1; k <= copies; k++ {
+			dec = append(dec, Pair{CopyLabel(p.A, k), CopyLabel(p.B, k)})
+		}
+	}
+	return FindPairs(labels, ek, dec)
+}
+
+// Combine is the one verdict of several judgements of the same variant (its
+// copies, or its repeated runs): "faster" or "slower" only when every one says
+// so, otherwise "not measurable". A "no verdict" among them wins, because a
+// failed measurement must not be averaged away.
+func Combine(verdicts []string) string {
+	if len(verdicts) == 0 {
+		return "not measurable"
+	}
+	for _, v := range verdicts {
+		if strings.HasPrefix(v, "no verdict") {
+			return v
+		}
+	}
+	first := verdicts[0]
+	if first != "faster" && first != "slower" {
+		return "not measurable"
+	}
+	for _, v := range verdicts[1:] {
+		if v != first {
+			return "not measurable"
+		}
+	}
+	return first
+}
+
+// Signed formats a signed number with prec decimals, never "-0" or "-0.0": a
+// value that rounds to zero is "+0".
+func Signed(v float64, prec int) string {
+	p := math.Pow(10, float64(prec))
+	r := math.Round(v*p) / p
+	if r == 0 {
+		return fmt.Sprintf("%+.*f", prec, 0.0)
+	}
+	return fmt.Sprintf("%+.*f", prec, r)
+}
+
+// RunLine is the summary of one run: each variant and its verdict.
+func RunLine(run int, seed uint64, variants, verdicts []string) string {
+	var parts []string
+	for i, v := range variants {
+		parts = append(parts, v+" "+verdicts[i])
+	}
+	return fmt.Sprintf("run %d (seed %d): %s", run, seed, strings.Join(parts, ", "))
+}
+
+// CombinedLine is the verdict of every variant over all the runs, one line:
+// "combined vs old over 3 runs: new faster (3/3 runs agree), twin not measurable
+// (runs disagree)". perRun[r][i] is variant i's verdict in run r.
+func CombinedLine(baseline string, variants []string, perRun [][]string) string {
+	var parts []string
+	for i, v := range variants {
+		col := make([]string, len(perRun))
+		for r := range perRun {
+			col[r] = perRun[r][i]
+		}
+		c := Combine(col)
+		n := 0
+		for _, x := range col {
+			if x == c {
+				n++
+			}
+		}
+		note := fmt.Sprintf("%d/%d runs agree", n, len(col))
+		if c == "not measurable" && n != len(col) {
+			note = "runs disagree"
+		} else if c == "not measurable" {
+			note = "every run"
+		}
+		parts = append(parts, fmt.Sprintf("%s %s (%s)", v, c, note))
+	}
+	return fmt.Sprintf("combined vs %s over %d runs: %s", baseline, len(perRun), strings.Join(parts, ", "))
 }

@@ -27,6 +27,9 @@ type Config struct {
 	PMURounds int
 	Seed      uint64
 	MaxLoad   float64
+	Copies    int    // byte-identical copies of every program, measured as separate labels (<= 1: one)
+	Runs      int    // whole interleaved measurements, judged as one (<= 1: one)
+	CopyDir   string // where the copies are made; "" = next to the first program
 	Stdin     string // file fed to every run; "" = the null device
 	Dir       string // working directory of the commands
 	Out, Err  io.Writer
@@ -127,8 +130,10 @@ func Run(cfg Config) int {
 	if cfg.Rounds < 1 || cfg.Warmup < 0 || len(cfg.Specs) < 2 {
 		return fail(ExitUsage, "need at least two commands and one round")
 	}
+	copies, runs := max(cfg.Copies, 1), max(cfg.Runs, 1)
 	labels := make([]string, len(cfg.Specs))
-	hashes := map[string]string{}
+	hashes := map[string]string{} // variant -> sha256 of its program
+	keys := map[string]string{}   // variant -> PairKey: same program AND same arguments
 	for i, s := range cfg.Specs {
 		if slices.Contains(labels[:i], s.Label) {
 			return fail(ExitUsage, "label %q is used twice", s.Label)
@@ -139,8 +144,9 @@ func Run(cfg Config) int {
 			return fail(ExitUsage, "%v", err)
 		}
 		hashes[s.Label] = h
+		keys[s.Label] = PairKey(h, s.Argv[1:])
 	}
-	pairs, err := FindPairs(labels, hashes, cfg.Declared)
+	pairs, err := PairsFor(labels, keys, cfg.Declared, copies)
 	if err != nil {
 		if errors.Is(err, ErrNoAA) {
 			return fail(ExitNoAA, "%v", err)
@@ -163,42 +169,91 @@ func Run(cfg Config) int {
 		return fail(ExitOverloaded, "load %.2f is above the gate %.2f; nothing was measured", load0, cfg.MaxLoad)
 	}
 
-	rep := &Report{Seed: cfg.Seed, Warmup: cfg.Warmup, Rounds: cfg.Rounds, Baseline: baseline,
-		Gate: cfg.MaxLoad, Load0: load0, Pairs: pairs, Labels: labels}
-	rep.Host, _ = cfg.Hostname()
-	rep.CPUModel = fileValue(cfg.CPUInfo, "model name")
-	rep.Kernel = fileValue(cfg.OSRelease, "")
-	rep.Go = runtime.Version()
-	rep.Pin = cfg.pin()
-	rep.Built = builtWith(cfg.Specs)
+	host, _ := cfg.Hostname()
+	cpuModel, kernel := fileValue(cfg.CPUInfo, "model name"), fileValue(cfg.OSRelease, "")
+	pin := cfg.pin()
+	built := builtWith(cfg.Specs)
 
-	times, nonzero, err := cfg.measure()
-	if err != nil {
-		return fail(1, "%v", err)
+	var (
+		perRun   [][]string // per run, the verdict of every variant but the baseline
+		runLines []string
+		others   []string
+	)
+	for _, l := range labels {
+		if l != baseline {
+			others = append(others, l)
+		}
 	}
-	rep.Nonzero = nonzero
-	rep.Samples = map[string][]time.Duration{}
-	rep.Usage = map[string]Usage{}
-	for i, l := range labels {
-		// a label missing any round's usage is n/a, never a median of the rest
-		if len(cfg.usage[l]) == len(times[i]) {
-			if m, ok := MedianUsage(cfg.usage[l]); ok {
-				rep.Usage[l] = m
+	for run := 1; run <= runs; run++ {
+		// run 1 keeps the seed given, so --seed replays a single run exactly
+		rc := cfg
+		rc.Seed = cfg.Seed + uint64(run-1)*0x9e3779b97f4a7c15
+		if run > 1 {
+			if load0, err = readLoad(cfg.LoadAvg); err != nil {
+				return fail(ExitOverloaded, "the host's load cannot be read: %v", err)
+			}
+			if load0 > cfg.MaxLoad {
+				return fail(ExitOverloaded, "load %.2f is above the gate %.2f before run %d", load0, cfg.MaxLoad, run)
 			}
 		}
-		rep.Stats = append(rep.Stats, Summarize(l, times[i]))
-		rep.Samples[l] = times[i]
-	}
-	rep.PMU, rep.PMUErr = cfg.pmu()
+		specs, cleanup, err := cfg.copySpecs(run, copies, hashes)
+		if err != nil {
+			return fail(1, "%v", err)
+		}
+		rc.Specs = specs
+		rl := ExpandLabels(labels, copies)
+		rep := &Report{Seed: rc.Seed, Warmup: cfg.Warmup, Rounds: cfg.Rounds, Baseline: baseline,
+			Gate: cfg.MaxLoad, Load0: load0, Pairs: pairs, Labels: rl, Variants: labels, Copies: copies,
+			RunNo: run, Runs: runs, Host: host, CPUModel: cpuModel, Kernel: kernel, Go: runtime.Version(),
+			Pin: pin, Built: built}
 
-	load1, err := readLoad(cfg.LoadAvg)
-	if err != nil {
-		return fail(ExitLoadEnd, "the host's load cannot be read at the end, so the run cannot be shown valid: %v", err)
+		times, nonzero, err := rc.measure()
+		if err != nil {
+			cleanup()
+			return fail(1, "%v", err)
+		}
+		rep.Nonzero = nonzero
+		rep.Samples = map[string][]time.Duration{}
+		rep.Usage = map[string]Usage{}
+		for i, l := range rl {
+			// a label missing any round's usage is n/a, never a median of the rest
+			if len(rc.usage[l]) == len(times[i]) {
+				if m, ok := MedianUsage(rc.usage[l]); ok {
+					rep.Usage[l] = m
+				}
+			}
+			rep.Stats = append(rep.Stats, Summarize(l, times[i]))
+			rep.Samples[l] = times[i]
+		}
+		if run == runs {
+			rep.PMU, rep.PMUErr = rc.pmu()
+		} else {
+			rep.NoPMU = true
+		}
+		cleanup()
+
+		load1, err := readLoad(cfg.LoadAvg)
+		if err != nil {
+			return fail(ExitLoadEnd, "the host's load cannot be read at the end, so the run cannot be shown valid: %v", err)
+		}
+		rep.Load1 = load1
+		io.WriteString(cfg.Out, rep.Render())
+		if load1 > cfg.MaxLoad {
+			return fail(ExitLoadEnd, "load at the end %.2f is above the gate %.2f: the run is invalid", load1, cfg.MaxLoad)
+		}
+		var vs []string
+		for _, v := range rep.Verdicts() {
+			vs = append(vs, v.Verdict)
+		}
+		perRun = append(perRun, vs)
+		runLines = append(runLines, RunLine(run, rc.Seed, others, vs))
 	}
-	rep.Load1 = load1
-	io.WriteString(cfg.Out, rep.Render())
-	if load1 > cfg.MaxLoad {
-		return fail(ExitLoadEnd, "load at the end %.2f is above the gate %.2f: the run is invalid", load1, cfg.MaxLoad)
+	if runs > 1 {
+		fmt.Fprintf(cfg.Out, "\n## combined verdict (%d runs)\n\n", runs)
+		for _, l := range runLines {
+			fmt.Fprintf(cfg.Out, "- %s\n", l)
+		}
+		fmt.Fprintf(cfg.Out, "\n%s\n", CombinedLine(baseline, others, perRun))
 	}
 	return 0
 }
