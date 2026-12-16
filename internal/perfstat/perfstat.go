@@ -132,6 +132,9 @@ func dropArgv(p Paths, uid, gid int, prog []string) []string {
 	return append(a, prog...)
 }
 
+// osPipe is a seam so a test can force the pipe failure.
+var osPipe = os.Pipe
+
 // Run is stage 1. euid is the process's effective uid; getenv reads the
 // environment sudo built. It returns the exit status.
 func Run(p Paths, args []string, getenv func(string) string, euid int, stdout, stderr io.Writer) int {
@@ -152,7 +155,7 @@ func Run(p Paths, args []string, getenv func(string) string, euid int, stdout, s
 		fmt.Fprintln(stderr, "offload-perfstat:", err)
 		return 2
 	}
-	r, w, err := os.Pipe()
+	r, w, err := osPipe()
 	if err != nil {
 		fmt.Fprintln(stderr, "offload-perfstat:", err)
 		return 2

@@ -2,6 +2,7 @@ package perfstat
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,7 +33,14 @@ func TestParseArgs(t *testing.T) {
 		{[]string{"--", "a=b", "id"}, false, nil, "assignment"},
 		{[]string{"--", "./a=b", "id"}, false, nil, "assignment"},
 	} {
-		drop, prog, err := ParseArgs(c.args)
+		drop, prog, err := func() (drop bool, prog []string, err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%q: ParseArgs panicked: %v", c.args, r)
+				}
+			}()
+			return ParseArgs(c.args)
+		}()
 		if c.err != "" {
 			if err == nil || !strings.Contains(err.Error(), c.err) || prog != nil || drop {
 				t.Errorf("%q: drop=%v prog=%q err=%v, want %q", c.args, drop, prog, err, c.err)
@@ -241,7 +249,18 @@ func TestRunPerfMissing(t *testing.T) {
 	var out, errb bytes.Buffer
 	p := Paths{Perf: filepath.Join(t.TempDir(), "absent"), Self: "/S"}
 	code := Run(p, []string{"--", "./x"}, env(map[string]string{"SUDO_UID": "1000", "SUDO_GID": "1000"}), 0, &out, &errb)
-	if code != 2 || errb.Len() == 0 || out.String() != Marker+"\n" {
+	if code != 2 || !strings.Contains(errb.String(), "absent") || out.String() != Marker+"\n" {
+		t.Errorf("code %d out %q err %q", code, out.String(), errb.String())
+	}
+}
+
+func TestRunPipeFailure(t *testing.T) {
+	old := osPipe
+	osPipe = func() (*os.File, *os.File, error) { return nil, nil, errors.New("no pipes left") }
+	t.Cleanup(func() { osPipe = old })
+	var out, errb bytes.Buffer
+	code := Run(Paths{Perf: "/nonexistent"}, []string{"--", "./x"}, env(map[string]string{"SUDO_UID": "1000", "SUDO_GID": "1000"}), 0, &out, &errb)
+	if code != 2 || !strings.Contains(errb.String(), "no pipes left") || out.Len() != 0 {
 		t.Errorf("code %d out %q err %q", code, out.String(), errb.String())
 	}
 }
