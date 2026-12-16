@@ -127,6 +127,9 @@ func addStartbench(root *cobra.Command, d Deps) {
 			if copies < 1 || runs < 1 {
 				return fail(wire.CodeUsage, "--copies and --runs must be at least 1")
 			}
+			if err := startbench.CheckCopies(len(args), copies); err != nil {
+				return fail(wire.CodeUsage, "%v", err)
+			}
 			if sb.dir, err = d.Getwd(); err != nil {
 				return fail(wire.CodeUsage, "%v", err)
 			}

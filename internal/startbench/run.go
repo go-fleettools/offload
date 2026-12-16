@@ -132,6 +132,9 @@ func Run(cfg Config) int {
 		return fail(ExitUsage, "need at least two commands and one round")
 	}
 	copies, runs := max(cfg.Copies, 1), max(cfg.Runs, 1)
+	if err := CheckCopies(len(cfg.Specs), copies); err != nil {
+		return fail(ExitUsage, "%v", err)
+	}
 	labels := make([]string, len(cfg.Specs))
 	hashes := map[string]string{} // variant -> sha256 of its program
 	keys := map[string]string{}   // variant -> PairKey: same program AND same arguments
@@ -204,8 +207,7 @@ func Run(cfg Config) int {
 		rc.Specs = specs
 		rl := ExpandLabels(labels, copies)
 		rep := &Report{Seed: rc.Seed, Warmup: cfg.Warmup, Rounds: cfg.Rounds, Baseline: baseline,
-			Gate: cfg.MaxLoad, Load0: load0, Pairs: pairs, Labels: rl, Variants: labels, Copies: copies, CreationOrder: rc.creationOrder,
-			RunNo: run, Runs: runs, Host: host, CPUModel: cpuModel, Kernel: kernel, Go: runtime.Version(),
+			Gate: cfg.MaxLoad, Load0: load0, Pairs: pairs, Labels: rl, Variants: labels, Copies: copies, CreationOrder: rc.creationOrder, RunNo: run, Runs: runs, Host: host, CPUModel: cpuModel, Kernel: kernel, Go: runtime.Version(),
 			Pin: pin, Built: built}
 
 		times, nonzero, err := rc.measure()

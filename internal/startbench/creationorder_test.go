@@ -74,8 +74,13 @@ func TestCreationOrderInReport(t *testing.T) {
 func TestCopyFileSyncs(t *testing.T) {
 	d := t.TempDir()
 	src := filepath.Join(d, "src")
-	os.WriteFile(src, []byte("payload"), 0o644)
-	want, _ := sha256File(src)
+	if err := os.WriteFile(src, []byte("payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want, err := sha256File(src)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var synced []string
 	old := syncFile
 	defer func() { syncFile = old }()
@@ -91,5 +96,62 @@ func TestCopyFileSyncs(t *testing.T) {
 	syncFile = func(*os.File) error { return boom }
 	if err := copyFile(src, filepath.Join(d, "dst2"), want); !errors.Is(err, boom) {
 		t.Errorf("a failed flush must refuse the copy: %v", err)
+	}
+}
+
+// expectedOrderLine is the report line of a run seeded with seed.
+func expectedOrderLine(seed uint64, variants []string, copies int) string {
+	var cs []string
+	for i, p := range CreationOrder(seed, len(variants), copies) {
+		cs = append(cs, fmt.Sprintf("%d=%s", i+1, CopyLabel(variants[p[0]], p[1])))
+	}
+	return "- copy creation order (rank=label, shuffled from the seed): " + strings.Join(cs, ", ")
+}
+
+func TestRunReportsEachRunsCreationOrder(t *testing.T) {
+	r := newRig(t)
+	a := r.script("a", "exit 0\n")
+	r.specs("x", a, "y", a)
+	r.cfg.Rounds, r.cfg.Copies, r.cfg.Runs = 3, 2, 2
+	seed1 := r.cfg.Seed
+	seed2 := seed1 + 0x9e3779b97f4a7c15
+	vs := []string{"x", "y"}
+	w1, w2 := expectedOrderLine(seed1, vs, 2), expectedOrderLine(seed2, vs, 2)
+	if w1 == w2 {
+		t.Fatal("test precondition: the two runs' seeds must give different orders; change the seed")
+	}
+	if code := runSafe(t, r.cfg); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.err.String())
+	}
+	sections := strings.Split(r.out.String(), "# startbench run ")[1:]
+	if len(sections) != 2 {
+		t.Fatalf("%d run sections", len(sections))
+	}
+	for i, want := range []string{w1, w2} {
+		if !strings.Contains(sections[i], want+"\n") {
+			t.Errorf("run %d: want line %q in:\n%s", i+1, want, sections[i])
+		}
+	}
+}
+
+func TestCheckCopies(t *testing.T) {
+	for _, c := range []struct {
+		v, k int
+		ok   bool
+	}{{2, 1, true}, {2, 64, true}, {4, 64, true}, {2, 65, false}, {5, 64, false}, {2, 1 << 62, false}, {1000, 1, false}} {
+		err := CheckCopies(c.v, c.k)
+		if (err == nil) != c.ok {
+			t.Errorf("CheckCopies(%d, %d) = %v, want ok=%v", c.v, c.k, err, c.ok)
+		}
+	}
+}
+
+func TestRunRefusesTooManyCopies(t *testing.T) {
+	r := newRig(t)
+	a := r.script("a", "exit 0\n")
+	r.specs("x", a, "y", a)
+	r.cfg.Copies = MaxCopies + 1
+	if code := runSafe(t, r.cfg); code != ExitUsage || !strings.Contains(r.err.String(), "limit") {
+		t.Fatalf("exit %d, %q", code, r.err.String())
 	}
 }

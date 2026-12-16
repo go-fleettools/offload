@@ -90,6 +90,25 @@ func (c *Config) copySpecs(run, copies int, hashes map[string]string) ([]Spec, f
 	return out, cleanup, nil
 }
 
+// MaxCopies and MaxCopyFiles bound --copies and variants x copies: every copy
+// is a full copy of a program on the host's disk (and an extra label to run).
+const (
+	MaxCopies    = 64
+	MaxCopyFiles = 256
+)
+
+// CheckCopies refuses a number of copies, or a number of files (variants x
+// copies), above the documented bounds.
+func CheckCopies(variants, copies int) error {
+	if copies > MaxCopies {
+		return fmt.Errorf("--copies %d is above the limit %d", copies, MaxCopies)
+	}
+	if variants > 0 && copies > MaxCopyFiles/variants {
+		return fmt.Errorf("%d variants x %d copies is above the limit of %d copy files", variants, copies, MaxCopyFiles)
+	}
+	return nil
+}
+
 // CreationOrder is the order in which the copies are created: a permutation of
 // every (variant index, copy number from 1) pair, drawn from seed.
 func CreationOrder(seed uint64, variants, copies int) [][2]int {

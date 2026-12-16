@@ -60,7 +60,9 @@ rounds then `--rounds` rounds in a shuffled order (the seed is printed;
 microseconds, delta against `--baseline` and a verdict. `--file` fixtures are
 placed in each program's working directory; `--stdin` defaults to /dev/null.
 
-`--copies N` (default 3, at least 1) runs each distinct program as N
+`--copies N` (default 3, at least 1, at most 64, and variants x copies at most
+256 files; above that the command refuses with a usage error, since every copy
+is a full copy of a program on the host's disk) runs each distinct program as N
 byte-identical copies under distinct names on the host (the host makes them
 from the shipped file, checks each sha256, and removes them afterwards), each
 interleaved as its own label `label#1..#N`. A file's place in the page cache

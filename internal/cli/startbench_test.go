@@ -140,7 +140,7 @@ func TestStartbenchRefusesWithoutAA(t *testing.T) {
 		t.Fatalf("copies are an A/A control: %v", err)
 	}
 	// but not with a single one, and the counts are validated
-	for _, bad := range [][]string{{"--copies", "0"}, {"--runs", "0"}} {
+	for _, bad := range [][]string{{"--copies", "0"}, {"--runs", "0"}, {"--copies", "65"}, {"--copies", "9223372036854775807"}, {"--copies", "200"}} {
 		if _, _, err = runSB(t, d, tr, append(bad, "x="+a, "y="+a)...); exitCode(err) != wire.CodeUsage {
 			t.Errorf("%v: want usage error, got %v", bad, err)
 		}
