@@ -39,11 +39,12 @@ type Config struct {
 	Pin                                         func(cpu int) error // nil = sched_setaffinity
 	Perf                                        string              // perf program; "" = look it up in PATH
 
-	// PMUSudo reads the counters through `sudo -n perf stat`, the measured
-	// program dropped back to the invoking user by setpriv. Sudo, Setpriv and
-	// EnvProg override the programs looked up in PATH (tests use fakes).
-	PMUSudo                bool
-	Sudo, Setpriv, EnvProg string
+	// PMUSudo reads the counters through `sudo -n WRAPPER -- PROG`, the root
+	// wrapper (cmd/offload-perfstat) that runs perf and drops the program back
+	// to the invoking user. Sudo overrides the sudo looked up in PATH and
+	// Wrapper the default install path (tests use fakes).
+	PMUSudo       bool
+	Sudo, Wrapper string
 
 	UsageOf func(*os.ProcessState) (Usage, bool) // nil = the wait4 rusage of the platform
 
@@ -388,8 +389,9 @@ func (c *Config) pmu() (map[string]map[string]float64, error) {
 }
 
 func (c *Config) perfOnce(perf string, s Spec) (map[string]float64, error) {
-	// created here, by the invoking user (0600): under --pmu-sudo root's perf
-	// truncates and writes this very file, which stays the user's
+	if c.PMUSudo {
+		return c.perfSudo(s)
+	}
 	f, err := os.CreateTemp("", "startbench-perf-*")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPMU, err)
@@ -398,21 +400,11 @@ func (c *Config) perfOnce(perf string, s Spec) (map[string]float64, error) {
 	f.Close()
 	defer os.Remove(name)
 	argv := append([]string{perf, "stat", "-x,", "-e", strings.Join(PerfEvents, ","), "-o", name, "--"}, s.Argv...)
-	if c.PMUSudo {
-		t, err := c.sudoTools(os.Getuid())
-		if err != nil {
-			return nil, err
-		}
-		argv = c.sudoArgv(t, perf, name, s.Argv)
-	}
 	cmd, done, err := c.command(Spec{Label: s.Label, Argv: argv})
 	if err != nil {
 		return nil, err
 	}
 	defer done()
-	if c.PMUSudo {
-		cmd.Env = []string{"PATH=" + childPath} // sudo resets it anyway; the caller's is not passed on
-	}
 	var tail tailBuf
 	cmd.Stderr = &tail
 	// perf's exit status is the command's; only its counters matter here.
@@ -422,14 +414,6 @@ func (c *Config) perfOnce(perf string, s Spec) (map[string]float64, error) {
 			return fmt.Errorf("%w; perf said: %s", err, s)
 		}
 		return err
-	}
-	if c.PMUSudo && runErr != nil && strings.Contains(tail.String(), "sudo:") {
-		return nil, fmt.Errorf("%w: sudo -n refused: %s", ErrPMU, tail.String())
-	}
-	if c.PMUSudo {
-		if err := readable(name); err != nil {
-			return nil, said(fmt.Errorf("%w: perf's output file is not readable by uid %d (root recreated it?): %v", ErrPMU, os.Getuid(), err))
-		}
 	}
 	r, err := os.Open(name)
 	if err != nil {

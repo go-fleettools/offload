@@ -169,6 +169,18 @@ var allowedPathFuncs = map[string]string{
 	"internal/startbench os/exec.LookPath":         "finds perf on the user's own PATH; nothing is opened by the program",
 	"internal/startbench debug/buildinfo.ReadFile": "reads the module build info of the binary the user named",
 	"internal/client debug/pe.NewFile":             "parses an open file",
+	// offload-perfstat: the root wrapper sudoers lets through (--pmu-sudo). It
+	// opens no path: every program it runs is an absolute path fixed in the
+	// source (perf, setpriv, env) or itself, and the only user-chosen words are
+	// the arguments of the measured program, after the last "--".
+	"internal/perfstat os.Pipe":           "the pipe that carries perf's --log-fd counters back; no path",
+	"internal/perfstat os/exec.Command":   "runs perf at its fixed absolute path (Paths.Perf), with the fixed event list; the measured program is only an argument after --",
+	"internal/perfstat os/exec.Cmd.Start": "starts that perf command",
+	"internal/perfstat os/exec.Cmd.Wait":  "waits for it",
+	"internal/perfstat syscall.Exec":      "replaces the wrapper's second stage by setpriv at its fixed absolute path, after every descriptor above 2 is closed",
+	"internal/perfstat syscall.Syscall":   "close_range(2) (the constant number 436) over descriptors 3 and up; no path, no buffer",
+	"internal/perfstat syscall.Close":     "the fallback of close_range: closes descriptors 3.. by number; no path",
+	"cmd/offload-perfstat os.Geteuid":     "reads the process's own effective uid so the wrapper can refuse to run unless it is root",
 }
 
 // pureFuncs are functions of the tracked packages that never touch a file: they

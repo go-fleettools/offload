@@ -4,36 +4,51 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/go-fleettools/offload/internal/perfstat"
 )
 
-const fakePerfBody = `out=; while [ "$1" != -- ]; do if [ "$1" = -o ]; then out=$2; fi; shift; done; shift
-printf '1000,,cycles:u,1,100.00,,\n2000,,cycles:k,1,100.00,,\n7,,page-faults,1,100.00,,\n900,,instructions:u,1,100.00,,\n' > "$out"
+// wrapperBody is a fake root wrapper: it records its argv, prints the marker
+// and the counters like the real one, then runs the program (stdout to null).
+const wrapperBody = `printf '%%s\n' "$@" > %s
+[ "$1" = -- ] || exit 2
+shift
+echo '` + perfstat.Marker + `'
+printf '1000,,cycles:u,1,100.00,,\n2000,,cycles:k,1,100.00,,\n7,,page-faults,1,100.00,,\n900,,instructions:u,1,100.00,,\n'
 %s
-exec "$@"
+"$@" >/dev/null
 `
 
-// sudoRig is a rig whose sudo and setpriv are fakes that record their
-// arguments: sudo -n drops its flag and resets the environment, setpriv skips
-// its options up to "--" (it cannot change the uid of a test).
-func sudoRig(t *testing.T, perfExtra string) *rig {
+// sudoRig is a rig whose sudo and wrapper are fakes. The fake sudo drops -n,
+// RECORDS the environment it was started with and does not reset it, so what
+// startbench passes on is what the wrapper sees.
+func sudoRig(t *testing.T, wrapperExtra string) *rig {
 	r := newRig(t)
 	a := r.script("a", "env > envdump\n")
 	b := r.script("b", "env > envdump\n# differs\n")
 	r.specs("a", a, "b", b, "a2", a)
 	r.cfg.PMUSudo = true
-	r.cfg.Perf = r.script("perf-fake", fmt.Sprintf(fakePerfBody, perfExtra))
+	r.cfg.Perf = "/nonexistent/perf-is-never-run-by-startbench-under-sudo"
+	r.cfg.Wrapper = r.script("wrapper-fake", fmt.Sprintf(wrapperBody, r.path("wrapper.args"), wrapperExtra))
 	r.cfg.Sudo = r.script("sudo-fake", `printf '%s\n' "$@" > `+r.path("sudo.args")+`
+env > `+r.path("sudo.env")+`
 [ "$1" = -n ] || exit 2
 shift
-exec /usr/bin/env -i PATH=/usr/bin:/bin "$@"
-`)
-	r.cfg.Setpriv = r.script("setpriv-fake", `printf '%s\n' "$@" > `+r.path("setpriv.args")+`
-while [ "$1" != -- ]; do shift; done; shift
 exec "$@"
 `)
 	return r
+}
+
+func lines(t *testing.T, path string) []string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
 }
 
 func TestPMUSudoArgvEnvAndHeader(t *testing.T) {
@@ -43,47 +58,44 @@ func TestPMUSudoArgvEnvAndHeader(t *testing.T) {
 	if code := runSafe(t, r.cfg); code != 0 {
 		t.Fatalf("exit %d: %s", code, r.err.String())
 	}
-	argsB, err := os.ReadFile(r.path("sudo.args"))
-	if err != nil {
-		t.Fatal(err)
+	// sudo's argv: -n, the wrapper, --, the program: the events, perf's path
+	// and the drop are the wrapper's, none of them is passed here
+	sargs := lines(t, r.path("sudo.args"))
+	if len(sargs) != 4 || sargs[0] != "-n" || sargs[1] != r.cfg.Wrapper || sargs[2] != "--" {
+		t.Fatalf("sudo argv %q", sargs)
 	}
-	args := strings.Split(strings.TrimSpace(string(argsB)), "\n")
-	perf := r.cfg.Perf
-	if len(args) < 9 || args[0] != "-n" || args[1] != perf || strings.Join(args[2:6], " ") != "stat -x, -e "+strings.Join(PerfEvents, ",") || args[6] != "-o" || args[8] != "--" {
-		t.Fatalf("sudo argv %q", args)
-	}
-	tail := args[9:]
-	wantTail := []string{r.cfg.Setpriv, fmt.Sprintf("--reuid=%d", os.Getuid()), fmt.Sprintf("--regid=%d", os.Getgid()), "--init-groups", "--",
-		"env-placeholder", "-i", "GOMAXPROCS=1", "PATH=" + childPath, "HOME=/home/x"}
-	if len(tail) != len(wantTail)+1 {
-		t.Fatalf("tail %q", tail)
-	}
-	for i, w := range wantTail {
-		if i == 5 { // the env program: an absolute path ending in env
-			if !strings.HasPrefix(tail[i], "/") || !strings.HasSuffix(tail[i], "/env") {
-				t.Errorf("env program %q", tail[i])
+	for _, a := range sargs {
+		for _, bad := range []string{"perf", "setpriv", "-e", "-o", "--reuid", "cycles"} {
+			if strings.Contains(a, bad) && a != r.cfg.Wrapper && !strings.HasPrefix(a, r.dir) {
+				t.Errorf("sudo argv holds %q: %q", bad, sargs)
 			}
-			continue
-		}
-		if tail[i] != w {
-			t.Errorf("tail[%d] = %q, want %q", i, tail[i], w)
 		}
 	}
-	if !strings.HasPrefix(tail[len(tail)-1], "/") {
-		t.Errorf("program %q is not absolute", tail[len(tail)-1])
+	if !strings.HasPrefix(sargs[3], "/") {
+		t.Errorf("program %q is not absolute", sargs[3])
 	}
-	if strings.Contains(string(argsB), "hunter2") || strings.Contains(string(argsB), "SECRET_TOKEN") {
-		t.Errorf("the caller's environment is on the command line:\n%s", argsB)
+	wargs := lines(t, r.path("wrapper.args"))
+	if wargs[0] != "--" || len(wargs) != 2 || wargs[1] != sargs[3] {
+		t.Errorf("wrapper argv %q", wargs)
 	}
-	dump, err := os.ReadFile(r.path("envdump"))
-	if err != nil {
-		t.Fatal(err)
+	// the environment sudo itself was started with: PATH and nothing else of
+	// the caller's (the fake sudo does not reset it, a real one would)
+	var got []string
+	for _, l := range lines(t, r.path("sudo.env")) {
+		k, _, _ := strings.Cut(l, "=")
+		if k != "PWD" && k != "SHLVL" && k != "_" && k != "OLDPWD" {
+			got = append(got, l)
+		}
 	}
-	if !strings.Contains(string(dump), "GOMAXPROCS=1") || strings.Contains(string(dump), "SECRET_TOKEN") || strings.Contains(string(dump), "hunter2") {
-		t.Errorf("child environment:\n%s", dump)
+	if !slices.Equal(got, []string{"PATH=" + childPath}) {
+		t.Errorf("environment passed to sudo: %q", got)
+	}
+	all, _ := os.ReadFile(r.path("sudo.env"))
+	if strings.Contains(string(all), "hunter2") || strings.Contains(string(all), "SECRET_TOKEN") {
+		t.Errorf("the caller's environment reached sudo:\n%s", all)
 	}
 	out := r.out.String()
-	for _, w := range []string{"PMU: counters read by `sudo -n perf stat`", fmt.Sprintf("uid=%d gid=%d", os.Getuid(), os.Getgid()), "only the differences between labels are meaningful", "| a | 1000 | 2000 | 7 | 900 |"} {
+	for _, w := range []string{"PMU: counters read by the root wrapper offload-perfstat under `sudo -n`", fmt.Sprintf("uid=%d gid=%d", os.Getuid(), os.Getgid()), "only the differences between labels are meaningful", "| a | 1000 | 2000 | 7 | 900 |"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("report lacks %q:\n%s", w, out)
 		}
@@ -93,6 +105,10 @@ func TestPMUSudoArgvEnvAndHeader(t *testing.T) {
 func TestNoSudoNoHeader(t *testing.T) {
 	r := sudoRig(t, "")
 	r.cfg.PMUSudo = false
+	r.cfg.Perf = r.script("perf-fake", `while [ "$1" != -- ]; do if [ "$1" = -o ]; then out=$2; fi; shift; done; shift
+printf '1000,,cycles:u,1,100.00,,\n2000,,cycles:k,1,100.00,,\n7,,page-faults,1,100.00,,\n900,,instructions:u,1,100.00,,\n' > "$out"
+exec "$@"
+`)
 	if code := runSafe(t, r.cfg); code != 0 {
 		t.Fatal(code)
 	}
@@ -112,58 +128,74 @@ func TestPMUSudoRefused(t *testing.T) {
 		t.Fatalf("exit %d", code)
 	}
 	out := r.out.String()
-	if !strings.Contains(out, "PMU unavailable (sudo -n refused: sudo: a password is required)") || strings.Contains(out, "| label | cycles:u") {
+	if !strings.Contains(out, "PMU unavailable") || !strings.Contains(out, "did not run") || !strings.Contains(out, "sudo: a password is required") || strings.Contains(out, "| label | cycles:u") {
 		t.Errorf("report:\n%s", out)
 	}
 }
 
-func TestPMUSudoOutputRecreatedByRoot(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("root reads everything")
-	}
-	// perf recreates the file 0000, as root would leave it 0600 root-owned
-	r := sudoRig(t, `rm -f "$out"; : > "$out"; chmod 000 "$out"`)
+// The measured program's own stderr, "sudo:" included, is neither a refusal
+// nor a pass: only the wrapper's marker on stdout says the wrapper ran.
+func TestPMUSudoProgramStderrIsNotARefusal(t *testing.T) {
+	r := sudoRig(t, "echo 'sudo: spoofed' >&2")
 	if code := runSafe(t, r.cfg); code != 0 {
 		t.Fatalf("exit %d", code)
 	}
-	if out := r.out.String(); !strings.Contains(out, "PMU unavailable (perf's output file is not readable by uid") {
+	if out := r.out.String(); strings.Contains(out, "did not run") || !strings.Contains(out, "| a | 1000 |") {
+		t.Errorf("a program's stderr was taken for a refusal:\n%s", out)
+	}
+}
+
+func TestPMUSudoNoMarkerIsRefused(t *testing.T) {
+	r := sudoRig(t, "")
+	// a "wrapper" (any program sudo lets through) that prints counters but no marker
+	r.cfg.Wrapper = r.script("not-the-wrapper", `printf '1000,,cycles:u,1,100.00,,\n2000,,cycles:k,1,100.00,,\n7,,page-faults,1,100.00,,\n900,,instructions:u,1,100.00,,\n'`+"\n")
+	if code := runSafe(t, r.cfg); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if out := r.out.String(); !strings.Contains(out, "did not run") || strings.Contains(out, "| a | 1000 |") {
 		t.Errorf("report:\n%s", out)
 	}
 }
 
-func TestPMUSudoNeedsEachProgram(t *testing.T) {
+func TestPMUSudoPerfFailureAfterMarker(t *testing.T) {
 	r := sudoRig(t, "")
-	t.Setenv("PATH", r.dir) // nothing named sudo, setpriv or env in there
-	for _, c := range []struct {
-		drop func(*Config)
-		want string
-	}{
-		{func(c *Config) { c.Sudo = "" }, "needs sudo"},
-		{func(c *Config) { c.Setpriv = "" }, "needs setpriv"},
-		{func(c *Config) { c.EnvProg = "" }, "needs env"},
-	} {
-		cfg := r.cfg
-		cfg.EnvProg = r.script("env-fake", "exec /usr/bin/env \"$@\"\n")
-		c.drop(&cfg)
-		if _, err := pmuSafe(t, &cfg); !errors.Is(err, ErrPMU) || !strings.Contains(err.Error(), c.want) {
-			t.Errorf("%s: %v", c.want, err)
-		}
+	r.cfg.Wrapper = r.script("wrapper-noperf", "echo '"+perfstat.Marker+"'\necho 'perf: no PMU' >&2\nexit 2\n")
+	if code := runSafe(t, r.cfg); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if out := r.out.String(); !strings.Contains(out, "PMU unavailable") || !strings.Contains(out, "perf: no PMU") || strings.Contains(out, "did not run") {
+		t.Errorf("report:\n%s", out)
 	}
 }
 
-func TestPMUSudoRefusesRoot(t *testing.T) {
+func TestPMUSudoNeedsSudo(t *testing.T) {
 	r := sudoRig(t, "")
-	if _, err := (&r.cfg).sudoTools(0); !errors.Is(err, ErrPMU) || !strings.Contains(err.Error(), "as root") {
-		t.Errorf("sudoTools(0): %v", err)
+	t.Setenv("PATH", r.dir) // nothing named sudo in there
+	cfg := r.cfg
+	cfg.Sudo = ""
+	if _, err := pmuSafe(t, &cfg); !errors.Is(err, ErrPMU) || !strings.Contains(err.Error(), "needs sudo") {
+		t.Errorf("no sudo: %v", err)
 	}
-	if _, err := (&r.cfg).sudoTools(1000); err != nil {
-		t.Errorf("sudoTools(1000): %v", err)
+}
+
+func TestPMUSudoWrapperMustBeAbsolute(t *testing.T) {
+	r := sudoRig(t, "")
+	r.cfg.Wrapper = "bin/offload-perfstat"
+	if _, err := pmuSafe(t, &r.cfg); !errors.Is(err, ErrPMU) || !strings.Contains(err.Error(), "absolute") {
+		t.Errorf("relative wrapper: %v", err)
 	}
-	if err := refuseRoot(0); !errors.Is(err, ErrPMU) || !strings.Contains(err.Error(), "as root") {
-		t.Errorf("root: %v", err)
+	if _, err := os.Stat(r.path("sudo.args")); err == nil {
+		t.Error("sudo ran with a relative wrapper")
 	}
-	if err := refuseRoot(1000); err != nil {
-		t.Errorf("uid 1000: %v", err)
+}
+
+func TestWrapperDefault(t *testing.T) {
+	c := Config{}
+	if w, err := c.wrapperPath(); err != nil || w != perfstat.DefaultPath || !strings.HasPrefix(w, "/") {
+		t.Errorf("default wrapper %q %v", w, err)
+	}
+	if got := sudoArgv("/s", "/w", []string{"/p", "x"}); !slices.Equal(got, []string{"/s", "-n", "/w", "--", "/p", "x"}) {
+		t.Errorf("sudoArgv %q", got)
 	}
 }
 
@@ -176,32 +208,20 @@ func TestToolAbsError(t *testing.T) {
 	}
 }
 
-func TestReadable(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("root reads everything")
+func TestCapBufBounds(t *testing.T) {
+	c := &capBuf{max: 5}
+	for _, s := range []string{"abc", "defgh", "ij"} {
+		if n, err := c.Write([]byte(s)); n != len(s) || err != nil {
+			t.Fatalf("Write(%q) = %d, %v", s, n, err)
+		}
 	}
-	r := newRig(t)
-	ok := r.write("ok", "x")
-	locked := r.write("locked", "x")
-	if err := os.Chmod(locked, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := readable(ok); err != nil {
-		t.Errorf("readable file: %v", err)
-	}
-	if err := readable(locked); !errors.Is(err, os.ErrPermission) {
-		t.Errorf("0000 file: %v", err)
-	}
-	if err := readable(r.path("absent")); err != nil {
-		t.Errorf("absent file is the caller's to report: %v", err)
+	if c.b.String() != "abcde" {
+		t.Errorf("kept %q", c.b.String())
 	}
 }
 
-func TestSudoChildEnv(t *testing.T) {
-	if got := strings.Join(SudoChildEnv("relative"), " "); got != "GOMAXPROCS=1 PATH="+childPath {
-		t.Errorf("relative HOME kept: %s", got)
-	}
-	if got := SudoChildEnv("/h\nX=1"); len(got) != 2 {
-		t.Errorf("newline in HOME kept: %q", got)
+func TestPerfEventsAreTheWrappers(t *testing.T) {
+	if !slices.Equal(PerfEvents, perfstat.Events) {
+		t.Errorf("%q != %q", PerfEvents, perfstat.Events)
 	}
 }

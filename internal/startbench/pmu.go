@@ -8,10 +8,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/go-fleettools/offload/internal/perfstat"
 )
 
 // PerfEvents are the counters read per label (perf-stat(1) -e).
-var PerfEvents = []string{"cycles:u", "cycles:k", "page-faults", "instructions:u"}
+// They are the root wrapper's fixed allow-list, defined once in perfstat.
+var PerfEvents = perfstat.Events
 
 // ErrPMU means the counters cannot be read: perf is absent, the host has no
 // PMU (a virtual machine often has none) or the kernel refuses.

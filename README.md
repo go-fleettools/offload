@@ -106,20 +106,42 @@ report says "PMU unavailable" and keeps the wall table. Exit 79: the load at
 the end exceeded `--max-load`, the table is marked INVALID.
 
 On a host whose `kernel.perf_event_paranoid` forbids an unprivileged `perf stat`
-(3 on Debian 13; the setting is left alone), `--pmu-sudo` runs perf through
-`sudo -n`: `sudo -n /abs/perf stat -x, -e … -o FILE -- /abs/setpriv --reuid=U
---regid=G --init-groups -- /abs/env -i GOMAXPROCS=1 PATH=… [HOME=…] PROGRAM`.
-Only perf is privileged; the measured program is dropped to the invoking user
-(setpriv(1)), with exactly that environment (sudo resets it, so it is rebuilt
-here; the caller's environment, which can hold tokens, is never put on a command
-line). The host needs a sudoers rule for perf's absolute path only, for example
-`debian ALL=(root) NOPASSWD: /usr/bin/perf`; note that a rule for perf lets that
-user write any file as root through perf's `-o`, so it is as narrow as perf, not
-narrower. Without the rule, or when sudo would ask for a password, the report says
-"PMU unavailable (sudo -n refused: …)"; stdin is the null device, nothing waits. The
-report prints a `PMU:` line with the child's uid and gid. The setpriv/env wrapper
-is counted in every label alike, so absolute counts include it and only the
-differences between labels are meaningful. Refused when run as root.
+(3 on Debian 13; the setting is left alone), `--pmu-sudo` reads the counters
+through one small root-owned wrapper, `offload-perfstat`
+(`cmd/offload-perfstat`), run as `sudo -n /usr/local/libexec/offload-perfstat --
+PROGRAM [ARGS…]` (`--pmu-wrapper` names another absolute path). The wrapper is the
+ONLY program sudoers lets through. It runs `/usr/bin/perf stat` with a fixed event
+list (cycles:u, cycles:k, page-faults, instructions:u), no `-o` (perf writes the
+counters to a pipe, `--log-fd`, and the wrapper prints them on its standard
+output), and no perf option chosen by the caller. The measured program is dropped
+to `SUDO_UID`/`SUDO_GID` (refused when missing, not a number, or 0) by a second
+stage of the wrapper that first closes every descriptor above 2 and then runs
+`setpriv --reuid --regid --init-groups --inh-caps=-all --bounding-set=-all
+--no-new-privs`, then `env -i GOMAXPROCS=1 PATH=… PROGRAM`; the caller's
+environment is never passed on. A program name containing `=` is refused (`env`
+would take it for an assignment even after `--`).
+
+Install it by hand, as root (offload installs only the user's agent, never a
+root file):
+
+```sh
+go build -o offload-perfstat ./cmd/offload-perfstat
+sudo install -o root -g root -m 0755 offload-perfstat /usr/local/libexec/offload-perfstat
+```
+
+and give the user exactly one sudoers line (`visudo -f /etc/sudoers.d/offload-perfstat`):
+
+```text
+<user> ALL=(root) NOPASSWD: /usr/local/libexec/offload-perfstat
+```
+
+Do not give a rule for `perf` itself: `sudo perf stat … -- id -u` runs any command
+as root. Without the rule, or when sudo would ask for a password, or when the
+wrapper is not installed, the report says "PMU unavailable (… did not run …)";
+stdin is the null device, nothing waits. The report prints a `PMU:` line with the
+child's uid and gid. The wrapper chain is counted in every label alike, so
+absolute counts include it and only the differences between labels are
+meaningful.
 
 ## How it chooses cores
 

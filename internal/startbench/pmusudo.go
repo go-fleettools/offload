@@ -1,29 +1,20 @@
 package startbench
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/go-fleettools/offload/internal/perfstat"
 )
 
-// childPath is the PATH of a measured command run through --pmu-sudo: sudo
-// resets the environment, so the child's is rebuilt here and never copied from
-// the caller's (which can hold tokens).
-const childPath = "/usr/local/bin:/usr/bin:/bin"
-
-// SudoChildEnv is the whole environment of a measured command under
-// --pmu-sudo (env -i, then these): GOMAXPROCS=1 as without sudo, a fixed PATH,
-// and HOME only when it is an absolute path. Nothing else of the caller's.
-func SudoChildEnv(home string) []string {
-	env := []string{"GOMAXPROCS=1", "PATH=" + childPath}
-	if filepath.IsAbs(home) && !strings.ContainsAny(home, "\n\x00") {
-		env = append(env, "HOME="+home)
-	}
-	return env
-}
+// childPath is the PATH of the command that runs sudo: sudo resets the
+// environment anyway, so nothing of the caller's is passed on.
+const childPath = "/usr/bin:/bin"
 
 // absPath is a seam for tests: the path absolutiser.
 var absPath = filepath.Abs
@@ -44,62 +35,84 @@ func tool(override, name string) (string, error) {
 	return abs, nil
 }
 
-// pmuTools are the absolute paths --pmu-sudo runs: sudo, setpriv and env.
-type pmuTools struct{ sudo, setpriv, env string }
-
-// refuseRoot refuses uid 0: setpriv would hand the measured program to root.
-func refuseRoot(uid int) error {
-	if uid == 0 {
-		return fmt.Errorf("%w: --pmu-sudo as root would leave the measured program root; run as the unprivileged user", ErrPMU)
+// wrapperPath is the root wrapper: always absolute (sudoers matches the
+// absolute path), the default when none is given.
+func (c *Config) wrapperPath() (string, error) {
+	w := c.Wrapper
+	if w == "" {
+		w = perfstat.DefaultPath
 	}
-	return nil
+	if !filepath.IsAbs(w) {
+		return "", fmt.Errorf("%w: --pmu-wrapper %q must be an absolute path (sudoers matches the absolute path)", ErrPMU, w)
+	}
+	return w, nil
 }
 
-func (c *Config) sudoTools(uid int) (pmuTools, error) {
-	var t pmuTools
-	err := refuseRoot(uid)
-	if err != nil {
-		return t, err
-	}
-	if t.sudo, err = tool(c.Sudo, "sudo"); err != nil {
-		return t, err
-	}
-	if t.setpriv, err = tool(c.Setpriv, "setpriv"); err != nil {
-		return t, err
-	}
-	t.env, err = tool(c.EnvProg, "env")
-	return t, err
-}
-
-// sudoArgv is the whole command of one perf round under --pmu-sudo:
+// sudoArgv is the whole command of one round under --pmu-sudo:
 //
-//	sudo -n PERF stat -x, -e EVENTS -o OUT -- SETPRIV --reuid=U --regid=G
-//	    --init-groups -- ENV -i GOMAXPROCS=1 PATH=... PROG ARGS
+//	sudo -n WRAPPER -- PROG ARGS
 //
-// perf (and so sudo's one narrow rule) is the only privileged program; the
-// measured program is dropped to the invoking user by setpriv(1).
-func (c *Config) sudoArgv(t pmuTools, perf, out string, argv []string) []string {
-	if abs, err := filepath.Abs(perf); err == nil {
-		perf = abs // sudoers matches the absolute path
-	}
-	a := []string{t.sudo, "-n", perf, "stat", "-x,", "-e", strings.Join(PerfEvents, ","), "-o", out, "--",
-		t.setpriv, fmt.Sprintf("--reuid=%d", os.Getuid()), fmt.Sprintf("--regid=%d", os.Getgid()), "--init-groups", "--",
-		t.env, "-i"}
-	a = append(a, SudoChildEnv(os.Getenv("HOME"))...)
-	return append(a, argv...)
+// The wrapper, the only program sudoers lets through, owns the events, perf's
+// path and the drop to the invoking user; nothing but the program is chosen here.
+func sudoArgv(sudo, wrapper string, argv []string) []string {
+	return append([]string{sudo, "-n", wrapper, "--"}, argv...)
 }
 
-// readable is the permission error of opening path, if any: root's perf may
-// recreate its output file root-owned 0600, which the user then cannot read.
-func readable(path string) error {
-	f, err := os.Open(path)
+// capBuf keeps at most max bytes and drops the rest.
+type capBuf struct {
+	b   bytes.Buffer
+	max int
+}
+
+func (c *capBuf) Write(p []byte) (int, error) {
+	if room := c.max - c.b.Len(); room > 0 {
+		c.b.Write(p[:min(len(p), room)])
+	}
+	return len(p), nil
+}
+
+// perfSudo is perfOnce under --pmu-sudo: the counters come back on the
+// wrapper's standard output, after its marker line. The marker, not a match on
+// stderr, tells a sudo refusal (the wrapper never ran) from a run: the measured
+// program's own standard error cannot fake either.
+func (c *Config) perfSudo(s Spec) (map[string]float64, error) {
+	sudo, err := tool(c.Sudo, "sudo")
 	if err != nil {
-		if errors.Is(err, os.ErrPermission) {
-			return err
+		return nil, err
+	}
+	wrapper, err := c.wrapperPath()
+	if err != nil {
+		return nil, err
+	}
+	cmd, done, err := c.command(Spec{Label: s.Label, Argv: sudoArgv(sudo, wrapper, s.Argv)})
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	cmd.Env = []string{"PATH=" + childPath} // the caller's environment is not passed on
+	out := &capBuf{max: 1 << 20}
+	var tail tailBuf
+	cmd.Stdout = out
+	cmd.Stderr = &tail
+	runErr := cmd.Run()
+	said := func(err error) error {
+		if t := tail.String(); t != "" {
+			return fmt.Errorf("%w; perf said: %s", err, t)
 		}
-		return nil // any other failure is the caller's to report as before
+		return err
 	}
-	return f.Close()
+	body, ok := strings.CutPrefix(out.b.String(), perfstat.Marker+"\n")
+	if !ok {
+		return nil, said(fmt.Errorf("%w: sudo -n %s did not run (refused, or not installed as the root wrapper): %v", ErrPMU, wrapper, runErr))
+	}
+	got, err := ParsePerf(strings.NewReader(body))
+	if err != nil {
+		if runErr != nil && errors.Is(err, ErrPMU) {
+			return nil, said(fmt.Errorf("%w: perf stat failed: %v", ErrPMU, runErr))
+		}
+		return nil, said(err)
+	}
+	return got, nil
 }
 
 // PMUVia describes, for the report, how the counters were read.
@@ -107,7 +120,7 @@ func (c *Config) pmuVia() string {
 	if !c.PMUSudo {
 		return ""
 	}
-	return fmt.Sprintf("counters read by `sudo -n perf stat`; the measured program ran as uid=%d gid=%d under setpriv + env -i (environment: GOMAXPROCS, PATH, HOME only). "+
-		"The wrapper chain is counted in every label alike: absolute counts include it, only the differences between labels are meaningful.",
+	return fmt.Sprintf("counters read by the root wrapper offload-perfstat under `sudo -n`; the measured program ran as uid=%d gid=%d, no-new-privs, "+
+		"environment GOMAXPROCS and PATH only. The wrapper chain is counted in every label alike: absolute counts include it, only the differences between labels are meaningful.",
 		os.Getuid(), os.Getgid())
 }
