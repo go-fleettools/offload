@@ -38,6 +38,23 @@ func TestCombine(t *testing.T) {
 	}
 }
 
+// An empty list is a value, never a panic: the test recovers, so a Combine
+// that indexes an empty slice fails by an assertion, not by a crash.
+func TestCombineEmptyDoesNotPanic(t *testing.T) {
+	for _, in := range [][]string{nil, {}} {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("Combine(%#v) panicked: %v", in, r)
+				}
+			}()
+			if got := Combine(in); got != "not measurable" {
+				t.Errorf("Combine(%#v) = %q", in, got)
+			}
+		}()
+	}
+}
+
 func TestSigned(t *testing.T) {
 	for _, c := range []struct {
 		v    float64
