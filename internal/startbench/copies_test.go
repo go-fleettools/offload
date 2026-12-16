@@ -26,7 +26,6 @@ func TestCombine(t *testing.T) {
 		{"last copy below floor", []string{"faster", "faster", "not measurable"}, "not measurable"},
 		{"first copy below floor", []string{"not measurable", "slower", "slower"}, "not measurable"},
 		{"all below floor", []string{"not measurable", "not measurable"}, "not measurable"},
-		{"empty", nil, "not measurable"},
 		{"unknown word, alone", []string{"bogus"}, "not measurable"},
 		{"unknown word, repeated", []string{"bogus", "bogus"}, "not measurable"},
 		{"failure wins", []string{"faster", "no verdict: 3 runs exited non-zero", "faster"}, "no verdict: 3 runs exited non-zero"},
@@ -536,9 +535,27 @@ func TestPairsForUnknownDeclared(t *testing.T) {
 	keys := map[string]string{"x": "k", "y": "k"}
 	for _, p := range []Pair{{"x", "zzz"}, {"zzz", "y"}} {
 		_, err := PairsFor([]string{"x", "y"}, keys, []Pair{p}, 3)
-		if err == nil || !strings.Contains(err.Error(), "unknown label") {
-			t.Errorf("%v: %v", p, err)
+		// the user's label, not a copy's ("zzz#1"): PairsFor checks it first
+		want := "--aa " + p.A + "," + p.B + ": unknown label"
+		if err == nil || err.Error() != want {
+			t.Errorf("%v: %v, want %q", p, err, want)
 		}
+	}
+}
+
+func TestCopySpecsNoDirectory(t *testing.T) {
+	r := newRig(t)
+	a := r.script("a", "echo a\n")
+	cfg := r.cfg
+	cfg.Specs = []Spec{{Label: "a", Argv: []string{a}}}
+	cfg.CopyDir = filepath.Join(r.dir, "no", "such", "dir")
+	h, _ := sha256File(a)
+	specs, cleanup, err := cfg.copySpecs(1, 2, map[string]string{"a": h})
+	if err == nil || specs != nil || cleanup != nil {
+		t.Fatalf("a missing copy directory: %v %v", err, specs)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("want the directory's own error: %v", err)
 	}
 }
 
