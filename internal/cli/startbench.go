@@ -51,7 +51,8 @@ Warm-up rounds are dropped; every other round runs the labels in a fresh
 shuffled order (the seed is printed; --seed replays it). Per label: median,
 p10 and p90 in microseconds, then the difference from --baseline.
 
---copies N (default 3, min 1): a file has a bias of its own (its place in the
+--copies N (default 3, min 1, max 64, and at most 256 copy files over all
+variants): a file has a bias of its own (its place in the
 page cache and in memory), which one file per variant cannot see. Every program
 is made into N byte-identical copies under distinct names on the host (fresh in
 every run), measured as separate labels name#1..name#N; copy k of a variant is
@@ -148,7 +149,7 @@ func addStartbench(root *cobra.Command, d Deps) {
 	f.StringVar(&baseline, "baseline", "", "label the differences are taken from (default the first)")
 	f.IntVar(&warmup, "warmup", 5, "warm-up rounds, dropped")
 	f.IntVar(&rounds, "rounds", 200, "measured rounds")
-	f.IntVar(&copies, "copies", 3, "byte-identical copies of every program, interleaved as labels name#1..#N; a variant is faster or slower only when all copies agree (min 1)")
+	f.IntVar(&copies, "copies", 3, fmt.Sprintf("byte-identical copies of every program, interleaved as labels name#1..#N; a variant is faster or slower only when all copies agree (min 1, max %d, at most %d copy files in all)", startbench.MaxCopies, startbench.MaxCopyFiles))
 	f.IntVar(&runs, "runs", 1, "repeat the whole interleaved measurement R times, with fresh copies, and judge the runs as one verdict (min 1)")
 	f.Uint64Var(&seed, "seed", 0, "seed of the shuffled order (default: time; printed in the report)")
 	f.StringArrayVar(&aa, "aa", nil, "declare two labels an A/A pair, a,b (repeatable)")
