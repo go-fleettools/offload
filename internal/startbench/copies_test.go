@@ -3,6 +3,7 @@ package startbench
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -395,6 +396,39 @@ func TestRunCopiesAndRuns(t *testing.T) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
+	// noise-independent: whatever the words are, the summary lines repeat the
+	// per-variant table of the same report, and the combined line is Combine of
+	// them
+	sections := strings.Split(out, "# startbench run ")[1:]
+	if len(sections) != 2 {
+		t.Fatalf("%d run sections:\n%s", len(sections), out)
+	}
+	var perRun [][]string
+	for i, sec := range sections {
+		var word string
+		for _, ln := range strings.Split(sec, "\n") {
+			if strings.HasPrefix(ln, "| new | ") {
+				cells := strings.Split(strings.Trim(ln, "| "), " | ")
+				word = cells[len(cells)-1]
+			}
+		}
+		if word == "" {
+			t.Fatalf("run %d has no verdict row for new:\n%s", i+1, sec)
+		}
+		perRun = append(perRun, []string{word})
+		var line string
+		for _, ln := range strings.Split(out, "\n") {
+			if strings.HasPrefix(ln, fmt.Sprintf("- run %d (seed ", i+1)) {
+				line = ln
+			}
+		}
+		if !strings.HasSuffix(line, "): new "+word) {
+			t.Errorf("run %d line %q does not carry the table's verdict %q", i+1, line, word)
+		}
+	}
+	if want := CombinedLine("old", []string{"new"}, perRun); !strings.Contains(out, "\n"+want+"\n") {
+		t.Errorf("combined line is not %q:\n%s", want, out)
+	}
 	// the counters are read once, after the last run
 	if n := strings.Count(out, "PMU unavailable"); n != 1 {
 		t.Errorf("%d PMU tables or notices, want 1", n)
@@ -550,6 +584,9 @@ func TestCopySpecsNoDirectory(t *testing.T) {
 	cfg.Specs = []Spec{{Label: "a", Argv: []string{a}}}
 	cfg.CopyDir = filepath.Join(r.dir, "no", "such", "dir")
 	h, _ := sha256File(a)
+	// a copySpecs that ignored the failure would write its copies relative to
+	// the working directory, which is the package's: never let it
+	t.Chdir(t.TempDir())
 	specs, cleanup, err := cfg.copySpecs(1, 2, map[string]string{"a": h})
 	if err == nil || specs != nil || cleanup != nil {
 		t.Fatalf("a missing copy directory: %v %v", err, specs)
