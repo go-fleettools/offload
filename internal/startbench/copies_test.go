@@ -27,6 +27,8 @@ func TestCombine(t *testing.T) {
 		{"first copy below floor", []string{"not measurable", "slower", "slower"}, "not measurable"},
 		{"all below floor", []string{"not measurable", "not measurable"}, "not measurable"},
 		{"empty", nil, "not measurable"},
+		{"unknown word, alone", []string{"bogus"}, "not measurable"},
+		{"unknown word, repeated", []string{"bogus", "bogus"}, "not measurable"},
 		{"failure wins", []string{"faster", "no verdict: 3 runs exited non-zero", "faster"}, "no verdict: 3 runs exited non-zero"},
 		{"failure first", []string{"no verdict: the baseline failed", "slower"}, "no verdict: the baseline failed"},
 	} {
@@ -412,17 +414,115 @@ func TestRunNoControlWithOneCopy(t *testing.T) {
 // written: after run 1's end-of-run load was read (and passed), before run 2's
 // start gate reads it.
 type loadOnWrite struct {
-	w    *bytes.Buffer
-	path string
-	done bool
+	w       *bytes.Buffer
+	path    string
+	content string // default: a load far above the gate
+	done    bool
 }
 
 func (l *loadOnWrite) Write(p []byte) (int, error) {
 	if !l.done {
 		l.done = true
-		os.WriteFile(l.path, []byte("99.00 0 0 1/1 1\n"), 0o644)
+		c := l.content
+		if c == "" {
+			c = "99.00 0 0 1/1 1\n"
+		}
+		os.WriteFile(l.path, []byte(c), 0o644)
 	}
 	return l.w.Write(p)
+}
+
+func TestRunLaterRunLoadUnreadable(t *testing.T) {
+	r := newRig(t)
+	a := r.script("a", "exit 0\n")
+	r.specs("x", a, "y", a)
+	r.cfg.Runs = 2
+	r.cfg.Out = &loadOnWrite{w: &r.out, path: r.path("loadavg"), content: "garbage\n"}
+	if code := runSafe(t, r.cfg); code != ExitOverloaded {
+		t.Fatalf("exit %d, want %d: %s", code, ExitOverloaded, r.err.String())
+	}
+	if !strings.Contains(r.err.String(), "cannot be read:") || strings.Contains(r.err.String(), "at the end") {
+		t.Errorf("want the start gate's refusal: %q", r.err.String())
+	}
+	if strings.Contains(r.out.String(), "run 2/2") {
+		t.Error("run 2 was measured with an unreadable load")
+	}
+}
+
+func TestCopyFileFailures(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	if err := os.WriteFile(src, []byte("payload"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const emptySHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+	missing := filepath.Join(dir, "dst-missing")
+	if err := copyFile(filepath.Join(dir, "nope"), missing, emptySHA); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing source: %v, want not-exist", err)
+	}
+	if _, err := os.Stat(missing); err == nil {
+		t.Error("a copy was created from a missing source")
+	}
+
+	taken := filepath.Join(dir, "taken")
+	if err := os.WriteFile(taken, []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFile(src, taken, emptySHA); !errors.Is(err, os.ErrExist) {
+		t.Errorf("existing destination: %v, want exist", err)
+	}
+	if b, _ := os.ReadFile(taken); string(b) != "mine" {
+		t.Errorf("an existing file was overwritten: %q", b)
+	}
+
+	if runtime.GOOS != "windows" {
+		// a directory opens but cannot be read: the copy fails mid-way, and the
+		// hash of nothing matches the one asked for, so only the read error can
+		// refuse it
+		d := filepath.Join(dir, "adir")
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		err := copyFile(d, filepath.Join(dir, "dst-dir"), emptySHA)
+		if err == nil || strings.Contains(err.Error(), "sha256") {
+			t.Errorf("unreadable source: %v, want the read error", err)
+		}
+	}
+
+	// wrong hash: refused
+	if err := copyFile(src, filepath.Join(dir, "dst-sha"), emptySHA); err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Errorf("sha mismatch: %v", err)
+	}
+}
+
+func TestCopySpecsFailureCleansUp(t *testing.T) {
+	r := newRig(t)
+	a := r.script("a", "echo a\n")
+	cfg := r.cfg
+	cfg.Specs = []Spec{{Label: "a", Argv: []string{a}}, {Label: "b", Argv: []string{a}}}
+	// the second copy's hash is wrong: the first was already made
+	h, _ := sha256File(a)
+	_, _, err := cfg.copySpecs(1, 2, map[string]string{"a": h, "b": "bad"})
+	if err == nil {
+		t.Fatal("a copy with another hash was accepted")
+	}
+	ents, _ := os.ReadDir(filepath.Dir(a))
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), "copies-") {
+			t.Errorf("%s was left behind", e.Name())
+		}
+	}
+}
+
+func TestPairsForUnknownDeclared(t *testing.T) {
+	keys := map[string]string{"x": "k", "y": "k"}
+	for _, p := range []Pair{{"x", "zzz"}, {"zzz", "y"}} {
+		_, err := PairsFor([]string{"x", "y"}, keys, []Pair{p}, 3)
+		if err == nil || !strings.Contains(err.Error(), "unknown label") {
+			t.Errorf("%v: %v", p, err)
+		}
+	}
 }
 
 func TestRunLaterRunOverloaded(t *testing.T) {

@@ -283,24 +283,18 @@ func PairsFor(variants []string, keys map[string]string, declared []Pair, copies
 // so, otherwise "not measurable". A "no verdict" among them wins, because a
 // failed measurement must not be averaged away.
 func Combine(verdicts []string) string {
-	if len(verdicts) == 0 {
-		return "not measurable"
-	}
 	for _, v := range verdicts {
 		if strings.HasPrefix(v, "no verdict") {
 			return v
 		}
 	}
-	first := verdicts[0]
-	if first != "faster" && first != "slower" {
-		return "not measurable"
+	// one distinct verdict left, and it is a direction (none at all, or two
+	// kinds, is not a measurement)
+	c := slices.Compact(slices.Clone(verdicts))
+	if len(c) == 1 && (c[0] == "faster" || c[0] == "slower") {
+		return c[0]
 	}
-	for _, v := range verdicts[1:] {
-		if v != first {
-			return "not measurable"
-		}
-	}
-	return first
+	return "not measurable"
 }
 
 // Signed formats a signed number with prec decimals, never "-0" or "-0.0": a
