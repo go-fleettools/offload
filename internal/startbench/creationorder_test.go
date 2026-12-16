@@ -155,3 +155,19 @@ func TestRunRefusesTooManyCopies(t *testing.T) {
 		t.Fatalf("exit %d, %q", code, r.err.String())
 	}
 }
+
+// TestRunRefusesTooManyCopyFiles reaches the variants x copies bound through
+// Run: every variant's copies stay under MaxCopies, only the product is over
+// MaxCopyFiles, so a Run that checked the per-variant bound alone would start.
+func TestRunRefusesTooManyCopyFiles(t *testing.T) {
+	r := newRig(t)
+	a := r.script("a", "exit 0\n")
+	r.specs("v1", a, "v2", a, "v3", a, "v4", a, "v5", a)
+	r.cfg.Copies = MaxCopyFiles/5 + 1
+	if r.cfg.Copies > MaxCopies {
+		t.Fatalf("test needs copies %d <= MaxCopies %d", r.cfg.Copies, MaxCopies)
+	}
+	if code := runSafe(t, r.cfg); code != ExitUsage || !strings.Contains(r.err.String(), "copy files") {
+		t.Fatalf("exit %d, %q", code, r.err.String())
+	}
+}
