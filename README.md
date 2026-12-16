@@ -65,7 +65,11 @@ byte-identical copies under distinct names on the host (the host makes them
 from the shipped file, checks each sha256, and removes them afterwards), each
 interleaved as its own label `label#1..#N`. A file's place in the page cache
 biases its start-up, which one file per variant cannot see; the copies of one
-variant are A/A twins, so that bias lands in the floor. Copy k of a variant is
+variant are A/A twins, so that bias lands in the floor. The host creates the
+copies in an order shuffled from the run's seed over every (variant, copy) pair
+(a fixed order, baseline first, measured a bias with creation rank), and each
+report lists it as `copy creation order (rank=label, ...)`, so a reader can
+check the medians against rank. Copy k of a variant is
 compared with copy k of the baseline: the report has a row per copy and a
 "Verdict per variant" table (a copy's own row says "this copy only: faster",
 "slower" or "below floor", never the bare word: only the per-variant table is

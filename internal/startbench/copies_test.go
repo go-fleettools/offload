@@ -635,9 +635,19 @@ func TestCopySpecsCreationOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	want := []string{"v0c1-a", "v1c1-b", "v0c2-a", "v1c2-b", "v0c3-a", "v1c3-b"}
+	var want []string
+	for _, p := range CreationOrder(r.cfg.Seed, 2, 3) {
+		want = append(want, fmt.Sprintf("v%dc%d-%s", p[0], p[1], []string{"a", "b"}[p[0]]))
+	}
 	if !slices.Equal(order, want) {
-		t.Errorf("created %v, want copy 1 of every variant, then copy 2, ...: %v", order, want)
+		t.Errorf("created %v, want the seeded order %v", order, want)
+	}
+	var lbls []string
+	for _, p := range CreationOrder(r.cfg.Seed, 2, 3) {
+		lbls = append(lbls, CopyLabel([]string{"x", "y"}[p[0]], p[1]))
+	}
+	if !slices.Equal(r.cfg.creationOrder, lbls) {
+		t.Errorf("recorded order %v, want %v", r.cfg.creationOrder, lbls)
 	}
 	var labels []string
 	for _, s := range got {

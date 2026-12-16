@@ -41,7 +41,8 @@ type Config struct {
 
 	UsageOf func(*os.ProcessState) (Usage, bool) // nil = the wait4 rusage of the platform
 
-	usage map[string][]Usage // wait4 rusage of every timed round, per label; filled by measure
+	creationOrder []string           // labels of the copies in the order copySpecs created them
+	usage         map[string][]Usage // wait4 rusage of every timed round, per label; filled by measure
 }
 
 func (c *Config) defaults() {
@@ -196,14 +197,14 @@ func Run(cfg Config) int {
 				return fail(ExitOverloaded, "load %.2f is above the gate %.2f before run %d", load0, cfg.MaxLoad, run)
 			}
 		}
-		specs, cleanup, err := cfg.copySpecs(run, copies, hashes)
+		specs, cleanup, err := rc.copySpecs(run, copies, hashes)
 		if err != nil {
 			return fail(1, "%v", err)
 		}
 		rc.Specs = specs
 		rl := ExpandLabels(labels, copies)
 		rep := &Report{Seed: rc.Seed, Warmup: cfg.Warmup, Rounds: cfg.Rounds, Baseline: baseline,
-			Gate: cfg.MaxLoad, Load0: load0, Pairs: pairs, Labels: rl, Variants: labels, Copies: copies,
+			Gate: cfg.MaxLoad, Load0: load0, Pairs: pairs, Labels: rl, Variants: labels, Copies: copies, CreationOrder: rc.creationOrder,
 			RunNo: run, Runs: runs, Host: host, CPUModel: cpuModel, Kernel: kernel, Go: runtime.Version(),
 			Pin: pin, Built: built}
 
