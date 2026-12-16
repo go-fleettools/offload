@@ -109,6 +109,25 @@ func runSB(t *testing.T, dir string, tr client.Transport, args ...string) (strin
 	return so.String(), se.String(), err
 }
 
+func TestStartbenchPassesPMUSudoToTheHost(t *testing.T) {
+	noELF(t)
+	d := t.TempDir()
+	a := sbScript(t, d, "a", "echo a\n")
+	for _, on := range []bool{false, true} {
+		tr := &scripted{}
+		args := []string{"--copies", "1", "x=" + a, "y=" + a}
+		if on {
+			args = append([]string{"--pmu-sudo"}, args...)
+		}
+		if _, _, err := runSB(t, d, tr, args...); err != nil {
+			t.Fatal(err)
+		}
+		if got := slices.Contains(tr.hello.Args, "--pmu-sudo"); got != on {
+			t.Errorf("--pmu-sudo=%v: host args %q", on, tr.hello.Args)
+		}
+	}
+}
+
 func TestStartbenchRefusesWithoutAA(t *testing.T) {
 	noELF(t)
 	d := t.TempDir()

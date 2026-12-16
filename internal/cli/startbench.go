@@ -73,7 +73,14 @@ from the pair's pooled rounds, never below the twins' observed gap; a
 difference not above it is "not measurable", never a gain. A label whose
 commands exit non-zero gets no verdict. perf stat
 (cycles:u, cycles:k, page-faults, instructions:u) follows when the host has a
-PMU, "PMU unavailable" otherwise. A table of the child's wait4 resource usage
+PMU, "PMU unavailable" otherwise. With --pmu-sudo perf runs as
+"sudo -n PERF stat -- setpriv --reuid=U --regid=G --init-groups -- env -i
+GOMAXPROCS=1 PATH=... [HOME=...] PROGRAM": only perf is privileged, the measured
+program runs as the invoking user with that minimal environment (the caller's is
+never put on a command line), and a refusal by sudo -n is reported as "PMU
+unavailable (sudo -n refused: ...)" and never waits for a password. The wrapper
+chain is counted in every label alike: absolute counts include it, only the
+differences between labels are meaningful. A table of the child's wait4 resource usage
 (median minflt, majflt, nvcsw, nivcsw, and the difference from
 --baseline; counts, not times; no maxrss, which wait4 reports as the driver's) is always given, "n/a" where unreadable.
 
@@ -90,7 +97,7 @@ func addStartbench(root *cobra.Command, d Deps) {
 		files, aa                                    []string
 		warmup, rounds, copies, runs                 int
 		seed                                         uint64
-		verbose                                      bool
+		verbose, pmuSudo                             bool
 	)
 	c := &cobra.Command{
 		Use:           "startbench [flags] label=program [args...] ...",
@@ -124,7 +131,7 @@ func addStartbench(root *cobra.Command, d Deps) {
 				seed = uint64(time.Now().UnixNano())
 			}
 			sb := sbArgs{specs: args, files: files, stdin: stdin, aa: aa, baseline: baseline,
-				warmup: warmup, rounds: rounds, copies: copies, runs: runs, seed: seed, maxLoad: o.MaxLoad}
+				warmup: warmup, rounds: rounds, copies: copies, runs: runs, seed: seed, maxLoad: o.MaxLoad, pmuSudo: pmuSudo}
 			if copies < 1 || runs < 1 {
 				return fail(wire.CodeUsage, "--copies and --runs must be at least 1")
 			}
@@ -147,6 +154,7 @@ func addStartbench(root *cobra.Command, d Deps) {
 	f.StringArrayVar(&files, "file", nil, "fixture shipped into the commands' working directory (repeatable)")
 	f.StringVar(&stdin, "stdin", "", "file fed to every command's standard input (default /dev/null)")
 	f.StringVar(&baseline, "baseline", "", "label the differences are taken from (default the first)")
+	f.BoolVar(&pmuSudo, "pmu-sudo", false, "read the PMU counters with sudo -n perf stat (for hosts with kernel.perf_event_paranoid > 1; needs a NOPASSWD rule for perf's absolute path); the measured program runs as the invoking user")
 	f.IntVar(&warmup, "warmup", 5, "warm-up rounds, dropped")
 	f.IntVar(&rounds, "rounds", 200, "measured rounds")
 	f.IntVar(&copies, "copies", 3, fmt.Sprintf("byte-identical copies of every program, interleaved as labels name#1..#N; a variant is faster or slower only when all copies agree (min 1, max %d, at most %d copy files in all)", startbench.MaxCopies, startbench.MaxCopyFiles))
@@ -159,6 +167,7 @@ func addStartbench(root *cobra.Command, d Deps) {
 		binDir, dStdin, dBaseline, dRoot string
 		dRounds, dWarmup, dPMU           int
 		dCopies, dRuns                   int
+		dSudo                            bool
 		dSeed                            uint64
 		dLoad                            float64
 		dAA                              []string
@@ -174,7 +183,7 @@ func addStartbench(root *cobra.Command, d Deps) {
 			// then not found and the run says so.
 			abs, _ := filepath.Abs(binDir)
 			cfg := startbench.Config{
-				Baseline: dBaseline, Copies: dCopies, Runs: dRuns, Warmup: dWarmup, Rounds: dRounds, PMURounds: dPMU,
+				Baseline: dBaseline, Copies: dCopies, Runs: dRuns, Warmup: dWarmup, Rounds: dRounds, PMURounds: dPMU, PMUSudo: dSudo,
 				Seed: dSeed, MaxLoad: dLoad, Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr(),
 				Dir: filepath.Join(abs, "files"),
 				// where the host's /proc and /sys are (tests point it at a fixture)
@@ -220,6 +229,7 @@ func addStartbench(root *cobra.Command, d Deps) {
 	rf.IntVar(&dCopies, "copies", 1, "copies of every program")
 	rf.IntVar(&dRuns, "runs", 1, "repeated measurements")
 	rf.IntVar(&dPMU, "pmu-rounds", 20, "perf stat rounds per label")
+	rf.BoolVar(&dSudo, "pmu-sudo", false, "run perf stat through sudo -n")
 	rf.Uint64Var(&dSeed, "seed", 0, "seed")
 	rf.Float64Var(&dLoad, "max-load", 28, "load gate")
 	rf.StringArrayVar(&dAA, "aa", nil, "declared A/A pair")
@@ -231,6 +241,7 @@ type sbArgs struct {
 	stdin, baseline, dir string
 	warmup, rounds       int
 	copies, runs         int
+	pmuSudo              bool
 	seed                 uint64
 	maxLoad              float64
 }
@@ -322,6 +333,9 @@ func runStartbench(cmd *cobra.Command, d Deps, o *Options, a sbArgs) error {
 	args := []string{"--rounds", strconv.Itoa(a.rounds), "--warmup", strconv.Itoa(a.warmup),
 		"--copies", strconv.Itoa(max(a.copies, 1)), "--runs", strconv.Itoa(max(a.runs, 1)),
 		"--seed", strconv.FormatUint(a.seed, 10), "--max-load", strconv.FormatFloat(a.maxLoad, 'g', -1, 64)}
+	if a.pmuSudo {
+		args = append(args, "--pmu-sudo")
+	}
 	if a.baseline != "" {
 		args = append(args, "--baseline", a.baseline)
 	}

@@ -105,6 +105,22 @@ page-faults, instructions:u) are added when the host has a PMU; otherwise the
 report says "PMU unavailable" and keeps the wall table. Exit 79: the load at
 the end exceeded `--max-load`, the table is marked INVALID.
 
+On a host whose `kernel.perf_event_paranoid` forbids an unprivileged `perf stat`
+(3 on Debian 13; the setting is left alone), `--pmu-sudo` runs perf through
+`sudo -n`: `sudo -n /abs/perf stat -x, -e … -o FILE -- /abs/setpriv --reuid=U
+--regid=G --init-groups -- /abs/env -i GOMAXPROCS=1 PATH=… [HOME=…] PROGRAM`.
+Only perf is privileged; the measured program is dropped to the invoking user
+(setpriv(1)), with exactly that environment (sudo resets it, so it is rebuilt
+here; the caller's environment, which can hold tokens, is never put on a command
+line). The host needs a sudoers rule for perf's absolute path only, for example
+`debian ALL=(root) NOPASSWD: /usr/bin/perf`; note that a rule for perf lets that
+user write any file as root through perf's `-o`, so it is as narrow as perf, not
+narrower. Without the rule, or when sudo would ask for a password, the report says
+"PMU unavailable (sudo -n refused: …)"; stdin is the null device, nothing waits. The
+report prints a `PMU:` line with the child's uid and gid. The setpriv/env wrapper
+is counted in every label alike, so absolute counts include it and only the
+differences between labels are meaningful. Refused when run as root.
+
 ## How it chooses cores
 
 The agent reads `/proc/stat` twice and `/proc/loadavg`, groups logical CPUs by
