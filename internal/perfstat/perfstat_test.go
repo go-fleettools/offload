@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -203,6 +204,9 @@ func TestDropRefusals(t *testing.T) {
 }
 
 func TestRunForwardsCountersAndPassesOnlyTheIDs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX only: a /bin/sh script as perf, and fd 3 through ExtraFiles")
+	}
 	dir := t.TempDir()
 	seen := filepath.Join(dir, "seen")
 	perf := script(t, dir, "perf", `env > `+seen+`.env

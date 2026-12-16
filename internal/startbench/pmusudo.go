@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -42,7 +43,7 @@ func (c *Config) wrapperPath() (string, error) {
 	if w == "" {
 		w = perfstat.DefaultPath
 	}
-	if !filepath.IsAbs(w) {
+	if !path.IsAbs(w) { // a POSIX path on the remote host, whatever the local OS
 		return "", fmt.Errorf("%w: --pmu-wrapper %q must be an absolute path (sudoers matches the absolute path)", ErrPMU, w)
 	}
 	return w, nil
