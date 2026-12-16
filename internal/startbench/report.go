@@ -28,7 +28,10 @@ type Report struct {
 	Copies   int      // copies shipped per variant (<= 1: the labels are the variants)
 	RunNo    int      // 1-based number of this run when Runs > 1
 	Runs     int
-	NoPMU    bool // an earlier run of several: the counters are read once, in the last
+	// CreationOrder lists the copies' labels in the order the host created
+	// them (rank 1 first); empty without copies.
+	CreationOrder []string
+	NoPMU         bool // an earlier run of several: the counters are read once, in the last
 
 	floor    time.Duration
 	floorSet bool
@@ -159,6 +162,13 @@ func (r *Report) Render() string {
 	fmt.Fprintf(&b, "- pin: %s\n", r.Pin)
 	fmt.Fprintf(&b, "- load: %.2f at start, %.2f at end (gate %.2f)\n", r.Load0, r.Load1, r.Gate)
 	fmt.Fprintf(&b, "- rounds: %d (+%d warm-up), order shuffled every round, seed %d\n", r.Rounds, r.Warmup, r.Seed)
+	if len(r.CreationOrder) > 0 {
+		var cs []string
+		for i, l := range r.CreationOrder {
+			cs = append(cs, fmt.Sprintf("%d=%s", i+1, l))
+		}
+		fmt.Fprintf(&b, "- copy creation order (rank=label, shuffled from the seed): %s\n", strings.Join(cs, ", "))
+	}
 	fmt.Fprintf(&b, "- A/A floor: %s\n", FloorMethod)
 	var ps []string
 	for _, p := range r.Pairs {
