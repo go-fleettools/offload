@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -165,6 +166,27 @@ func TestPMUSudoPerfFailureAfterMarker(t *testing.T) {
 	}
 	if out := r.out.String(); !strings.Contains(out, "PMU unavailable") || !strings.Contains(out, "perf: no PMU") || strings.Contains(out, "did not run") {
 		t.Errorf("report:\n%s", out)
+	}
+}
+
+func TestPMUSudoPerfFailureIsNamed(t *testing.T) {
+	r := sudoRig(t, "")
+	r.cfg.Wrapper = r.script("wrapper-noperf2", "echo '"+perfstat.Marker+"'\nexit 2\n")
+	if _, err := pmuSafe(t, &r.cfg); !errors.Is(err, ErrPMU) || !strings.Contains(err.Error(), "perf stat failed") {
+		t.Errorf("exit 2 after the marker: %v", err)
+	}
+	// the wrapper succeeded but printed nothing parsable: not a perf failure
+	r.cfg.Wrapper = r.script("wrapper-garbage", "echo '"+perfstat.Marker+"'\necho garbage\n")
+	if _, err := pmuSafe(t, &r.cfg); err == nil || strings.Contains(err.Error(), "perf stat failed") {
+		t.Errorf("exit 0 with garbage: %v", err)
+	}
+}
+
+func TestPMUSudoStdinUnreadable(t *testing.T) {
+	r := sudoRig(t, "")
+	r.cfg.Stdin = filepath.Join(r.dir, "no-such-stdin")
+	if _, err := pmuSafe(t, &r.cfg); err == nil || !strings.Contains(err.Error(), "no-such-stdin") {
+		t.Errorf("unreadable stdin: %v", err)
 	}
 }
 
