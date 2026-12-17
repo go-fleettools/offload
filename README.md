@@ -178,7 +178,9 @@ The default floor is 5 GiB: a live run directory may grow to 4 GiB before it
 is stopped, and the build cache grows beside it. The hosts measured in #9 (20
 GiB root disk, 12 GiB of Go build cache) were void at 0 to 1.1 GiB free and
 healthy at 11 to 12 GiB. `--min-free-gb X` changes it, `--min-free-gb 0` turns
-the check off. A filesystem the agent cannot read never refuses a run.
+the check off. A filesystem the agent cannot read never refuses a run (it says so on stderr).
+Known limit: the check runs when a request arrives, before the run queue, so
+runs started together all pass it against the same free space.
 
 ## Exit status
 

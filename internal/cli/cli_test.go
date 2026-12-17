@@ -70,6 +70,9 @@ func TestMinFreeFlag(t *testing.T) {
 		{[]string{"--min-free-gb", "8"}, 8, 8 << 30},
 		{[]string{"--min-free-gb=0.5"}, 0.5, 1 << 29},
 		{[]string{"--min-free-gb", "0"}, 0, -1}, // 0 on the wire would mean "the default"
+		// A tiny floor must not truncate to 0, the wire's "default 5 GiB".
+		{[]string{"--min-free-gb", "0.0000000001"}, 0.0000000001, 1},
+		{[]string{"--min-free-gb", "5e-324"}, 5e-324, 1},
 	} {
 		o, _, err := ParseOptions(c.args, noenv)
 		if err != nil || o.MinFreeGB != c.gb || minFreeBytes(o.MinFreeGB) != c.wire {

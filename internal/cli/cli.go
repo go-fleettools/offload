@@ -368,7 +368,9 @@ func minFreeBytes(gb float64) int64 {
 	if gb == 0 {
 		return -1
 	}
-	return int64(gb * (1 << 30))
+	// Round up: a tiny positive floor must not truncate to 0, which the wire
+	// reads as "the agent's default" (the strictest floor of all).
+	return int64(math.Ceil(gb * (1 << 30)))
 }
 
 func runOp(cmd *cobra.Command, d Deps, op string, args []string) error {

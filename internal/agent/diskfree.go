@@ -61,7 +61,13 @@ func checkFree(cfg Config, h *wire.Hello) *refusal {
 		free = freeBytes
 	}
 	got, err := free(cfg.Base)
-	if err != nil || got >= uint64(floor) {
+	if err != nil {
+		if cfg.Warn != nil {
+			cfg.Warn(fmt.Sprintf("offload: free-disk check skipped: cannot read the free space of %s: %v\n", cfg.Base, err))
+		}
+		return nil
+	}
+	if got >= uint64(floor) {
 		return nil
 	}
 	host := "unknown host"

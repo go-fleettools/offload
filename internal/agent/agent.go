@@ -61,6 +61,7 @@ type Config struct {
 
 	Free     func(path string) (uint64, error) // free bytes under path; nil = statfs (tests)
 	Hostname func() (string, error)            // host name for the disk refusal; nil = os.Hostname
+	Warn     func(string)                      // a one-line note when the free-disk check cannot run; nil = dropped
 }
 
 func (c *Config) defaults() {
@@ -294,6 +295,9 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 	maybeGC(cfg.Base, func(trim func() error) error { return whileIdle(&cfg, trim) })
 	// Before the upload, the run directory and the build: a full disk makes the
 	// run void, and the caller can still pick another host.
+	if cfg.Warn == nil {
+		cfg.Warn = func(s string) { _ = o.frame(wire.TStderr, []byte(s)) }
+	}
 	if re := checkFree(cfg, &h); re != nil {
 		return o.refuse(re.code, "%s", re.msg)
 	}
