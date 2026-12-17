@@ -8,11 +8,35 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
 // maxProbe is how many descriptors the helper looks at.
 const maxProbe = 64
+
+// isOpen asks the kernel with dup(2), which opens (and here at once closes) a
+// descriptor of its own. os.NewFile is not used: for a non-blocking descriptor
+// it creates the runtime's poller, whose epoll descriptor then showed up as
+// fd 3 on CI and made a correct stage 2 look wrong.
+func isOpen(fd int) bool {
+	n, err := syscall.Dup(fd)
+	if err != nil {
+		return false
+	}
+	_ = syscall.Close(n)
+	return true
+}
+
+// runtimeOwned reports a descriptor the Go runtime of the listing helper opened
+// for itself: epoll and eventfd (anon_inode:...), and the cgroup cpu.max file
+// that Go 1.25+ keeps open to size GOMAXPROCS (seen as fd 3 on CI). They are
+// not ones stage 2 left open; the leak this test hunts is a file inherited from
+// the parent (here /dev/null), which matches neither.
+func runtimeOwned(fd int) bool {
+	target, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+	return err == nil && (strings.HasPrefix(target, "anon_inode:") || strings.HasPrefix(target, "/sys/fs/cgroup/"))
+}
 
 // TestHelperDrop is not a test: the parent re-executes the test binary into it
 // to run stage 2 for real (Drop execs and never returns).
@@ -23,8 +47,8 @@ func TestHelperDrop(t *testing.T) {
 	}
 	// the control: the descriptor the parent passed must be open here, or the
 	// parent's assertion would hold for the wrong reason.
-	if _, err := os.NewFile(3, "fd3").Stat(); err != nil {
-		fmt.Fprintln(os.Stderr, "control: fd 3 is not open before Drop:", err)
+	if !isOpen(3) || !isOpen(4) {
+		fmt.Fprintln(os.Stderr, "control: fd 3 or 4 is not open before Drop")
 		os.Exit(4)
 	}
 	ids := env(map[string]string{"SUDO_UID": "1000", "SUDO_GID": "1000"})
@@ -40,7 +64,7 @@ func TestHelperListFds(t *testing.T) {
 	}
 	var open []string
 	for fd := 0; fd < maxProbe; fd++ {
-		if _, err := os.NewFile(uintptr(fd), "probe").Stat(); err == nil {
+		if isOpen(fd) && !runtimeOwned(fd) {
 			open = append(open, fmt.Sprint(fd))
 		}
 	}
