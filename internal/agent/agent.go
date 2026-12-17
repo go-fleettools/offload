@@ -295,8 +295,11 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 	maybeGC(cfg.Base, func(trim func() error) error { return whileIdle(&cfg, trim) })
 	// Before the upload, the run directory and the build: a full disk makes the
 	// run void, and the caller can still pick another host.
+	// The client reads only a refusal, an exit or the upload request before the
+	// upload, so a note about the check is held back and sent after it.
+	var note string
 	if cfg.Warn == nil {
-		cfg.Warn = func(s string) { _ = o.frame(wire.TStderr, []byte(s)) }
+		cfg.Warn = func(s string) { note += s }
 	}
 	if re := checkFree(cfg, &h); re != nil {
 		return o.refuse(re.code, "%s", re.msg)
@@ -309,6 +312,9 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 			return o.refuse(re.code, "%s", re.msg)
 		}
 		return err
+	}
+	if note != "" {
+		_ = o.frame(wire.TStderr, []byte(note))
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)

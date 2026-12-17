@@ -463,3 +463,27 @@ func TestFractal(t *testing.T) {
 		t.Error("no pinning reported")
 	}
 }
+
+// A free-space check that cannot read the filesystem must not refuse a run,
+// and its one-line note must reach the caller's stderr: the note is sent after
+// the upload, because the client reads only a refusal, an exit or the upload
+// request before it (a note sent first made the run fail with exit 75).
+func TestRunWarnsWhenFreeSpaceIsUnreadable(t *testing.T) {
+	tr, ver := inprocSlow(t)
+	tr.Config.Free = func(string) (uint64, error) { return 0, errors.New("statfs boom") }
+	dir := module(t, map[string]string{
+		"go.mod":    goMod,
+		"a.go":      "package m\n",
+		"a_test.go": "package m\nimport \"testing\"\nfunc TestA(t *testing.T) {}\n",
+	})
+	r, so, se := req("test", dir, ver, "-count=1", "./...")
+	res, err := Run(context.Background(), tr, r)
+	if err != nil || res.Code != 0 {
+		t.Fatalf("an unreadable filesystem must not refuse the run: %v %+v\n%s\n%s", err, res, so, se)
+	}
+	for _, want := range []string{"free-disk check skipped", "statfs boom"} {
+		if !strings.Contains(se.String(), want) {
+			t.Errorf("stderr lacks %q: %q", want, se)
+		}
+	}
+}
