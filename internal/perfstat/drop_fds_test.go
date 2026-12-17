@@ -13,7 +13,10 @@ import (
 )
 
 // maxProbe is how many descriptors the helper looks at.
-const maxProbe = 64
+const maxProbe = 256
+
+// highFd is the high-numbered descriptor the parent also holds, well above 4.
+const highFd = 200
 
 // isOpen asks the kernel with dup(2), which opens (and here at once closes) a
 // descriptor of its own. os.NewFile is not used: for a non-blocking descriptor
@@ -47,8 +50,8 @@ func TestHelperDrop(t *testing.T) {
 	}
 	// the control: the descriptor the parent passed must be open here, or the
 	// parent's assertion would hold for the wrong reason.
-	if !isOpen(3) || !isOpen(4) {
-		fmt.Fprintln(os.Stderr, "control: fd 3 or 4 is not open before Drop")
+	if !isOpen(3) || !isOpen(4) || !isOpen(highFd) {
+		fmt.Fprintln(os.Stderr, "control: fd 3, 4 or the high one is not open before Drop")
 		os.Exit(4)
 	}
 	ids := env(map[string]string{"SUDO_UID": "1000", "SUDO_GID": "1000"})
@@ -86,18 +89,20 @@ func TestDropClosesEveryDescriptorAbove2(t *testing.T) {
 	if _, err := os.Stat("/usr/bin/env"); err != nil {
 		t.Skip("no /usr/bin/env")
 	}
-	var extra []*os.File
-	for i := 0; i < 2; i++ {
+	// descriptors 3, 4 and highFd in the child (nil entries leave a gap): a
+	// closing range whose upper bound is too low would miss the last one.
+	extra := make([]*os.File, highFd-2)
+	for _, i := range []int{0, 1, highFd - 3} {
 		f, err := os.Open(os.DevNull)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		extra = append(extra, f)
+		extra[i] = f
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperDrop$")
 	cmd.Env = append(os.Environ(), "PERFSTAT_HELPER_SETPRIV="+fake)
-	cmd.ExtraFiles = extra // descriptors 3 and 4 in the child
+	cmd.ExtraFiles = extra
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("stage 2 helper: %v\n%s", err, out)
