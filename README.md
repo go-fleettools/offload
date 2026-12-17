@@ -136,6 +136,12 @@ and give the user exactly one sudoers line (`visudo -f /etc/sudoers.d/offload-pe
 <user> ALL=(root) NOPASSWD: /usr/local/libexec/offload-perfstat
 ```
 
+The host needs `/usr/bin/perf` (Debian package `linux-perf`; the wrapper does not
+install it, see #8). The wrapper isolates something only when that one line is the
+user's sole sudo right: where the user can already run any command through sudo
+(a `NOPASSWD: ALL` rule, as cloud images often give the default user), the rule is
+redundant and the wrapper separates nothing.
+
 Do not give a rule for `perf` itself: `sudo perf stat … -- id -u` runs any command
 as root. Without the rule, or when sudo would ask for a password, or when the
 wrapper is not installed, the report says "PMU unavailable (… did not run …)";
