@@ -282,6 +282,13 @@ func fileUnits(root string) []cacheUnit {
 // root, GOMODCACHE) and the cache files (cache/download, cache/vcs) of a
 // module cache.
 func modUnits(root string) []cacheUnit {
+	return append(modCacheUnits(root), modTrees(root)...)
+}
+
+// modCacheUnits lists the cache files of a module cache: cache/download files
+// and cache/vcs repositories. Its caller has checked that cache and cache/vcs
+// are real directories.
+func modCacheUnits(root string) []cacheUnit {
 	cacheDir := filepath.Join(root, "cache")
 	vcsDir := filepath.Join(cacheDir, "vcs")
 	var us []cacheUnit
@@ -303,6 +310,15 @@ func modUnits(root string) []cacheUnit {
 			us = append(us, cacheUnit{p, mod, size})
 		}
 	}
+	return us
+}
+
+// modTrees lists the module trees, <module>@<version> under the cache root
+// outside cache/. The walk never enters a symlink, so a cache/ the run turned
+// into one costs the cache files only, never the trees.
+func modTrees(root string) []cacheUnit {
+	cacheDir := filepath.Join(root, "cache")
+	var us []cacheUnit
 	_ = safeWalk(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() || p == root {
 			return nil
@@ -324,10 +340,20 @@ func modUnits(root string) []cacheUnit {
 func trimCaches(base string, now time.Time, p GCPolicy) error {
 	var errs []error
 	if p.ModMax > 0 || p.ModAge > 0 {
-		if err := realChain(base, "gomod", "cache", "vcs"); err != nil {
+		// A link the run planted at cache/ or cache/vcs refuses the cache files
+		// only: the module trees beside it are still trimmed, so one link cannot
+		// switch the cap off for every later run.
+		root := filepath.Join(base, "gomod")
+		if err := realChain(base, "gomod"); err != nil {
 			errs = append(errs, err)
 		} else {
-			errs = append(errs, trimUnits(modUnits(filepath.Join(base, "gomod")), now, p.ModAge, p.ModMax))
+			us := modTrees(root)
+			if err := realChain(base, "gomod", "cache", "vcs"); err != nil {
+				errs = append(errs, err)
+			} else {
+				us = append(modCacheUnits(root), us...)
+			}
+			errs = append(errs, trimUnits(us, now, p.ModAge, p.ModMax))
 		}
 	}
 	if p.FuzzMax > 0 || p.FuzzAge > 0 {

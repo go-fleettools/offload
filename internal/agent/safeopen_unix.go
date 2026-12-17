@@ -176,21 +176,29 @@ func openDirIn(r *os.Root, name string) (*os.File, error) {
 }
 
 // openParentRoot resolves path, which must lie under base, one component at a
-// time from base: every directory between them must be a real directory (a
-// symlink there is refused, never followed), and each step is an os.Root, so a
-// component swapped for a link after its check can still not lead out of the
-// tree. It returns the Root of path's parent and path's own name. base itself is
-// trusted (the caller guards it); when path is base, the Root is its parent's.
+// time from base's parent: base's own name is a component like the others,
+// because the tree being removed (a cache unit, a run directory) lies where the
+// run can write, and a tree swapped for a link after it was listed must be
+// refused like any directory inside it. Only base's parent is trusted. Every
+// directory between it and path must be a real directory (a symlink there is
+// refused, never followed), and each step is an os.Root, so a component swapped
+// for a link after its check can still not lead out of the tree. Each step is
+// opened as "<name>/.": os.Root then opens <name> as an intermediate component,
+// with O_DIRECTORY, so a FIFO or a device swapped in after the Lstat fails with
+// ENOTDIR instead of blocking the open (Root.OpenRoot opens its last component
+// without O_DIRECTORY or O_NONBLOCK). It returns the Root of path's parent and
+// path's own name.
 func openParentRoot(base, path string) (*os.Root, string, error) {
 	rel, err := filepath.Rel(base, path)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return nil, "", fmt.Errorf("%s is not under %s", path, base)
 	}
-	if rel == "." {
-		base, rel = filepath.Dir(base), filepath.Base(base)
+	top := filepath.Base(base)
+	if top == string(filepath.Separator) || top == "." || top == ".." {
+		return nil, "", fmt.Errorf("%s has no parent to resolve it from", base)
 	}
-	parts := strings.Split(rel, string(filepath.Separator))
-	cur, err := os.OpenRoot(base)
+	parts := strings.Split(filepath.Join(top, rel), string(filepath.Separator))
+	cur, err := os.OpenRoot(filepath.Dir(base) + dirSelf)
 	if err != nil {
 		return nil, "", err
 	}
@@ -200,7 +208,8 @@ func openParentRoot(base, path string) (*os.Root, string, error) {
 			cur.Close()
 			return nil, "", fmt.Errorf("%s: %q is not a real directory", path, c)
 		}
-		next, err := cur.OpenRoot(c)
+		afterLstat(cur, c)
+		next, err := cur.OpenRoot(c + dirSelf)
 		cur.Close()
 		if err != nil {
 			return nil, "", err
@@ -213,10 +222,19 @@ func openParentRoot(base, path string) (*os.Root, string, error) {
 // chmodInRoot and beforeChmod are variables so a test can observe that a
 // directory openDir can open never takes the Root path, and swap the name
 // between the check and the chmod.
+// afterLstat runs between openParentRoot's check of a component and its open;
+// a test swaps the component there.
 var (
 	chmodInRoot = func(r *os.Root, name string) error { return r.Chmod(name, 0o700) }
 	beforeChmod = func() {}
+	afterLstat  = func(*os.Root, string) {}
 )
+
+// dirSelf, appended to a name, makes every opener treat that name as a
+// directory to walk through: the kernel (open) and os.Root (rootOpenDir, which
+// passes O_DIRECTORY) both refuse anything else with ENOTDIR, before a FIFO's
+// open could block.
+const dirSelf = string(filepath.Separator) + "."
 
 // openRead opens a regular file to read it.
 func openRead(path string) (*os.File, error) { return safeOpen(path, os.O_RDONLY, wantFile) }

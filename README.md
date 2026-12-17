@@ -224,9 +224,11 @@ failure) is reported as 75.
   and caps `runs/` at 8 GiB by evicting the oldest finished run directories
   first. A directory a build or test left unreadable (mode 000, 100, 300) is
   made removable before it is listed, so it cannot pin the cap. The path is
-  resolved one component at a time from the tree being removed through an
-  `os.Root` (a symlink on the way is refused, and a component swapped for one
-  after its check cannot lead out of the tree); a directory that can be opened
+  resolved one component at a time from the parent of the tree being removed
+  (the tree's own name included) through an `os.Root`: a symlink on the way is
+  refused, a component swapped for one after its check cannot lead out of the
+  tree, and one swapped for a FIFO or a device is refused (`ENOTDIR`) instead
+  of blocking the agent; a directory that can be opened
   is chmod'ed on its descriptor, one that cannot by `fchmodat` with
   `AT_SYMLINK_NOFOLLOW` on its parent's `os.Root` (macOS and the BSDs; Linux
   uses `fchmodat2`, or an `O_PATH|O_NOFOLLOW` descriptor through
@@ -236,7 +238,9 @@ failure) is reported as 75.
   never chmod'ed itself and never followed out of its parent, but a link to a
   sibling inside the same parent, in the tree being deleted, can be. The cache
   trim also refuses a cache root (`gomod/cache/vcs`, `gocache/fuzz`) that has
-  a symlink on the way below the agent base, and trims nothing under it. Limit:
+  a symlink on the way below the agent base, and trims nothing under it; a link
+  at `gomod/cache` or `gomod/cache/vcs` costs the cache files only, and the
+  module trees beside it (`gomod/<module>@<version>`) are still trimmed. Limit:
   the units found under a checked root are then removed by path, so a link
   swapped in for the root between the check and the removal is not caught.
 - With `-o dir/`, a build result is written only under a plain file name: never
