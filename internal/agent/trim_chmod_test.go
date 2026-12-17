@@ -12,9 +12,9 @@ import (
 // cannot open (no read permission) takes the by-name fallback.
 func TestMakeRemovableUsesTheDescriptorWhenItCanOpen(t *testing.T) {
 	var named []string
-	old := chmodByName
-	chmodByName = func(p string) { named = append(named, p); old(p) }
-	t.Cleanup(func() { chmodByName = old })
+	old := chmodInRoot
+	chmodInRoot = func(r *os.Root, name string) error { named = append(named, name); return old(r, name) }
+	t.Cleanup(func() { chmodInRoot = old })
 	root := t.TempDir()
 	open, shut := filepath.Join(root, "open"), filepath.Join(root, "shut")
 	for _, d := range []string{open, shut} {
@@ -26,15 +26,15 @@ func TestMakeRemovableUsesTheDescriptorWhenItCanOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(open, 0o700); _ = os.Chmod(shut, 0o700) })
-	makeRemovable(open)
+	makeRemovable(root, open)
 	if len(named) != 0 {
 		t.Errorf("an openable directory was chmod'ed by name: %v", named)
 	}
 	if fi, _ := os.Stat(open); fi.Mode().Perm() != 0o700 {
 		t.Errorf("open: mode %o, want 700", fi.Mode().Perm())
 	}
-	makeRemovable(shut)
-	if len(named) != 1 || named[0] != shut {
+	makeRemovable(root, shut)
+	if len(named) != 1 || named[0] != "shut" {
 		t.Errorf("the unreadable directory did not take the by-name path: %v", named)
 	}
 	if fi, _ := os.Stat(shut); fi.Mode().Perm() != 0o700 {
@@ -109,6 +109,50 @@ func TestRemoveWritableRemovesUnreadableDirectories(t *testing.T) {
 	}
 }
 
+// The name of an unreadable directory is swapped for a symlink to a directory
+// outside the tree after the check and before the chmod: the target keeps its
+// mode, whatever the mode of the directory that was swapped out.
+func TestMakeRemovableSurvivesALinkSwappedInAfterTheCheck(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads everything: the case cannot arise")
+	}
+	for _, mode := range []os.FileMode{0o000, 0o100, 0o300} {
+		t.Run(mode.String(), func(t *testing.T) {
+			base := t.TempDir()
+			outside := filepath.Join(base, "outside")
+			tree := filepath.Join(base, "tree")
+			victim := filepath.Join(tree, "victim")
+			for _, d := range []string{outside, victim} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(outside, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(victim, mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(outside, 0o700); _ = os.Chmod(victim, 0o700) })
+			swapped := false
+			beforeChmod = func() {
+				_ = os.Chmod(victim, 0o700)
+				if os.Remove(victim) == nil && os.Symlink(outside, victim) == nil {
+					swapped = true
+				}
+			}
+			t.Cleanup(func() { beforeChmod = func() {} })
+			makeRemovable(tree, victim)
+			if !swapped {
+				t.Fatal("the test did not swap the name for a link")
+			}
+			if fi, err := os.Stat(outside); err != nil || fi.Mode().Perm() != 0o500 {
+				t.Errorf("a link swapped in after the check was chmod'ed through: %v %v", fi, err)
+			}
+		})
+	}
+}
+
 // A symlink is not chmod'ed through: makeRemovable refuses what Lstat does not
 // call a directory.
 func TestMakeRemovableDoesNotFollowALink(t *testing.T) {
@@ -122,8 +166,34 @@ func TestMakeRemovableDoesNotFollowALink(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Skip(err)
 	}
-	makeRemovable(link)
+	makeRemovable(root, link)
 	if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o500 {
 		t.Errorf("the target of a symlink was chmod'ed: %v %v", fi, err)
+	}
+}
+
+// A PARENT of the directory replaced by a symlink to a directory outside the tree
+// is not followed, for a directory that can be opened (descriptor chmod) and for
+// one that cannot (Root chmod): the target keeps its mode.
+func TestMakeRemovableNeverChmodsThroughAParentSymlink(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads everything: the case cannot arise")
+	}
+	for _, mode := range []os.FileMode{0o500, 0o000} {
+		t.Run(mode.String(), func(t *testing.T) {
+			root, outside := t.TempDir(), t.TempDir()
+			victim := filepath.Join(outside, "victim")
+			if err := os.Mkdir(victim, mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(victim, 0o700) })
+			if err := os.Symlink(outside, filepath.Join(root, "a")); err != nil {
+				t.Fatal(err)
+			}
+			makeRemovable(root, filepath.Join(root, "a", "victim"))
+			if fi, err := os.Lstat(victim); err != nil || fi.Mode().Perm() != mode {
+				t.Errorf("a directory outside the tree changed mode through a symlinked parent: %v %v", fi, err)
+			}
+		})
 	}
 }
