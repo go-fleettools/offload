@@ -148,15 +148,31 @@ func makeRemovable(base, path string) {
 	if fi, err := parent.Lstat(name); err != nil || !fi.IsDir() {
 		return
 	}
-	if f, err := parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0); err == nil {
-		if fi, err := fstat(f); err == nil && fi.IsDir() {
-			_ = f.Chmod(0o700)
-		}
+	if f, err := openDirIn(parent, name); err == nil {
+		_ = f.Chmod(0o700)
 		f.Close()
 		return
 	}
 	beforeChmod()
 	_ = chmodInRoot(parent, name)
+}
+
+// openDirIn opens the directory name inside r and judges it on the descriptor:
+// what fstat does not call a directory is closed and refused. It is openDir for a
+// name already resolved through an os.Root. The Root never leads out of r: a
+// symlink whose target lies outside is refused, but one whose target is inside r
+// is followed (os.Root resolves links that stay in the root, O_NOFOLLOW or not),
+// which is the sibling makeRemovable's comment allows for.
+func openDirIn(r *os.Root, name string) (*os.File, error) {
+	f, err := r.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	if fi, err := fstat(f); err != nil || !fi.IsDir() {
+		f.Close()
+		return nil, fmt.Errorf("%s: not a directory", name)
+	}
+	return f, nil
 }
 
 // openParentRoot resolves path, which must lie under base, one component at a
