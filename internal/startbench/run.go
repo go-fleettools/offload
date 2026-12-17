@@ -39,6 +39,13 @@ type Config struct {
 	Pin                                         func(cpu int) error // nil = sched_setaffinity
 	Perf                                        string              // perf program; "" = look it up in PATH
 
+	// PMUSudo reads the counters through `sudo -n WRAPPER -- PROG`, the root
+	// wrapper (cmd/offload-perfstat) that runs perf and drops the program back
+	// to the invoking user. Sudo overrides the sudo looked up in PATH and
+	// Wrapper the default install path (tests use fakes).
+	PMUSudo       bool
+	Sudo, Wrapper string
+
 	UsageOf func(*os.ProcessState) (Usage, bool) // nil = the wait4 rusage of the platform
 
 	creationOrder []string           // labels of the copies in the order copySpecs created them
@@ -230,6 +237,7 @@ func Run(cfg Config) int {
 		}
 		if run == runs {
 			rep.PMU, rep.PMUErr = rc.pmu()
+			rep.PMUVia = rc.pmuVia()
 		} else {
 			rep.NoPMU = true
 		}
@@ -381,6 +389,9 @@ func (c *Config) pmu() (map[string]map[string]float64, error) {
 }
 
 func (c *Config) perfOnce(perf string, s Spec) (map[string]float64, error) {
+	if c.PMUSudo {
+		return c.perfSudo(s)
+	}
 	f, err := os.CreateTemp("", "startbench-perf-*")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPMU, err)
@@ -388,8 +399,8 @@ func (c *Config) perfOnce(perf string, s Spec) (map[string]float64, error) {
 	name := f.Name()
 	f.Close()
 	defer os.Remove(name)
-	args := append([]string{"stat", "-x,", "-e", strings.Join(PerfEvents, ","), "-o", name, "--"}, s.Argv...)
-	cmd, done, err := c.command(Spec{Label: s.Label, Argv: append([]string{perf}, args...)})
+	argv := append([]string{perf, "stat", "-x,", "-e", strings.Join(PerfEvents, ","), "-o", name, "--"}, s.Argv...)
+	cmd, done, err := c.command(Spec{Label: s.Label, Argv: argv})
 	if err != nil {
 		return nil, err
 	}

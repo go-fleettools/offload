@@ -23,6 +23,7 @@ type Report struct {
 	Usage                                  map[string]Usage // median wait4 rusage per label; absent = n/a
 	PMU                                    map[string]map[string]float64
 	PMUErr                                 error
+	PMUVia                                 string // how the counters were read under --pmu-sudo; "" = directly
 
 	Variants []string // the labels given on the command line, in order
 	Copies   int      // copies shipped per variant (<= 1: the labels are the variants)
@@ -237,6 +238,9 @@ func (r *Report) Render() string {
 	if r.PMUErr != nil {
 		fmt.Fprintf(&b, "%v (%v)\n", ErrPMU, strings.TrimPrefix(r.PMUErr.Error(), ErrPMU.Error()+": "))
 		return b.String()
+	}
+	if r.PMUVia != "" {
+		fmt.Fprintf(&b, "PMU: %s\n\n", r.PMUVia)
 	}
 	b.WriteString("| label | " + strings.Join(PerfEvents, " | ") + " |\n|---|" + strings.Repeat("---:|", len(PerfEvents)) + "\n")
 	for _, l := range r.Labels {

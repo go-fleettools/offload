@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-fleettools/offload/internal/agent"
 	"github.com/go-fleettools/offload/internal/client"
+	"github.com/go-fleettools/offload/internal/perfstat"
 	"github.com/go-fleettools/offload/internal/startbench"
 	"github.com/go-fleettools/offload/internal/wire"
 )
@@ -107,6 +108,46 @@ func runSB(t *testing.T, dir string, tr client.Transport, args ...string) (strin
 	root.SetArgs(append([]string{"startbench"}, args...))
 	err := safely(func() error { return root.ExecuteContext(context.Background()) })
 	return so.String(), se.String(), err
+}
+
+func TestStartbenchPassesPMUSudoToTheHost(t *testing.T) {
+	noELF(t)
+	d := t.TempDir()
+	a := sbScript(t, d, "a", "echo a\n")
+	for _, c := range []struct {
+		on      bool
+		wrapper string // "" = not given
+		want    string // expected --pmu-wrapper value on the host, "" = none
+	}{
+		{false, "", ""},
+		{true, "", ""},
+		{true, perfstat.DefaultPath, ""},
+		{true, "/opt/w/offload-perfstat", "/opt/w/offload-perfstat"},
+		{false, "/opt/w/offload-perfstat", ""},
+	} {
+		tr := &scripted{}
+		var args []string
+		if c.on {
+			args = append(args, "--pmu-sudo")
+		}
+		if c.wrapper != "" {
+			args = append(args, "--pmu-wrapper", c.wrapper)
+		}
+		args = append(args, "--copies", "1", "x="+a, "y="+a)
+		if _, _, err := runSB(t, d, tr, args...); err != nil {
+			t.Fatal(err)
+		}
+		if got := slices.Contains(tr.hello.Args, "--pmu-sudo"); got != c.on {
+			t.Errorf("%+v: host args %q", c, tr.hello.Args)
+		}
+		i := slices.Index(tr.hello.Args, "--pmu-wrapper")
+		switch {
+		case c.want == "" && i >= 0:
+			t.Errorf("%+v: --pmu-wrapper passed: %q", c, tr.hello.Args)
+		case c.want != "" && (i < 0 || i+1 >= len(tr.hello.Args) || tr.hello.Args[i+1] != c.want):
+			t.Errorf("%+v: --pmu-wrapper missing: %q", c, tr.hello.Args)
+		}
+	}
 }
 
 func TestStartbenchRefusesWithoutAA(t *testing.T) {
