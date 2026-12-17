@@ -52,6 +52,10 @@ const (
 	CodeProtocol    = 75 // the agent misbehaved
 	CodeOutput      = 76 // output limit exceeded
 	CodeSetup       = 77 // the agent could not be installed
+	// CodeDisk is the host's free disk space being under the floor. 78 and 79
+	// are taken by offload startbench's own verdicts, so this one is 80: still
+	// below 128, which is where go's 128+signal statuses begin.
+	CodeDisk = 80
 )
 
 // Entry is one file of the tree to materialise.
@@ -74,9 +78,12 @@ type Hello struct {
 	WaitSec   int               `json:"wait_sec"`
 	MaxLoad   float64           `json:"max_load"`
 	MaxOutput int64             `json:"max_output"`
-	Avoid     []int             `json:"avoid,omitempty"` // physical core indices never to use
-	Manifest  []Entry           `json:"manifest"`
-	BuildOut  bool              `json:"build_out"` // build: return the binaries
+	// MinFree is the free space, in bytes, the agent's state filesystem must
+	// have for the run to start: 0 = the agent's default, negative = no check.
+	MinFree  int64   `json:"min_free,omitempty"`
+	Avoid    []int   `json:"avoid,omitempty"` // physical core indices never to use
+	Manifest []Entry `json:"manifest"`
+	BuildOut bool    `json:"build_out"` // build: return the binaries
 }
 
 // Ready is the agent's greeting.

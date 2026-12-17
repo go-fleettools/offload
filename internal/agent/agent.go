@@ -58,6 +58,9 @@ type Config struct {
 
 	RunDirMax  int64         // byte cap on one run directory; 0 = DefaultRunDirMax
 	GrowthPoll time.Duration // how often a live run directory's size is checked; 0 = 5s
+
+	Free     func(path string) (uint64, error) // free bytes under path; nil = statfs (tests)
+	Hostname func() (string, error)            // host name for the disk refusal; nil = os.Hostname
 }
 
 func (c *Config) defaults() {
@@ -233,6 +236,9 @@ func validateHello(h *wire.Hello) error {
 	if h.MaxOutput < 1<<10 || h.MaxOutput > 4<<30 {
 		return fmt.Errorf("max output %d out of range", h.MaxOutput)
 	}
+	if h.MinFree > maxMinFree {
+		return fmt.Errorf("min free %d out of range", h.MinFree)
+	}
 	if h.Op == "exec" {
 		// With no argument the binary is empty, which is under no directory.
 		var bin string
@@ -286,6 +292,11 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 		return o.refuse(wire.CodeProtocol, "state directory: %v", err)
 	}
 	maybeGC(cfg.Base, func(trim func() error) error { return whileIdle(&cfg, trim) })
+	// Before the upload, the run directory and the build: a full disk makes the
+	// run void, and the caller can still pick another host.
+	if re := checkFree(cfg, &h); re != nil {
+		return o.refuse(re.code, "%s", re.msg)
+	}
 
 	st := store{cfg.Base}
 	if err := receive(in, o, st, h.Manifest); err != nil {

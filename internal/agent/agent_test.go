@@ -190,6 +190,9 @@ func fakeConfig(t *testing.T) Config {
 		Poll:      5 * time.Millisecond,
 		Reserve:   1,
 		IdleBelow: 0.25,
+		// Plenty of room, whatever disk the tests run on; diskfree_test.go
+		// lowers it.
+		Free: func(string) (uint64, error) { return 1 << 40, nil },
 	}
 }
 

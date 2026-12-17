@@ -50,10 +50,30 @@ func TestParseOptions(t *testing.T) {
 		{"--env", "NOEQ"}, {"--env", "GOPROXY=x"}, {"--env", "PATH=/x"}, {"--pass", "UNSET_VAR"}, {"--env", "GH_TOKEN=x"},
 		{"--env", "GONOSUMDB=*"}, {"--max-load", "x"},
 		{"--max-load", "NaN"}, {"--max-load", "Inf"}, {"--max-load", "-Inf"}, {"--max-load", "0"}, {"--max-load", "-3"},
+		{"--min-free-gb", "x"}, {"--min-free-gb", "NaN"}, {"--min-free-gb", "-1"}, {"--min-free-gb", "Inf"}, {"--min-free-gb", "2000000"},
 	}
 	for _, a := range bad {
 		if _, _, err := ParseOptions(a, noenv); err == nil {
 			t.Errorf("%q accepted", a)
+		}
+	}
+}
+
+func TestMinFreeFlag(t *testing.T) {
+	defer crashAsFailure(t)
+	for _, c := range []struct {
+		args []string
+		gb   float64
+		wire int64
+	}{
+		{nil, 5, 5 << 30},
+		{[]string{"--min-free-gb", "8"}, 8, 8 << 30},
+		{[]string{"--min-free-gb=0.5"}, 0.5, 1 << 29},
+		{[]string{"--min-free-gb", "0"}, 0, -1}, // 0 on the wire would mean "the default"
+	} {
+		o, _, err := ParseOptions(c.args, noenv)
+		if err != nil || o.MinFreeGB != c.gb || minFreeBytes(o.MinFreeGB) != c.wire {
+			t.Errorf("%q: %+v %v, wire %d want %d", c.args, o, err, minFreeBytes(o.MinFreeGB), c.wire)
 		}
 	}
 }

@@ -47,6 +47,7 @@ type Request struct {
 	MaxLoad   float64
 	MaxOutput int64
 	Avoid     []int
+	MinFree   int64   // bytes the host must have free; 0 = the agent's default, <0 = no check
 	Binary    *Extra  // exec: the test binary
 	Extras    []Extra // more files shipped under .offload-bin/, no argument added
 	NoTree    bool    // ship no module tree (and need no module)
@@ -99,7 +100,7 @@ func Run(ctx context.Context, tr Transport, req Request) (*Result, error) {
 	h := wire.Hello{
 		Version: wire.Version, Op: req.Op, Args: req.Args, Env: req.Env, Cwd: cwd, Go: req.Go,
 		Cores: req.Cores, WaitSec: req.WaitSec, MaxLoad: req.MaxLoad, MaxOutput: req.MaxOutput,
-		Avoid: req.Avoid, BuildOut: req.BuildOut != "",
+		Avoid: req.Avoid, MinFree: req.MinFree, BuildOut: req.BuildOut != "",
 	}
 	if req.Binary != nil {
 		hash, size, err := tree.HashFile(req.Binary.Abs)
