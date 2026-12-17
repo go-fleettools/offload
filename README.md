@@ -126,6 +126,7 @@ root file):
 
 ```sh
 go build -o offload-perfstat ./cmd/offload-perfstat
+sudo install -d -o root -g root -m 0755 /usr/local/libexec
 sudo install -o root -g root -m 0755 offload-perfstat /usr/local/libexec/offload-perfstat
 ```
 
