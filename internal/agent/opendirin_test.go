@@ -4,6 +4,7 @@ package agent
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -39,6 +40,11 @@ func TestOpenDirInJudgesOnTheDescriptor(t *testing.T) {
 			f.Close()
 			t.Errorf("%s was opened as a directory", name)
 		}
+	}
+	// A name that cannot be opened returns the open's own error, not a verdict
+	// fstat reached on a descriptor that does not exist.
+	if _, err := openDirIn(r, "missing"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing: got %v, want an error wrapping fs.ErrNotExist", err)
 	}
 
 	old := fstat
