@@ -12,8 +12,14 @@ func statfsFree(path string) (uint64, error) {
 	if err := syscall.Statfs(path, &st); err != nil {
 		return 0, err
 	}
-	if st.Bsize < 0 {
+	return availFromStat(uint64(st.Bavail), int64(st.Bsize))
+}
+
+// availFromStat refuses a negative block size (a corrupt answer) instead of
+// letting it wrap to a huge unsigned one.
+func availFromStat(bavail uint64, bsize int64) (uint64, error) {
+	if bsize < 0 {
 		return 0, syscall.EINVAL
 	}
-	return availBytes(uint64(st.Bavail), uint64(st.Bsize)), nil
+	return availBytes(bavail, uint64(bsize)), nil
 }
