@@ -105,12 +105,15 @@ func tracked(path string) bool {
 var allowedPathFuncs = map[string]string{
 	// metadata: nothing is opened, so a swapped file changes the answer and never
 	// what is read, written or blocked on
-	"internal/agent os.Lstat":  "metadata of the path itself; links are not followed",
-	"internal/agent os.Stat":   "metadata only; nothing is opened, a FIFO is not blocked on",
-	"internal/tree os.Lstat":   "metadata of the path itself; links are not followed",
-	"internal/tree os.Stat":    "metadata only; nothing is opened",
-	"internal/client os.Stat":  "metadata only; nothing is opened",
-	"internal/client os.Lstat": "metadata of the path itself; links are not followed",
+	"internal/agent os.Lstat": "metadata of the path itself; links are not followed",
+	"internal/agent os.Stat":  "metadata only; nothing is opened, a FIFO is not blocked on",
+	// statfs follows symlinks on purpose: ~/.cache may point at another disk, and
+	// that disk is the one to judge. It reads counters, never file content.
+	"internal/agent syscall.Statfs": "free-space counters of the state directory's filesystem; nothing is opened or read",
+	"internal/tree os.Lstat":        "metadata of the path itself; links are not followed",
+	"internal/tree os.Stat":         "metadata only; nothing is opened",
+	"internal/client os.Stat":       "metadata only; nothing is opened",
+	"internal/client os.Lstat":      "metadata of the path itself; links are not followed",
 	// names acted on, never followed
 	"internal/agent os.Remove":     "unlink acts on the name, never follows a link",
 	"internal/agent os.Rename":     "renames the name, never follows a link",

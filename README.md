@@ -37,7 +37,8 @@ Use `-p 4` or fewer with `-exec`: every test binary queues for its own cores.
 Offload flags: `--host` (default `$OFFLOAD_HOST` or `fractal`), `--cores N`
 (default 4; 1 for bench and exec), `--wait` (queue time for idle cores, default
 2m), `--max-load X` (default 28), `--max-output-mb N` (default 64), `--avoid 9,13`,
-`--go VERSION`, `--env NAME=VALUE`, `--pass NAME`, `--agent-binary PATH`, `-v`.
+`--min-free-gb X` (default 5; 0 switches the check off), `--go VERSION`,
+`--env NAME=VALUE`, `--pass NAME`, `--agent-binary PATH`, `-v`.
 
 ## Start-up benchmark
 
@@ -159,12 +160,35 @@ non-blocking file lock per core so concurrent offload runs never share one,
 and starts `go` under `taskset` on exactly those CPUs. When the host is over
 `--max-load` or has no idle core it queues for `--wait`, then refuses.
 
+### Free disk floor
+
+A run on a host whose disk is full fails inside `go build` with `no space left
+on device`, and the result is void (go-fleettools/offload#9). Before it takes a
+byte of the upload, the agent therefore reads the free space of the filesystem
+that holds `~/.cache/offload` (`statfs`, following symlinks, so a `~/.cache`
+that points at another disk is judged by that disk; the space counted is the
+one an unprivileged user can allocate, `f_bavail`) and refuses with exit 80
+when it is under the floor:
+
+```text
+offload: host ccdps-4 has 2800000 bytes free (0.0 GiB) under /home/ci/.cache/offload, below the floor of 5368709120 bytes (5.0 GiB); no run was started, pick another host or free space (--min-free-gb sets the floor)
+```
+
+The default floor is 5 GiB: a live run directory may grow to 4 GiB before it
+is stopped, and the build cache grows beside it. The hosts measured in #9 (20
+GiB root disk, 12 GiB of Go build cache) were void at 0 to 1.1 GiB free and
+healthy at 11 to 12 GiB. `--min-free-gb X` changes it, `--min-free-gb 0` turns
+the check off. A filesystem the agent cannot read never refuses a run (it says so on stderr).
+Known limit: the check runs when a request arrives, before the run queue, so
+runs started together all pass it against the same free space.
+
 ## Exit status
 
 `go`'s own status, or: 64 usage, 71 host unreachable, 72 host over its load
 threshold or without idle cores, 73 all slots taken, 74 request refused, 75
 protocol error, 76 output or run-directory limit, 77 agent install failed;
-`startbench` adds 78 no A/A control and 79 end load over the gate.
+80 host free disk under `--min-free-gb`; `startbench` adds 78 no A/A control
+and 79 end load over the gate.
 A `go` status outside 1..255 (the remote agent chooses it, and 0 would hide a
 failure) is reported as 75.
 

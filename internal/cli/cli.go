@@ -56,6 +56,7 @@ type Options struct {
 	Wait        time.Duration
 	MaxLoad     float64
 	MaxOutputMB int64
+	MinFreeGB   float64 // the host's free disk floor; 0 switches the check off
 	Avoid       []int
 	Go          string
 	Env         map[string]string
@@ -88,6 +89,7 @@ const flagHelp = `Flags of offload itself go BEFORE the go arguments:
   --wait DURATION       how long to queue for idle cores (default 2m)
   --max-load X          refuse when the host's 1-minute load is above X (default 28)
   --max-output-mb N     stop the run after N MiB of output (default 64)
+  --min-free-gb X       refuse when the host has less than X GiB free for its cache (default 5; 0 = no check)
   --avoid LIST          physical cores never to use, e.g. 9,13
   --go VERSION          toolchain on the host (default ` + DefaultGo + `)
   --env NAME=VALUE      forward a variable (repeatable; secret-looking names are refused)
@@ -96,7 +98,7 @@ const flagHelp = `Flags of offload itself go BEFORE the go arguments:
   -v, --verbose         report the cores, queueing and run time
 Exit status: go's own, or 64 usage, 71 host unreachable, 72 host over its load
 threshold or without idle cores, 73 all slots taken, 74 request refused, 75
-protocol error, 76 output limit, 77 agent install failed. Never a local fallback.`
+protocol error, 76 output limit, 77 agent install failed, 80 host disk below --min-free-gb. Never a local fallback.`
 
 // NewRoot builds the command tree.
 func NewRoot(d Deps) *cobra.Command {
@@ -186,13 +188,14 @@ func NewRoot(d Deps) *cobra.Command {
 func ParseOptions(args []string, getenv func(string) string) (*Options, []string, error) {
 	o := &Options{
 		Host: DefaultHost, Cores: 0, Wait: 2 * time.Minute, MaxLoad: 28, MaxOutputMB: 64,
-		Go: DefaultGo, Env: map[string]string{},
+		MinFreeGB: float64(agent.DefaultMinFree) / (1 << 30),
+		Go:        DefaultGo, Env: map[string]string{},
 	}
 	if h := getenv("OFFLOAD_HOST"); h != "" {
 		o.Host = h
 	}
 	valued := map[string]bool{"host": true, "cores": true, "wait": true, "max-load": true, "max-output-mb": true,
-		"avoid": true, "go": true, "env": true, "pass": true, "agent-binary": true}
+		"min-free-gb": true, "avoid": true, "go": true, "env": true, "pass": true, "agent-binary": true}
 	i := 0
 	for i < len(args) {
 		a := args[i]
@@ -249,6 +252,12 @@ func ParseOptions(args []string, getenv func(string) string) (*Options, []string
 			o.MaxOutputMB, err = strconv.ParseInt(val, 10, 64)
 			if err == nil && (o.MaxOutputMB < 1 || o.MaxOutputMB > 4096) {
 				err = errors.New("must be 1..4096")
+			}
+		case "min-free-gb":
+			o.MinFreeGB, err = strconv.ParseFloat(val, 64)
+			// NaN compares false with everything, so it would disable the guard.
+			if err == nil && (math.IsNaN(o.MinFreeGB) || o.MinFreeGB < 0 || o.MinFreeGB > 1<<20) {
+				err = errors.New("must be 0..1048576 (0 switches the check off)")
 			}
 		case "avoid":
 			for _, s := range strings.Split(val, ",") {
@@ -353,6 +362,17 @@ func asExit(err error) error {
 	return &ExitError{Code: wire.CodeProtocol, Msg: err.Error()}
 }
 
+// minFreeBytes is the wire value of --min-free-gb: bytes, or -1 for 0 (no
+// check), because on the wire 0 means "the agent's default".
+func minFreeBytes(gb float64) int64 {
+	if gb == 0 {
+		return -1
+	}
+	// Round up: a tiny positive floor must not truncate to 0, which the wire
+	// reads as "the agent's default" (the strictest floor of all).
+	return int64(math.Ceil(gb * (1 << 30)))
+}
+
 func runOp(cmd *cobra.Command, d Deps, op string, args []string) error {
 	o, rest, err := ParseOptions(args, d.Getenv)
 	if err != nil {
@@ -363,7 +383,7 @@ func runOp(cmd *cobra.Command, d Deps, op string, args []string) error {
 	}
 	req := client.Request{
 		Op: op, Env: o.Env, Go: o.Go, Cores: o.Cores, WaitSec: int(o.Wait.Seconds()),
-		MaxLoad: o.MaxLoad, MaxOutput: o.MaxOutputMB << 20, Avoid: o.Avoid,
+		MaxLoad: o.MaxLoad, MaxOutput: o.MaxOutputMB << 20, Avoid: o.Avoid, MinFree: minFreeBytes(o.MinFreeGB),
 		Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr(), Verbose: o.Verbose,
 	}
 	if req.Dir, err = d.Getwd(); err != nil {
