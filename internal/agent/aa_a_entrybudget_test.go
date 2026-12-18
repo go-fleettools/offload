@@ -303,10 +303,11 @@ func TestTreeRemoverCountsAFileAndReportsWhatItCannotStat(t *testing.T) {
 	if err := w.remove(r, "f"); err != nil || w.removed != 1 {
 		t.Fatalf("remove(file) = %v with %d unlinks, want nil and 1", err, w.removed)
 	}
-	if err := w.remove(r, "f"); err != nil || w.removed != 1 {
-		t.Fatalf("remove(gone) = %v with %d unlinks, want nil and still 1", err, w.removed)
-	}
 	var rerr error
+	noPanic(t, "remove of a name that is gone", func() { rerr = w.remove(r, "f") })
+	if rerr != nil || w.removed != 1 {
+		t.Fatalf("remove(gone) = %v with %d unlinks, want nil and still 1", rerr, w.removed)
+	}
 	noPanic(t, "remove of a name outside the root", func() { rerr = w.remove(r, "../x") })
 	if rerr == nil {
 		t.Fatal("remove(../x) = nil, want the refusal of the root")
@@ -362,11 +363,14 @@ func TestTreeRemoverStopsAtTheCutWithoutVisitingTheSiblings(t *testing.T) {
 // not a directory is an error; a link is removed and its target is not.
 func TestRemoveWritableMissingParentLinkAndBadParent(t *testing.T) {
 	dir := t.TempDir()
-	if err := removeWritable(filepath.Join(dir, "no", "such")); err != nil {
-		t.Errorf("missing parent: %v, want nil", err)
+	var merr error
+	noPanic(t, "removeWritable of a missing parent", func() { merr = removeWritable(filepath.Join(dir, "no", "such")) })
+	if merr != nil {
+		t.Errorf("missing parent: %v, want nil", merr)
 	}
-	if err := removeWritable(filepath.Join(dir, "none")); err != nil {
-		t.Errorf("missing path: %v, want nil", err)
+	noPanic(t, "removeWritable of a missing path", func() { merr = removeWritable(filepath.Join(dir, "none")) })
+	if merr != nil {
+		t.Errorf("missing path: %v, want nil", merr)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o644); err != nil {
 		t.Fatal(err)
