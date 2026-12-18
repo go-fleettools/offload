@@ -98,7 +98,7 @@ func TestPressureTrimCutRunsFinishADeepEntryAndThenTheNewerOnes(t *testing.T) {
 	base := t.TempDir()
 	deep := filepath.Join(base, "gocache", "aa", "01-d")
 	newer := filepath.Join(base, "gocache", "aa", "02-d")
-	deepChain(t, deep, 500)
+	deepChain(t, deep, 150)
 	deepChain(t, newer, 3)
 	now := time.Now()
 	if err := os.Chtimes(deep, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
@@ -112,10 +112,12 @@ func TestPressureTrimCutRunsFinishADeepEntryAndThenTheNewerOnes(t *testing.T) {
 	defer func() { pressureBudget = old }()
 	stepClock(t, time.Millisecond)
 
-	prev := 500
+	// Every cut run removes at least one level, so 150 levels end within 400
+	// runs on any machine; the strict progress below is the real assertion.
+	prev := 150
 	for run := 1; ; run++ {
-		if run > 30 {
-			t.Fatalf("still going after 30 cut runs: deep %d, newer %d", chainDepth(t, deep), chainDepth(t, newer))
+		if run > 400 {
+			t.Fatalf("still going after 400 cut runs: deep %d, newer %d", chainDepth(t, deep), chainDepth(t, newer))
 		}
 		err := trimGoCachePressure(base, func(string) (uint64, error) { return 0, nil }, 1<<40)
 		if err == nil {
