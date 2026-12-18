@@ -122,7 +122,6 @@ var allowedPathFuncs = map[string]string{
 	"internal/agent os.Mkdir":      "creates a directory; fails on anything that exists",
 	"internal/tree os.Mkdir":       "creates a directory; fails on anything that exists",
 	"internal/agent os.MkdirAll":   "directories of the agent's own tree; the locks directory is judged after (CheckLocksDir)",
-	"internal/agent os.RemoveAll":  "removes names (never follows a link) under the agent's own cache",
 	"internal/agent os.CreateTemp": "creates a fresh file (O_EXCL) in the agent's own directory",
 	"internal/client os.MkdirAll":  "local directories of the user's own run",
 	"internal/client os.MkdirTemp": "creates a fresh 0700 directory (O_EXCL)",
