@@ -108,7 +108,7 @@ func makeTreeWritable(r *os.Root, name string, deadline time.Time) error {
 		return nil
 	}
 	_ = r.Chmod(name, 0o700)
-	sr, err := r.OpenRoot(name)
+	sr, err := openSubRoot(r, name)
 	if err != nil {
 		return nil
 	}
@@ -127,6 +127,11 @@ func makeTreeWritable(r *os.Root, name string, deadline time.Time) error {
 // budgetNow is the clock of the walks inside one entry; tests substitute one
 // that advances by itself, to stop a walk at a known number of steps.
 var budgetNow = time.Now
+
+// openSubRoot opens a directory below r; a seam, because the failure of an open
+// right after a successful chmod (a race, a descriptor limit) cannot be made on
+// demand.
+var openSubRoot = func(r *os.Root, name string) (*os.Root, error) { return r.OpenRoot(name) }
 
 // removeGoCacheEntry removes one listed entry through root: the subdirectory is
 // opened afresh under root (a path that now leaves root, or a subdirectory

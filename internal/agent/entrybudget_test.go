@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -113,5 +114,49 @@ func TestRemoveWritableRemovesADeepTreeWithTimeToSpare(t *testing.T) {
 	}
 	if _, serr := os.Lstat(tree); serr == nil {
 		t.Fatal("the deep tree was not removed")
+	}
+}
+
+// A directory that cannot be opened is skipped, and its siblings are still made
+// writable: one refusal must not stop the preparation of the rest of the entry.
+func TestMakeTreeWritableSkipsADirectoryItCannotOpen(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory permission bits are not enforced on windows")
+	}
+	dir := t.TempDir()
+	for _, p := range []string{"bad/inner", "good/inner"} {
+		if err := os.MkdirAll(filepath.Join(dir, p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	good := filepath.Join(dir, "good")
+	if err := os.Chmod(good, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(good, 0o700) })
+
+	prev := openSubRoot
+	openSubRoot = func(r *os.Root, name string) (*os.Root, error) {
+		if name == "bad" {
+			return nil, errors.New("refused")
+		}
+		return prev(r, name)
+	}
+	t.Cleanup(func() { openSubRoot = prev })
+
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if err := makeTreeWritable(r, ".", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("makeTreeWritable = %v, want nil: a directory it cannot open is skipped", err)
+	}
+	fi, err := os.Stat(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm()&0o200 == 0 {
+		t.Errorf("good is %v: the sibling of the unopenable directory was not made writable", fi.Mode().Perm())
 	}
 }
