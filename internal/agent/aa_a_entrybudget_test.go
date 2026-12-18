@@ -115,9 +115,19 @@ func TestTreeRemoverHoistsOnlyBelowTheTopAndOncePerRun(t *testing.T) {
 	}
 }
 
+// lstat goes through an os.Root, as the descent does: on Windows os.Lstat
+// returns a FileInfo whose identity is read only when os.SameFile first needs
+// it, through the PATH, so a swap made after the Lstat would be followed and
+// the swapped directory would compare equal to itself; Root.Lstat reads the
+// identity from the handle at once.
 func lstat(t *testing.T, dir, rel string) fs.FileInfo {
 	t.Helper()
-	fi, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(rel)))
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	fi, err := r.Lstat(filepath.FromSlash(rel))
 	if err != nil {
 		t.Fatal(err)
 	}
