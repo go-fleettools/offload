@@ -255,6 +255,12 @@ type GCPolicy struct {
 	ModMax, FuzzMax int64
 	ModAge, FuzzAge time.Duration
 
+	// The build cache is trimmed by age by the go command alone; when Free
+	// reports less than FreeTarget bytes under base, the oldest entries of
+	// base/gocache go until it does not (zero FreeTarget or nil Free: no bound).
+	Free       func(path string) (uint64, error)
+	FreeTarget int64
+
 	// Quiesce, when set, runs the cache trim for GC: it must call trim only
 	// while no run can be using the caches (a run reads GOMODCACHE and the fuzz
 	// cache for as long as it lives). Nil runs the trim at once.
