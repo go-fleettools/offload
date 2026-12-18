@@ -519,8 +519,9 @@ func TestMakeTreeWritableTouchesOnlyDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	makeTreeWritable(r, "f")
-	makeTreeWritable(r, "missing")
+	far := time.Now().Add(time.Hour)
+	_ = makeTreeWritable(r, "f", far)
+	_ = makeTreeWritable(r, "missing", far)
 	if fi, _ := os.Lstat(f); fi.Mode().Perm() != 0o400 {
 		t.Fatalf("a regular file was chmodded to %v", fi.Mode().Perm())
 	}

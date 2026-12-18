@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -95,25 +94,44 @@ func goCacheEntries(root string) []goCacheEntry {
 
 // makeTreeWritable gives the owner write access down a directory tree inside r
 // (the go command makes an executable entry's tree read-only), so RemoveAll can
-// unlink it. It stays inside r.
-func makeTreeWritable(r *os.Root, dir string) {
-	fi, err := r.Lstat(dir)
-	if err != nil || !fi.IsDir() {
-		return
+// unlink it. It stays inside r. It descends with one os.Root per level, so the
+// walk is linear in the number of directories whatever the depth, and it checks
+// the deadline at every directory: past it, it stops and returns errBudget,
+// leaving the entry whole (some directories already chmod'ed 0700, which the go
+// command does not mind) for the next GC.
+func makeTreeWritable(r *os.Root, name string, deadline time.Time) error {
+	if !budgetNow().Before(deadline) {
+		return errBudget
 	}
-	_ = r.Chmod(dir, 0o700)
-	ents, _ := fs.ReadDir(r.FS(), dir)
+	fi, err := r.Lstat(name)
+	if err != nil || !fi.IsDir() {
+		return nil
+	}
+	_ = r.Chmod(name, 0o700)
+	sr, err := r.OpenRoot(name)
+	if err != nil {
+		return nil
+	}
+	defer sr.Close()
+	ents, _ := fs.ReadDir(sr.FS(), ".")
 	for _, e := range ents {
 		if e.IsDir() {
-			makeTreeWritable(r, path.Join(dir, e.Name()))
+			if err := makeTreeWritable(sr, e.Name(), deadline); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
+
+// budgetNow is the clock of the walks inside one entry; tests substitute one
+// that advances by itself, to stop a walk at a known number of steps.
+var budgetNow = time.Now
 
 // removeGoCacheEntry removes one listed entry through root: the subdirectory is
 // opened afresh under root (a path that now leaves root, or a subdirectory
 // that became a symlink, is refused), and the entry is removed from it.
-func removeGoCacheEntry(root *os.Root, e goCacheEntry) error {
+func removeGoCacheEntry(root *os.Root, e goCacheEntry, deadline time.Time) error {
 	if fi, err := root.Lstat(e.sub); err != nil || !fi.IsDir() {
 		return fmt.Errorf("gocache %s: not a directory any more, left alone", e.sub)
 	}
@@ -122,7 +140,9 @@ func removeGoCacheEntry(root *os.Root, e goCacheEntry) error {
 		return err
 	}
 	defer sr.Close()
-	makeTreeWritable(sr, e.name)
+	if err := makeTreeWritable(sr, e.name, deadline); err != nil {
+		return err
+	}
 	return sr.RemoveAll(e.name)
 }
 
@@ -177,7 +197,13 @@ func trimGoCachePressure(base string, free func(string) (uint64, error), target 
 			}
 			break
 		}
-		if err := removeGoCacheEntry(root, e); err != nil {
+		if err := removeGoCacheEntry(root, e, deadline); err != nil {
+			if errors.Is(err, errBudget) { // spent inside one entry, which is left whole
+				if !cut {
+					errs = append(errs, err)
+				}
+				break
+			}
 			errs = append(errs, err)
 			continue
 		}

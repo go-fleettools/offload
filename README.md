@@ -198,7 +198,12 @@ until the next hour); it never follows a symlink out of the cache (a link
 planted as a cache directory or entry is skipped, and listing and removal go
 through an `os.Root` on the cache, so a directory swapped for a link in
 between is refused); it lists at most 1048576 entries and stops after 30
-seconds, listing included, the next cleanup going on; if a re-read of the free
+seconds, listing included, the next cleanup going on. The budget also bounds
+the preparation walk inside one entry (a very deep directory chain is left
+whole and reported); the unlinking of an entry, once begun, is linear in its
+size and is not interrupted, and the module and fuzz cache removals and a
+finished run's removal have the same 30 second bound on that walk (a tree cut by
+it stays and a later cleanup goes on). If a re-read of the free
 space fails it stops rather than remove blind. `--min-free-gb
 0` switches it off with the floor. It never removes the module cache or the
 fuzz corpus; those keep their own size and age bounds.

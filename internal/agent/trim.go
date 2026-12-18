@@ -114,8 +114,24 @@ var removeTree = removeWritable
 
 // removeWritable removes a tree whose directories may be read-only (the module
 // cache is created 0555).
+//
+// The preparation walk of one tree is bounded by removeBudget: makeRemovable
+// resolves its whole path again at every directory, so the walk grows much faster
+// than the depth (offload#30: depth 500 took 11 s), and the trims run with every
+// core lock held. Past the budget nothing is removed, the tree stays whole (some
+// directories already chmod'ed 0700) and errBudget is returned. Callers: the
+// module and fuzz cache trims (the unit is tried again by the next GC, and a
+// cache unit missing or present is a valid cache either way), and the removal
+// of a finished run's directory (left in place, reaped by the age and size caps
+// of a later GC). The unlinking itself, os.RemoveAll, is linear in the entry.
 func removeWritable(path string) error {
+	deadline := time.Now().Add(removeBudget)
+	spent := false
 	_ = safeWalk(path, func(p string, d fs.DirEntry, err error) error {
+		if !budgetNow().Before(deadline) {
+			spent = true
+			return fs.SkipAll
+		}
 		if err == nil && d.IsDir() {
 			// before the walk lists it: a directory at mode 0000 cannot be listed
 			// (or opened) until its mode is reset by name.
@@ -123,8 +139,14 @@ func removeWritable(path string) error {
 		}
 		return nil
 	})
+	if spent {
+		return errBudget
+	}
 	return os.RemoveAll(path)
 }
+
+// removeBudget bounds the preparation walk of one tree in removeWritable.
+var removeBudget = 30 * time.Second
 
 // maxTreeEntries bounds the walk of one tree; a tree with more entries reports
 // the largest size, so every cap reads it as over.
