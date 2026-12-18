@@ -65,7 +65,10 @@ func freeOf(cfg Config) func(string) (uint64, error) {
 func gcFreeBound(cfg Config, h *wire.Hello) func(*GCPolicy) {
 	return func(p *GCPolicy) {
 		if floor, on := floorFor(h); on {
-			p.Free, p.FreeTarget = freeOf(cfg), 2*floor
+			// The cache is shared by every client of the host, so one request's
+			// floor must not drive the trim past what the agent itself defaults
+			// to: a --min-free-gb of 2^50 is refused, it must not empty the cache.
+			p.Free, p.FreeTarget = freeOf(cfg), 2*min(floor, DefaultMinFree)
 		}
 	}
 }

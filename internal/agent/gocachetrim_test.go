@@ -205,6 +205,16 @@ func TestPressureTrimNeverFollowsASymlinkOutOfTheCache(t *testing.T) {
 	if b, err := os.ReadFile(victim); err != nil || string(b) != "keep" {
 		t.Fatalf("a file outside the cache was touched: %q %v", b, err)
 	}
+	// Skipped, not removed: the links themselves are still there (a trim that
+	// listed them would unlink them).
+	for _, l := range []string{filepath.Join(root, "ab"), filepath.Join(root, "cd", "link-a")} {
+		if fi, err := os.Lstat(l); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("%s was not left alone: %v", l, err)
+		}
+	}
+	if es := goCacheEntries(root); len(es) != 0 {
+		t.Errorf("a symlink was listed as an entry: %v", es)
+	}
 
 	// The cache root as a link: refused, and the target kept.
 	base2 := t.TempDir()
@@ -298,7 +308,8 @@ func TestGCFreeBoundIsTwiceTheRequestsFloor(t *testing.T) {
 	}{
 		{0, 2 * DefaultMinFree}, // the agent default
 		{3 << 30, 6 << 30},
-		{-1, 0}, // the check is off, so is the bound
+		{1 << 50, 2 * DefaultMinFree}, // one request must not set the target past the default
+		{-1, 0},                       // the check is off, so is the bound
 	} {
 		var p GCPolicy
 		gcFreeBound(cfg, &wire.Hello{MinFree: c.minFree})(&p)
@@ -355,5 +366,81 @@ func TestStatusShowsTheFreeSpaceOrSaysItIsUnknown(t *testing.T) {
 	s = statusText(cfg)
 	if !strings.Contains(s, "free: unknown (") || !strings.Contains(s, "EIO boom") || strings.Contains(s, "free 0 bytes") {
 		t.Fatalf("an unreadable filesystem must say so, never 0 bytes:\n%s", s)
+	}
+}
+
+// A re-read of the free space that fails stops the trim: removing blind could
+// empty the cache.
+func TestPressureTrimStopsWhenAReReadOfFreeFails(t *testing.T) {
+	base := t.TempDir()
+	for i := 0; i < 5; i++ {
+		putEntry(t, base, fmt.Sprintf("a%d", i), "e-a", 100, time.Duration(50-i)*time.Hour)
+	}
+	calls := 0
+	free := func(string) (uint64, error) {
+		calls++
+		if calls > 1 {
+			return 0, errors.New("EIO reread")
+		}
+		return 0, nil
+	}
+	err := trimGoCachePressure(base, free, 1<<40)
+	if err == nil || !strings.Contains(err.Error(), "EIO reread") {
+		t.Fatalf("err = %v, want the re-read error", err)
+	}
+	if n := len(cacheLeft(t, base)); n != 4 {
+		t.Fatalf("%d entries left, want 4: one removal, then stop", n)
+	}
+}
+
+// A cache subdirectory swapped for a link to an outside directory after the
+// listing is not followed by the removals.
+func TestPressureTrimDoesNotFollowADirectorySwappedAfterTheListing(t *testing.T) {
+	out := t.TempDir()
+	victim := filepath.Join(out, "01-a")
+	if err := os.WriteFile(victim, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	base := t.TempDir()
+	putEntry(t, base, "aa", "01-a", 100, 50*time.Hour)
+	putEntry(t, base, "bb", "02-a", 100, 40*time.Hour)
+	afterGoCacheList = func() {
+		d := filepath.Join(base, "gocache", "aa")
+		if err := os.RemoveAll(d); err != nil {
+			t.Error(err)
+		}
+		if err := os.Symlink(out, d); err != nil {
+			t.Error(err)
+		}
+	}
+	defer func() { afterGoCacheList = nil }()
+	err := trimGoCachePressure(base, func(string) (uint64, error) { return 0, nil }, 1<<40)
+	if err == nil {
+		t.Error("the swapped directory raised no error")
+	}
+	if b, rerr := os.ReadFile(victim); rerr != nil || string(b) != "keep" {
+		t.Fatalf("a file outside the cache was removed through the swapped link: %q %v", b, rerr)
+	}
+	if _, serr := os.Lstat(filepath.Join(base, "gocache", "bb", "02-a")); serr == nil {
+		t.Error("the other entries were not trimmed")
+	}
+}
+
+// The listing is inside the time budget: a spent deadline lists nothing.
+func TestListGoCacheStopsAtItsDeadline(t *testing.T) {
+	base := t.TempDir()
+	putEntry(t, base, "aa", "01-a", 100, time.Hour)
+	r, err := os.OpenRoot(filepath.Join(base, "gocache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	es, cut := listGoCache(r, time.Now().Add(-time.Second))
+	if !cut || len(es) != 0 {
+		t.Fatalf("cut %v, %d entries: the listing ran past its deadline", cut, len(es))
+	}
+	es, cut = listGoCache(r, time.Now().Add(time.Hour))
+	if cut || len(es) != 1 {
+		t.Fatalf("cut %v, %d entries with time to spare", cut, len(es))
 	}
 }

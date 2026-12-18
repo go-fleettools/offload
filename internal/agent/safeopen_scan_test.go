@@ -148,7 +148,20 @@ var allowedPathFuncs = map[string]string{
 	"internal/agent archive/tar.NewWriter":    "writes to a pipe, opens nothing",
 	"internal/tree archive/tar.NewReader":     "reads an open stream; every entry goes through CleanRel and SafeCreate",
 	"internal/agent io/fs.FileInfoToDirEntry": "wraps a FileInfo already read",
-	"internal/cli debug/elf.Open":             "reads the header of the binary the user named",
+	// the build-cache pressure trim (gocachetrim.go): the cache directory is opened
+	// once, after realChain, and every later name is resolved by that os.Root, which
+	// refuses any path or link leaving it
+	"internal/agent os.OpenRoot":       "opens the cache directory once, after realChain; every name below is resolved inside it",
+	"internal/agent os.Root#type":      "holds the opened cache directory; no path of its own",
+	"internal/agent os.Root.OpenRoot":  "a 2-hex subdirectory of the cache, Lstat-checked as a directory; the root refuses escapes",
+	"internal/agent os.Root.Lstat":     "metadata inside the root; links are not followed",
+	"internal/agent os.Root.Chmod":     "makes a read-only entry of the Go cache removable, inside the root",
+	"internal/agent os.Root.FS":        "read-only view of the root, used to list a directory",
+	"internal/agent os.Root.Close":     "closes the root",
+	"internal/agent os.Root.Name":      "the directory name the root was opened with",
+	"internal/agent os.Root.RemoveAll": "removes a name inside the root; the root refuses escapes",
+	"internal/agent io/fs.ReadDir":     "lists a directory of an os.Root's FS, which cannot leave the root",
+	"internal/cli debug/elf.Open":      "reads the header of the binary the user named",
 	// startbench: a benchmark the user runs on their own machine, on binaries they
 	// named and in an output directory they chose. It is not the remote agent, so
 	// the user is not an adversary of their own files; every name below is the

@@ -189,13 +189,17 @@ entries unused for five days, scanned once a day. A busy host therefore keeps
 five days of entries however full its disk is (12 GiB on a 20 GiB disk in #9).
 So, in the hourly cleanup, after the age trims, the agent compares the free
 space with a target of twice the floor (10 GiB by default; `--min-free-gb`
-moves both) and, if it is under, removes build cache entries, least recently
+lowers both, but never raises the target above that default, because the
+cache is shared and one request must not empty it) and, if it is under, removes build cache entries, least recently
 used first, until it is back above or the cache is empty. It is the same
 `statfs` reading as the floor. Guarantees: it runs only while no run is live
 (it holds every core lock, as the module cache trim does; a busy host skips it
 until the next hour); it never follows a symlink out of the cache (a link
-planted as a cache directory or entry is skipped); it lists at most 1048576
-entries and stops after 30 seconds, the next cleanup going on. `--min-free-gb
+planted as a cache directory or entry is skipped, and listing and removal go
+through an `os.Root` on the cache, so a directory swapped for a link in
+between is refused); it lists at most 1048576 entries and stops after 30
+seconds, listing included, the next cleanup going on; if a re-read of the free
+space fails it stops rather than remove blind. `--min-free-gb
 0` switches it off with the floor. It never removes the module cache or the
 fuzz corpus; those keep their own size and age bounds.
 
