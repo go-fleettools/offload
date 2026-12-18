@@ -492,16 +492,14 @@ func TestTreeRemoverHoistsOnlyBelowTheTopAndOncePerRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	w := treeRemover{top: r}
-	var ok bool
-	noPanic(t, "a hoist at the top", func() { ok = w.hoist("t") })
-	if ok {
-		t.Error("hoist at the top = true, want false")
-	}
-	w.path = []string{"t"}
-	noPanic(t, "a hoist right below the top", func() { ok = w.hoist("x") })
-	if ok {
+	// Right below the top first: this case does not crash without the guard,
+	// it moves t/x, so the assertion and not a panic says what the guard is for.
+	w := treeRemover{top: r, path: []string{"t"}}
+	if w.hoist("x") {
 		t.Error("hoist right below the top = true, want false")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "t", "x")); err != nil {
+		t.Errorf("t/x: %v: moved by a hoist right below the top", err)
 	}
 	w.path = []string{"t", "a"}
 	if !w.hoist("x") || w.steps != 1 {
@@ -515,6 +513,12 @@ func TestTreeRemoverHoistsOnlyBelowTheTopAndOncePerRun(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "t", "a", "y")); err != nil {
 		t.Errorf("t/a/y: %v: moved by a second hoist", err)
+	}
+	top := treeRemover{top: r}
+	var ok bool
+	noPanic(t, "a hoist at the top", func() { ok = top.hoist("t") })
+	if ok {
+		t.Error("hoist at the top = true, want false")
 	}
 }
 
