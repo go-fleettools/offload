@@ -787,7 +787,7 @@ func TestStatusTextGuards(t *testing.T) {
 	}
 	defer l.release()
 	s := statusText(cfg)
-	if !strings.Contains(s, "4 physical cores, 1 reserved for others") || strings.Count(s, "OFFLOAD") != 1 || strings.Count(s, "free") != 3 || !strings.Contains(s, "busy") {
+	if !strings.Contains(s, "4 physical cores, 1 reserved for others") || strings.Count(s, "OFFLOAD") != 1 || strings.Count(s, " free ") != 3 || !strings.Contains(s, "busy") {
 		t.Fatalf("%q", s)
 	}
 	cfg.Stat = failStat(1)

@@ -138,7 +138,7 @@ func NewRoot(d Deps) *cobra.Command {
 	}
 	root.AddCommand(&cobra.Command{
 		Use:                "status",
-		Short:              "Show the host's load and which cores offload holds",
+		Short:              "Show the host's load, free disk and which cores offload holds",
 		DisableFlagParsing: true,
 		SilenceUsage:       true,
 		SilenceErrors:      true,

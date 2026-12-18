@@ -236,6 +236,16 @@ func whileIdle(cfg *Config, fn func() error) error {
 	return fn()
 }
 
+// freeLine is the status line for the free space of the cache's filesystem. An
+// unreadable filesystem says so: it is never shown as zero bytes.
+func freeLine(cfg Config) string {
+	got, err := freeOf(cfg)(cfg.Base)
+	if err != nil {
+		return fmt.Sprintf("free: unknown (cannot read the free space of %s: %v)\n", cfg.Base, err)
+	}
+	return fmt.Sprintf("free %d bytes (%.1f GiB) under %s\n", got, float64(got)/(1<<30), cfg.Base)
+}
+
 func statusText(cfg Config) string {
 	topo, err := cfg.topology()
 	if err != nil {
@@ -244,9 +254,10 @@ func statusText(cfg Config) string {
 	var b strings.Builder
 	load, _ := readLoad(cfg)
 	fmt.Fprintf(&b, "load1 %.2f, %d physical cores, %d reserved for others\n", load, len(topo), cfg.Reserve)
-	busy, serr := cfg.sample()
 	locks := filepath.Join(cfg.Base, "locks")
-	_ = os.MkdirAll(locks, 0o700)
+	_ = os.MkdirAll(locks, 0o700) // before the free-space line: statfs needs the directory
+	b.WriteString(freeLine(cfg))
+	busy, serr := cfg.sample()
 	if err := CheckLocksDir(locks); err != nil {
 		return b.String() + "locks: " + err.Error() + "\n"
 	}

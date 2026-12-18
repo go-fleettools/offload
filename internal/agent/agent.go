@@ -61,7 +61,7 @@ type Config struct {
 
 	Free     func(path string) (uint64, error) // free bytes under path; nil = statfs (tests)
 	Hostname func() (string, error)            // host name for the disk refusal; nil = os.Hostname
-	Warn     func(string)                      // a one-line note when the free-disk check cannot run; nil = dropped
+	Warn     func(string)                      // a one-line note when the free-disk check cannot run; nil = held back and sent as stderr after the upload
 }
 
 func (c *Config) defaults() {
@@ -292,7 +292,7 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 	if err := os.MkdirAll(cfg.Base, 0o700); err != nil {
 		return o.refuse(wire.CodeProtocol, "state directory: %v", err)
 	}
-	maybeGC(cfg.Base, func(trim func() error) error { return whileIdle(&cfg, trim) })
+	maybeGC(cfg.Base, func(trim func() error) error { return whileIdle(&cfg, trim) }, gcFreeBound(cfg, &h))
 	// Before the upload, the run directory and the build: a full disk makes the
 	// run void, and the caller can still pick another host.
 	// The client reads only a refusal, an exit or the upload request before the
@@ -439,7 +439,9 @@ var randName = func() string {
 	return hex.EncodeToString(b[:])
 }
 
-func maybeGC(base string, quiesce func(trim func() error) error) {
+// maybeGC runs the GC at most once an hour; opts adjust the policy (the build
+// cache bound needs the request's free-space floor).
+func maybeGC(base string, quiesce func(trim func() error) error, opts ...func(*GCPolicy)) {
 	stamp := filepath.Join(base, "gc.stamp")
 	if fi, err := os.Stat(stamp); err == nil && time.Since(fi.ModTime()) < time.Hour {
 		return
@@ -452,6 +454,9 @@ func maybeGC(base string, quiesce func(trim func() error) error) {
 	touchStamp(stamp)
 	p := DefaultGC
 	p.Quiesce = quiesce
+	for _, o := range opts {
+		o(&p)
+	}
 	_ = GC(base, time.Now(), p)
 }
 

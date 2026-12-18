@@ -363,6 +363,10 @@ func trimCaches(base string, now time.Time, p GCPolicy) error {
 			errs = append(errs, trimUnits(fileUnits(filepath.Join(base, "gocache", "fuzz")), now, p.FuzzAge, p.FuzzMax))
 		}
 	}
+	if p.FreeTarget > 0 {
+		// After the age trims above, which may already have freed enough.
+		errs = append(errs, trimGoCachePressure(base, p.Free, p.FreeTarget))
+	}
 	return errors.Join(errs...)
 }
 

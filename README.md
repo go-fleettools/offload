@@ -8,7 +8,7 @@ running locally.
 ```
 GOBIN=~/.local/bin go install github.com/go-fleettools/offload/cmd/offload@v0.2.2
 offload setup            # installs the matching agent on the host (needs ~/sdk/go<ver> there)
-offload status           # cores, load, what is running
+offload status           # cores, load, free disk, what is running
 ```
 
 ## Use
@@ -181,6 +181,29 @@ healthy at 11 to 12 GiB. `--min-free-gb X` changes it, `--min-free-gb 0` turns
 the check off. A filesystem the agent cannot read never refuses a run (it says so on stderr).
 Known limit: the check runs when a request arrives, before the run queue, so
 runs started together all pass it against the same free space.
+
+### Build cache bound
+
+The go command trims its build cache (`~/.cache/offload/gocache`) by age only:
+entries unused for five days, scanned once a day. A busy host therefore keeps
+five days of entries however full its disk is (12 GiB on a 20 GiB disk in #9).
+So, in the hourly cleanup, after the age trims, the agent compares the free
+space with a target of twice the floor (10 GiB by default; `--min-free-gb`
+moves both) and, if it is under, removes build cache entries, least recently
+used first, until it is back above or the cache is empty. It is the same
+`statfs` reading as the floor. Guarantees: it runs only while no run is live
+(it holds every core lock, as the module cache trim does; a busy host skips it
+until the next hour); it never follows a symlink out of the cache (a link
+planted as a cache directory or entry is skipped); it lists at most 1048576
+entries and stops after 30 seconds, the next cleanup going on. `--min-free-gb
+0` switches it off with the floor. It never removes the module cache or the
+fuzz corpus; those keep their own size and age bounds.
+
+### Free space in `offload status`
+
+`offload status` prints a `free N bytes (X GiB) under <dir>` line after the
+load, read from the same filesystem as the floor. A filesystem the agent cannot
+read prints `free: unknown (...)` and the reason, never 0 bytes.
 
 ## Exit status
 

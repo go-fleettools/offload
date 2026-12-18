@@ -48,6 +48,28 @@ func floorFor(h *wire.Hello) (floor int64, on bool) {
 	return h.MinFree, true
 }
 
+// freeOf is the free-space reader of cfg: the injected one, else statfs.
+func freeOf(cfg Config) func(string) (uint64, error) {
+	if cfg.Free != nil {
+		return cfg.Free
+	}
+	return freeBytes
+}
+
+// gcFreeBound sets the build cache bound of the GC: when the free space falls
+// under twice the request's floor, the oldest build cache entries are removed
+// until it is back above. The floor alone would leave the next run one build
+// from a refusal, so the target keeps one more floor of headroom; the floor,
+// and so the target, is --min-free-gb. A request with the check off (negative
+// floor) switches the bound off too.
+func gcFreeBound(cfg Config, h *wire.Hello) func(*GCPolicy) {
+	return func(p *GCPolicy) {
+		if floor, on := floorFor(h); on {
+			p.Free, p.FreeTarget = freeOf(cfg), 2*floor
+		}
+	}
+}
+
 // checkFree refuses a run when the filesystem holding cfg.Base has less than
 // the floor free. A filesystem that cannot be read does not refuse: the check
 // is a guard against a known failure, not a new way to fail.
@@ -56,11 +78,7 @@ func checkFree(cfg Config, h *wire.Hello) *refusal {
 	if !on {
 		return nil
 	}
-	free := cfg.Free
-	if free == nil {
-		free = freeBytes
-	}
-	got, err := free(cfg.Base)
+	got, err := freeOf(cfg)(cfg.Base)
 	if err != nil {
 		if cfg.Warn != nil {
 			cfg.Warn(fmt.Sprintf("offload: free-disk check skipped: cannot read the free space of %s: %v\n", cfg.Base, err))
