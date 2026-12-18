@@ -134,11 +134,22 @@ func TestMakeTreeWritableSkipsADirectoryItCannotOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(good, 0o700) })
+	badInner := filepath.Join(dir, "bad", "inner")
+	if err := os.Chmod(badInner, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(badInner, 0o700) })
 
 	prev := openSubRoot
 	openSubRoot = func(r *os.Root, name string) (*os.Root, error) {
 		if name == "bad" {
-			return nil, errors.New("refused")
+			// A usable root beside the error, so that a walk which ignored
+			// the error would go on into bad and show it by an assertion.
+			sr, err := prev(r, name)
+			if err == nil {
+				t.Cleanup(func() { sr.Close() })
+			}
+			return sr, errors.New("refused")
 		}
 		return prev(r, name)
 	}
@@ -155,6 +166,9 @@ func TestMakeTreeWritableSkipsADirectoryItCannotOpen(t *testing.T) {
 	fi, err := os.Stat(good)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if bi, err := os.Stat(badInner); err != nil || bi.Mode().Perm() != 0o500 {
+		t.Errorf("bad/inner = %v, %v: the walk went on into a directory it could not open", bi, err)
 	}
 	if fi.Mode().Perm()&0o200 == 0 {
 		t.Errorf("good is %v: the sibling of the unopenable directory was not made writable", fi.Mode().Perm())
