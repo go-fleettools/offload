@@ -100,19 +100,50 @@ func goCacheEntries(root string) []goCacheEntry {
 // good: a run cut by the deadline leaves a SMALLER tree, and the next run starts
 // from what is left. A tree of any depth is therefore removed after a bounded
 // number of cut runs (offload#30). The deadline is read before each unlink and
-// only after the first one of the run, so a run always makes progress, whatever
-// its budget. Descending, listing and chmod'ing are not counted: one descent
-// costs at most one open per level, and the cut is meant for the unlinking.
+// before each directory is descended, and it only cuts a run that already took
+// its first step, so a run always makes progress, whatever its budget.
 //
 // It descends with one os.Root per level, so every step is relative to an open
-// directory and the cost of a step does not depend on the depth. That holds one
+// directory and no path is resolved again from the top. That holds one
 // descriptor per level for the length of the descent; a level that cannot be
 // opened (the process is out of descriptors, or the directory went away) is
 // removed by Root.RemoveAll instead, which finishes but cannot be interrupted
 // and, on darwin, takes about the square of the depth of what it removes.
+//
+// The descent is charged to the deadline too: on darwin one Lstat and one open
+// per level cost more the deeper the level (measured 0.18 s for 1000 levels,
+// 0.8 to 1.3 s for 2000), so a deep enough chain spends the whole budget before
+// its first unlink. A run that spent HALF its budget descending before its
+// first step HOISTS the directory it stands on: it renames it, through the root
+// the run started from, to a fresh name right below the tree's top
+// (`.trimcut-<n>`), which cuts the chain it was on, and returns errBudget. So no
+// chain is left deeper than half a budget of descent, and a later run that
+// descends one has the other half for its unlinks, which climb back up the same
+// levels: a cut run removes work in proportion to its budget, not one level
+// (offload#31, second review). A hoist that fails is not retried in the same
+// run: the descent goes on to its first unlink, so progress stays guaranteed.
+//
+// A directory is listed through a descriptor only after that descriptor was
+// checked to be the directory that was Lstat'ed (os.SameFile): a name swapped
+// for a symlink to a sibling between the Lstat and the open is refused, never
+// followed into the sibling (offload#31, second review). It is chmod'ed before
+// the open only when it cannot be opened otherwise (no read or search bit for
+// its owner), and through its own descriptor after the check otherwise.
 type treeRemover struct {
 	deadline time.Time
-	removed  int // unlinks done by this run
+	hoistAt  time.Time // half way from the start of the run to its deadline
+	steps    int       // unlinks tried and hoists done by this run
+	top      *os.Root
+	path     []string // the directories from the top root down to the current one
+	hoisted  bool     // a hoist was tried by this run
+}
+
+// spent reports whether the deadline is spent and this run already took its
+// first step. The first step is never refused, so every run makes progress
+// whatever its budget; a step that FAILED counts too (offload#31: a tree whose
+// every unlink fails is tried for at most one budget, not to its end).
+func (w *treeRemover) spent() bool {
+	return w.steps > 0 && !budgetNow().Before(w.deadline)
 }
 
 // remove removes name from r, a directory with everything in it or any other
@@ -120,6 +151,11 @@ type treeRemover struct {
 // r. It returns errBudget when the deadline is spent. Any other error is held
 // back until the siblings were tried, and the directory that holds it stays.
 func (w *treeRemover) remove(r *os.Root, name string) error {
+	if w.top == nil {
+		w.top = r
+		now := budgetNow()
+		w.hoistAt = now.Add(w.deadline.Sub(now) / 2)
+	}
 	fi, err := r.Lstat(name)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -130,12 +166,30 @@ func (w *treeRemover) remove(r *os.Root, name string) error {
 	if !fi.IsDir() {
 		return w.unlink(r, name)
 	}
-	_ = r.Chmod(name, 0o700)
+	now := budgetNow()
+	if w.steps > 0 && !now.Before(w.deadline) {
+		return errBudget
+	}
+	if w.steps == 0 && !now.Before(w.hoistAt) && w.hoist(name) {
+		return errBudget
+	}
+	perm := fi.Mode().Perm()
+	if perm&0o500 != 0o500 {
+		_ = r.Chmod(name, perm|0o700)
+	}
 	sr, err := openSubRoot(r, name)
 	if err != nil {
 		return r.RemoveAll(name)
 	}
+	if st, err := sr.Stat("."); err != nil || !os.SameFile(fi, st) {
+		sr.Close()
+		return fmt.Errorf("%s: changed while it was opened, left alone", name)
+	}
+	if perm&0o700 != 0o700 {
+		_ = sr.Chmod(".", perm|0o700)
+	}
 	ents, _ := fs.ReadDir(sr.FS(), ".")
+	w.path = append(w.path, name)
 	var first error
 	for _, e := range ents {
 		if err := w.remove(sr, e.Name()); err != nil {
@@ -148,6 +202,7 @@ func (w *treeRemover) remove(r *os.Root, name string) error {
 			}
 		}
 	}
+	w.path = w.path[:len(w.path)-1]
 	sr.Close()
 	if first != nil {
 		return first
@@ -155,16 +210,40 @@ func (w *treeRemover) remove(r *os.Root, name string) error {
 	return w.unlink(r, name)
 }
 
+// hoist renames the directory name, below the current path, to a fresh name
+// right below the tree's top, once per run, and reports whether it did. It does
+// nothing at the top or right below it, where a rename shortens no chain.
+func (w *treeRemover) hoist(name string) bool {
+	if w.hoisted || len(w.path) < 2 {
+		return false
+	}
+	w.hoisted = true
+	from := filepath.Join(append(append([]string(nil), w.path...), name)...)
+	for i := 0; i < 8; i++ {
+		// A name, not a budget: the wall clock, so a test clock counts budget reads only.
+		to := filepath.Join(w.path[0], fmt.Sprintf(".trimcut-%d-%d", time.Now().UnixNano(), i))
+		if _, err := w.top.Lstat(to); !errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if w.top.Rename(from, to) != nil {
+			return false
+		}
+		w.steps++
+		return true
+	}
+	return false
+}
+
 // unlink removes one file, symlink or empty directory, unless the deadline is
-// spent and this run already did its share.
+// spent and this run already took its first step.
 func (w *treeRemover) unlink(r *os.Root, name string) error {
-	if w.removed > 0 && !budgetNow().Before(w.deadline) {
+	if w.spent() {
 		return errBudget
 	}
+	w.steps++
 	if err := r.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	w.removed++
 	return nil
 }
 

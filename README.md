@@ -199,12 +199,19 @@ planted as a cache directory or entry is skipped, and listing and removal go
 through an `os.Root` on the cache, so a directory swapped for a link in
 between is refused); it lists at most 1048576 entries and stops after 30
 seconds, listing included, the next cleanup going on. The budget also bounds
-the unlinking inside one entry: an entry is removed bottom-up, one unlink at a
-time, each relative to an open directory (constant cost per step), and the
-clock is read before every unlink. A run cut by the budget keeps what it
-removed, so the entry is smaller and the next cleanup goes on from there; every
-run removes at least one entry whatever its budget, so a tree of any depth is
-gone after a bounded number of runs. After a cut the pressure trim stops (the
+the work inside one entry: an entry is removed bottom-up, one unlink at a
+time, each relative to an open directory, and the clock is read before every
+unlink and before descending into every directory (on macOS one step costs more
+the deeper it is, so the descent of a deep chain is charged too). A run that
+spends half its budget descending before its first unlink moves the directory
+it reached up to the top of the entry (a rename to `.trimcut-<n>`), which cuts
+the chain in two and leaves no chain deeper than half a budget of descent. A
+run cut by the budget keeps what it did, so the entry is smaller or shallower
+and the next cleanup goes on from there; every run takes at least one step
+whatever its budget, so a tree of any depth is gone after a bounded number of
+runs. A directory is listed only through a descriptor checked to be the one
+that was looked at, so a name swapped for a link to a sibling in between is
+refused. After a cut the pressure trim stops (the
 budget is its own) and the newer entries wait for the oldest to finish. The
 module and fuzz cache removals and a finished run's removal have the same 30
 second bound and the same progress. One descriptor is held per level of the

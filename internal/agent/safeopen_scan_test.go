@@ -160,6 +160,9 @@ var allowedPathFuncs = map[string]string{
 	"internal/agent os.Root.Name":      "the directory name the root was opened with",
 	"internal/agent os.Root.Remove":    "unlinks one name inside the root (a file, a link or an emptied directory); the root refuses escapes",
 	"internal/agent os.Root.RemoveAll": "removes a name inside the root; the root refuses escapes",
+	"internal/agent os.Root.Stat":      "metadata of the opened directory itself (\".\"), to check it is the one that was Lstat'ed",
+	"internal/agent os.SameFile":       "compares two FileInfo already read (device and inode); opens nothing",
+	"internal/agent os.Root.Rename":    "moves a directory of a tree being removed nearer its top, both names inside the root; the root refuses escapes",
 	"internal/agent io/fs.ReadDir":     "lists a directory of an os.Root's FS, which cannot leave the root",
 	"internal/cli debug/elf.Open":      "reads the header of the binary the user named",
 	// startbench: a benchmark the user runs on their own machine, on binaries they

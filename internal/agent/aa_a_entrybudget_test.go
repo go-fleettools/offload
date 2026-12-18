@@ -2,6 +2,7 @@ package agent
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -93,11 +94,39 @@ func TestPressureTrimBudgetBoundsTheWorkOfOneEntry(t *testing.T) {
 	}
 }
 
-// entrySize is the number of directories left in a chain entry: its levels and
-// the entry itself, or 0 once it is gone.
-func entrySize(t *testing.T, dir string) int {
+// treeWeight is the sum, over every directory left in the tree at dir (dir
+// included), of its depth plus one, or 0 once dir is gone. Both kinds of step
+// of a run lower it: an unlink removes a directory, a hoist moves a subtree
+// nearer the top. It walks with one os.Root per level, like deepChain.
+func treeWeight(t *testing.T, dir string) int {
 	t.Helper()
-	return chainDepth(t, dir) + 1
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0
+	}
+	defer r.Close()
+	return subWeight(t, r, 1)
+}
+
+func subWeight(t *testing.T, r *os.Root, depth int) int {
+	t.Helper()
+	ents, err := fs.ReadDir(r.FS(), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := depth
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		sr, err := r.OpenRoot(e.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		w += subWeight(t, sr, depth+1)
+		sr.Close()
+	}
+	return w
 }
 
 // A cut run keeps its progress (offload#31): consecutive runs finish the deep
@@ -123,9 +152,10 @@ func TestPressureTrimCutRunsFinishADeepEntryAndThenTheNewerOnes(t *testing.T) {
 	defer func() { pressureBudget = old }()
 	stepClock(t, time.Millisecond)
 
-	// About 140 unlinks a run, so 605 directories take about 5 runs; the bound
-	// only stops a loop, the strict progress below is the assertion.
-	prev := entrySize(t, deep) + entrySize(t, newer)
+	// About 70 levels of descent before a hoist, so the chain is cut into
+	// pieces first and the pieces are then removed; the bound only stops a
+	// loop, the strict progress below is the assertion.
+	prev := treeWeight(t, deep) + treeWeight(t, newer)
 	runs := 0
 	for run := 1; ; run++ {
 		if run > 700 {
@@ -139,9 +169,9 @@ func TestPressureTrimCutRunsFinishADeepEntryAndThenTheNewerOnes(t *testing.T) {
 		if !errors.Is(err, errBudget) {
 			t.Fatalf("run %d: %v", run, err)
 		}
-		left := entrySize(t, deep) + entrySize(t, newer)
+		left := treeWeight(t, deep) + treeWeight(t, newer)
 		if left >= prev {
-			t.Fatalf("run %d left %d directories, it was %d: a cut run made no progress", run, left, prev)
+			t.Fatalf("run %d left a tree weight of %d, it was %d: a cut run made no progress", run, left, prev)
 		}
 		prev = left
 	}
@@ -208,22 +238,22 @@ func TestRemoveWritableBudgetBoundsOneCallAndCutCallsFinishTheTree(t *testing.T)
 	if *n > 110 {
 		t.Fatalf("%d clock readings: the call went on far past its budget of 100", *n)
 	}
-	prev := chainDepth(t, tree)
-	if prev < 0 || prev >= 250 {
-		t.Fatalf("depth %d after a cut call: want the tree present and smaller than 250", prev)
+	if d := chainDepth(t, tree); d < 0 || d >= 250 {
+		t.Fatalf("depth %d after a cut call: want the tree present and smaller than 250", d)
 	}
+	prev := treeWeight(t, tree)
 	for call := 2; ; call++ {
-		if call > 20 {
-			t.Fatalf("still going after 20 cut calls, depth %d", chainDepth(t, tree))
+		if call > 60 {
+			t.Fatalf("still going after 60 cut calls, weight %d", treeWeight(t, tree))
 		}
 		if err := removeWritable(tree); err == nil {
 			break
 		} else if !errors.Is(err, errBudget) {
 			t.Fatalf("call %d: %v", call, err)
 		}
-		d := chainDepth(t, tree)
+		d := treeWeight(t, tree)
 		if d >= prev {
-			t.Fatalf("call %d left depth %d, it was %d: a cut call made no progress", call, d, prev)
+			t.Fatalf("call %d left weight %d, it was %d: a cut call made no progress", call, d, prev)
 		}
 		prev = d
 	}
@@ -351,13 +381,13 @@ func TestTreeRemoverCountsAFileAndReportsWhatItCannotStat(t *testing.T) {
 	}
 	defer r.Close()
 	w := treeRemover{deadline: time.Now().Add(time.Hour)}
-	if err := w.remove(r, "f"); err != nil || w.removed != 1 {
-		t.Fatalf("remove(file) = %v with %d unlinks, want nil and 1", err, w.removed)
+	if err := w.remove(r, "f"); err != nil || w.steps != 1 {
+		t.Fatalf("remove(file) = %v with %d steps, want nil and 1", err, w.steps)
 	}
 	var rerr error
 	noPanic(t, "remove of a name that is gone", func() { rerr = w.remove(r, "f") })
-	if rerr != nil || w.removed != 1 {
-		t.Fatalf("remove(gone) = %v with %d unlinks, want nil and still 1", rerr, w.removed)
+	if rerr != nil || w.steps != 1 {
+		t.Fatalf("remove(gone) = %v with %d steps, want nil and still 1", rerr, w.steps)
 	}
 	noPanic(t, "remove of a name outside the root", func() { rerr = w.remove(r, "../x") })
 	if rerr == nil {
@@ -365,8 +395,9 @@ func TestTreeRemoverCountsAFileAndReportsWhatItCannotStat(t *testing.T) {
 	}
 }
 
-// unlink: a name that vanished is a success that counts; any other failure is
-// reported and does not count.
+// unlink: a name that vanished is a success; any other failure is reported.
+// Both are steps of the run (offload#31: a failed unlink counts, so a tree
+// whose every unlink fails is tried for one budget, not to its end).
 func TestTreeRemoverUnlinkTellsAVanishedNameFromAFailure(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "full", "x"), 0o755); err != nil {
@@ -378,11 +409,148 @@ func TestTreeRemoverUnlinkTellsAVanishedNameFromAFailure(t *testing.T) {
 	}
 	defer r.Close()
 	w := treeRemover{deadline: time.Now().Add(time.Hour)}
-	if err := w.unlink(r, "gone"); err != nil || w.removed != 1 {
-		t.Fatalf("unlink(gone) = %v, %d unlinks; want nil, 1", err, w.removed)
+	if err := w.unlink(r, "gone"); err != nil || w.steps != 1 {
+		t.Fatalf("unlink(gone) = %v, %d steps; want nil, 1", err, w.steps)
 	}
-	if err := w.unlink(r, "full"); err == nil || w.removed != 1 {
-		t.Fatalf("unlink(non-empty dir) = %v, %d unlinks; want an error and still 1", err, w.removed)
+	if err := w.unlink(r, "full"); err == nil || errors.Is(err, errBudget) || w.steps != 2 {
+		t.Fatalf("unlink(non-empty dir) = %v, %d steps; want the failure and 2", err, w.steps)
+	}
+}
+
+// A run whose every unlink fails still reads its deadline after the first
+// attempt and stops there (offload#31, second review: counting successes only,
+// it never did, and tried the whole tree whatever its budget).
+func TestTreeRemoverFailingUnlinksStillMeetTheDeadline(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "full", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	stepClock(t, time.Millisecond)
+	w := treeRemover{deadline: time.Now().Add(3 * time.Millisecond)}
+	for i := 1; ; i++ {
+		if i > 40 {
+			t.Fatal("40 failed unlinks and the deadline was never met")
+		}
+		err := w.unlink(r, "full")
+		if errors.Is(err, errBudget) {
+			break
+		}
+		if err == nil {
+			t.Fatal("a non-empty directory was unlinked")
+		}
+	}
+}
+
+// A run that spent half its budget descending a chain before its first step
+// hoists the directory it reached to the top of the tree, and stops: the chain
+// is cut, nothing is lost, and the tree is lighter (offload#31, second review).
+func TestTreeRemoverHoistsADeepChainAtHalfTheBudget(t *testing.T) {
+	tree := filepath.Join(t.TempDir(), "t")
+	deepChain(t, tree, 100)
+	before := treeWeight(t, tree)
+	old := removeBudget
+	removeBudget = 40 * time.Millisecond
+	defer func() { removeBudget = old }()
+	stepClock(t, time.Millisecond)
+
+	if err := removeWritable(tree); !errors.Is(err, errBudget) {
+		t.Fatalf("error %v, want errBudget", err)
+	}
+	ents, err := os.ReadDir(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cut string
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), ".trimcut-") {
+			cut = e.Name()
+		}
+	}
+	if cut == "" {
+		t.Fatalf("no .trimcut- directory under the top: %v", ents)
+	}
+	d, c := chainDepth(t, tree), chainDepth(t, filepath.Join(tree, cut))
+	if d >= 30 || d < 2 {
+		t.Errorf("chain left at the top is %d deep, want it cut near half the budget (about 20)", d)
+	}
+	if d+1+c != 100 {
+		t.Errorf("%d levels above the cut, 1 hoisted, %d below it: %d, want the 100 levels all kept", d, c, d+1+c)
+	}
+	if after := treeWeight(t, tree); after >= before {
+		t.Errorf("weight %d after the hoist, %d before: want it lighter", after, before)
+	}
+}
+
+// With the real clock, one cut call costs about its budget whatever the depth
+// (offload#31, second review: on darwin the descent alone grows faster than the
+// depth, 7.9 s at depth 2000 for a 50 ms budget before the descent was charged).
+func TestRemoveWritableCutCallCostIsBoundedOnTheRealClock(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds deep chains")
+	}
+	old := removeBudget
+	removeBudget = 50 * time.Millisecond
+	defer func() { removeBudget = old }()
+	for _, depth := range []int{500, 1500} {
+		tree := filepath.Join(t.TempDir(), "t")
+		t0 := time.Now()
+		deepChain(t, tree, depth)
+		start := time.Now()
+		err := removeWritable(tree)
+		el := time.Since(start)
+		t.Logf("depth %d: built in %v, one call %v", depth, start.Sub(t0), el)
+		if err != nil && !errors.Is(err, errBudget) {
+			t.Fatalf("depth %d: %v", depth, err)
+		}
+		if el > 20*removeBudget {
+			t.Errorf("depth %d: one call took %v, more than 20 budgets of %v", depth, el, removeBudget)
+		}
+	}
+}
+
+// A directory swapped for a symlink to a sibling between its Lstat and its open
+// is refused: the descriptor is not the directory that was looked at, and the
+// sibling it leads to keeps its content (offload#31, second review).
+func TestTreeRemoverRefusesADirectorySwappedBeforeItsOpen(t *testing.T) {
+	dir := t.TempDir()
+	for _, p := range []string{"victim/x", "sib/keep"} {
+		if err := os.MkdirAll(filepath.Join(dir, "top", p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prev := openSubRoot
+	openSubRoot = func(r *os.Root, name string) (*os.Root, error) {
+		if name == "victim" {
+			if err := r.Rename("victim", "victim.old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Symlink("sib", "victim"); err != nil {
+				t.Skip("no symlinks:", err)
+			}
+		}
+		return prev(r, name)
+	}
+	t.Cleanup(func() { openSubRoot = prev })
+
+	// The walk is asked for victim alone, so whatever happens to sib happens
+	// through the swapped name.
+	r, err := os.OpenRoot(filepath.Join(dir, "top"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	w := treeRemover{deadline: time.Now().Add(time.Hour)}
+	err = w.remove(r, "victim")
+	if err == nil || !strings.Contains(err.Error(), "changed while it was opened") {
+		t.Errorf("remove = %v, want the refusal of the swapped directory", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "top", "sib", "keep")); err != nil {
+		t.Errorf("sib/keep: %v: the content of the sibling was removed through the swapped name", err)
 	}
 }
 
