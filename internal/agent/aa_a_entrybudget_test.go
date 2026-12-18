@@ -287,6 +287,18 @@ func TestTreeRemoverFallsBackWhenADirectoryCannotBeOpened(t *testing.T) {
 	}
 }
 
+// noPanic runs f and turns a panic into a test failure, so a guard that a
+// mutation removes is caught by this assertion, not by a crash of the suite.
+func noPanic(t *testing.T, what string, f func()) {
+	t.Helper()
+	defer func() {
+		if p := recover(); p != nil {
+			t.Fatalf("%s panicked instead of refusing: %v", what, p)
+		}
+	}()
+	f()
+}
+
 // A file is unlinked as one entry and counted; a name that is gone is not an
 // error; a name the root refuses is an error and never a crash.
 func TestTreeRemoverCountsAFileAndReportsWhatItCannotStat(t *testing.T) {
