@@ -151,17 +151,27 @@ func TestPressureTrimDoesNothingWhenFreeCannotBeRead(t *testing.T) {
 	}
 }
 
-func TestPressureTrimWithoutATargetOrReaderIsOff(t *testing.T) {
+func TestPressureTrimWithoutAPositiveTargetIsOff(t *testing.T) {
 	base := t.TempDir()
 	putEntry(t, base, "aa", "01-a", 100, time.Hour)
 	zero := func(string) (uint64, error) { return 0, nil }
-	for name, f := range map[string]func() error{
-		"no target": func() error { return trimGoCachePressure(base, zero, 0) },
-		"no reader": func() error { return trimGoCachePressure(base, nil, 1<<40) },
-	} {
-		if err := f(); err != nil || len(cacheLeft(t, base)) != 1 {
-			t.Fatalf("%s: err %v, entries %v", name, err, cacheLeft(t, base))
+	for _, target := range []int64{0, -1} { // a negative one must not wrap to a huge uint64
+		if err := trimGoCachePressure(base, zero, target); err != nil || len(cacheLeft(t, base)) != 1 {
+			t.Fatalf("target %d: err %v, entries %v", target, err, cacheLeft(t, base))
 		}
+	}
+}
+
+// A policy with a target but no reader (nothing can say how full the disk is)
+// leaves the cache alone.
+func TestGCWithATargetButNoReaderLeavesTheCache(t *testing.T) {
+	base := t.TempDir()
+	putEntry(t, base, "aa", "01-a", 100, 3*time.Hour)
+	if err := GC(base, time.Now(), GCPolicy{FreeTarget: 1 << 40}); err != nil {
+		t.Fatal(err)
+	}
+	if len(cacheLeft(t, base)) != 1 {
+		t.Fatal("the cache was trimmed without a free-space reader")
 	}
 }
 

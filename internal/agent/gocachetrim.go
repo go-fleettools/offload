@@ -75,7 +75,7 @@ func goCacheEntries(root string) []goCacheEntry {
 // that is a symlink is refused; the first removal error is returned and the
 // trim goes on.
 func trimGoCachePressure(base string, free func(string) (uint64, error), target int64) error {
-	if target <= 0 || free == nil {
+	if target <= 0 {
 		return nil
 	}
 	got, err := free(base)
