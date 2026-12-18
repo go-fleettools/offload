@@ -68,6 +68,52 @@ func stepClock(t *testing.T, step time.Duration) *int {
 	return n
 }
 
+// hoist moves nothing at the top of the tree or right below it, where no chain
+// is shortened, and at most once per run. It is the FIRST test of the package:
+// without the guard, a later test's walk hoists from the top, indexes an empty
+// path and kills the test binary before this assertion could run.
+func TestTreeRemoverHoistsOnlyBelowTheTopAndOncePerRun(t *testing.T) {
+	dir := t.TempDir()
+	for _, p := range []string{"t/x", "t/a/x", "t/a/y"} {
+		if err := os.MkdirAll(filepath.Join(dir, p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	// Right below the top first: this case does not crash without the guard,
+	// it moves t/x, so the assertion and not a panic says what the guard is for.
+	w := treeRemover{top: r, path: []string{"t"}}
+	if w.hoist("x") {
+		t.Error("hoist right below the top = true, want false")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "t", "x")); err != nil {
+		t.Errorf("t/x: %v: moved by a hoist right below the top", err)
+	}
+	w.path = []string{"t", "a"}
+	if !w.hoist("x") || w.steps != 1 {
+		t.Fatalf("hoist of t/a/x = false or %d steps, want true and 1", w.steps)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "t", "a", "x")); err == nil {
+		t.Error("t/a/x is still in place after its hoist")
+	}
+	if w.hoist("y") {
+		t.Error("a second hoist in the same run = true, want false")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "t", "a", "y")); err != nil {
+		t.Errorf("t/a/y: %v: moved by a second hoist", err)
+	}
+	top := treeRemover{top: r}
+	var ok bool
+	noPanic(t, "a hoist at the top", func() { ok = top.hoist("t") })
+	if ok {
+		t.Error("hoist at the top = true, want false")
+	}
+}
+
 // The time budget of the pressure trim bounds the work inside ONE entry, not
 // only the number of entries (offload#30): a deep chain is cut after about as
 // many unlinks as the budget allows, and reported. What it removed is gone.
@@ -475,50 +521,6 @@ func TestTreeRemoverDoesNotDescendPastTheDeadline(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "top", "a")); err == nil {
 		t.Error("top/a is still there: the run's first step was not taken")
-	}
-}
-
-// hoist moves nothing at the top of the tree or right below it, where no chain
-// is shortened, and at most once per run.
-func TestTreeRemoverHoistsOnlyBelowTheTopAndOncePerRun(t *testing.T) {
-	dir := t.TempDir()
-	for _, p := range []string{"t/x", "t/a/x", "t/a/y"} {
-		if err := os.MkdirAll(filepath.Join(dir, p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	r, err := os.OpenRoot(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-	// Right below the top first: this case does not crash without the guard,
-	// it moves t/x, so the assertion and not a panic says what the guard is for.
-	w := treeRemover{top: r, path: []string{"t"}}
-	if w.hoist("x") {
-		t.Error("hoist right below the top = true, want false")
-	}
-	if _, err := os.Lstat(filepath.Join(dir, "t", "x")); err != nil {
-		t.Errorf("t/x: %v: moved by a hoist right below the top", err)
-	}
-	w.path = []string{"t", "a"}
-	if !w.hoist("x") || w.steps != 1 {
-		t.Fatalf("hoist of t/a/x = false or %d steps, want true and 1", w.steps)
-	}
-	if _, err := os.Lstat(filepath.Join(dir, "t", "a", "x")); err == nil {
-		t.Error("t/a/x is still in place after its hoist")
-	}
-	if w.hoist("y") {
-		t.Error("a second hoist in the same run = true, want false")
-	}
-	if _, err := os.Lstat(filepath.Join(dir, "t", "a", "y")); err != nil {
-		t.Errorf("t/a/y: %v: moved by a second hoist", err)
-	}
-	top := treeRemover{top: r}
-	var ok bool
-	noPanic(t, "a hoist at the top", func() { ok = top.hoist("t") })
-	if ok {
-		t.Error("hoist at the top = true, want false")
 	}
 }
 
