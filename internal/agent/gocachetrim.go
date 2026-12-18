@@ -46,7 +46,7 @@ type goCacheEntry struct {
 // cut says the deadline stopped the listing.
 func listGoCache(root *os.Root, deadline time.Time) (es []goCacheEntry, cut bool) {
 	for i := 0; i < 256 && len(es) < pressureMaxEntries; i++ {
-		if !time.Now().Before(deadline) {
+		if !budgetNow().Before(deadline) {
 			return es, true
 		}
 		sub := fmt.Sprintf("%02x", i)
@@ -168,7 +168,10 @@ func (w *treeRemover) unlink(r *os.Root, name string) error {
 	return nil
 }
 
-// budgetNow is the clock of the walks inside one entry; tests substitute one
+// budgetNow is the ONE clock of the trim budgets (the pressure trim's deadline,
+// its listing, the check between entries, and the walks inside one entry):
+// reading two clocks against one deadline lets their drift decide the budget
+// (offload#31: a stepped test clock against time.Now() flaked). Tests substitute one
 // that advances by itself, to stop a walk at a known number of steps.
 var budgetNow = time.Now
 
@@ -207,7 +210,7 @@ func trimGoCachePressure(base string, free func(string) (uint64, error), target 
 	if target <= 0 {
 		return nil
 	}
-	deadline := time.Now().Add(pressureBudget)
+	deadline := budgetNow().Add(pressureBudget)
 	got, err := free(base)
 	if err != nil {
 		return fmt.Errorf("free space of %s: %w", base, err)
@@ -237,8 +240,12 @@ func trimGoCachePressure(base string, free func(string) (uint64, error), target 
 	if cut {
 		errs = append(errs, errBudget)
 	}
-	for _, e := range es {
-		if !time.Now().Before(deadline) {
+	// The deadline is not read before the first entry: a run whose listing spent
+	// the budget after finding an entry still removes something from it (the
+	// first unlink of an entry is never refused, see treeRemover), so every run
+	// that lists an entry makes progress.
+	for i, e := range es {
+		if i > 0 && !budgetNow().Before(deadline) {
 			if !cut {
 				errs = append(errs, errBudget)
 			}

@@ -75,7 +75,9 @@ func TestPressureTrimBudgetBoundsTheWorkOfOneEntry(t *testing.T) {
 	entry := filepath.Join(base, "gocache", "aa", "01-d")
 	deepChain(t, entry, 500)
 	old := pressureBudget
-	pressureBudget = 100 * time.Millisecond
+	// The listing reads the clock once per subdirectory (256), so the budget
+	// leaves about 140 readings for the unlinks.
+	pressureBudget = 400 * time.Millisecond
 	defer func() { pressureBudget = old }()
 	n := stepClock(t, time.Millisecond)
 
@@ -83,22 +85,31 @@ func TestPressureTrimBudgetBoundsTheWorkOfOneEntry(t *testing.T) {
 	if !errors.Is(err, errBudget) {
 		t.Fatalf("error %v, want errBudget: the budget ran out inside the entry", err)
 	}
-	if *n > 110 {
-		t.Fatalf("%d clock readings: the run went on far past its budget of 100", *n)
+	if *n > 410 {
+		t.Fatalf("%d clock readings: the run went on far past its budget of 400", *n)
 	}
 	if d := chainDepth(t, entry); d < 0 || d >= 500 {
 		t.Fatalf("depth %d after a cut run: want the entry present and smaller than 500", d)
 	}
 }
 
+// entrySize is the number of directories left in a chain entry: its levels and
+// the entry itself, or 0 once it is gone.
+func entrySize(t *testing.T, dir string) int {
+	t.Helper()
+	return chainDepth(t, dir) + 1
+}
+
 // A cut run keeps its progress (offload#31): consecutive runs finish the deep
 // entry and then reach the newer one behind it, which a cut entry must not
-// starve. Each run makes the oldest entry smaller.
+// starve. Each run makes what is left smaller. Progress is counted over both
+// entries: removing the last level of the deep entry stamps it with the time of
+// that removal, so the next run may start with the newer entry instead.
 func TestPressureTrimCutRunsFinishADeepEntryAndThenTheNewerOnes(t *testing.T) {
 	base := t.TempDir()
 	deep := filepath.Join(base, "gocache", "aa", "01-d")
 	newer := filepath.Join(base, "gocache", "aa", "02-d")
-	deepChain(t, deep, 150)
+	deepChain(t, deep, 600)
 	deepChain(t, newer, 3)
 	now := time.Now()
 	if err := os.Chtimes(deep, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
@@ -108,34 +119,60 @@ func TestPressureTrimCutRunsFinishADeepEntryAndThenTheNewerOnes(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := pressureBudget
-	pressureBudget = 100 * time.Millisecond
+	pressureBudget = 400 * time.Millisecond
 	defer func() { pressureBudget = old }()
 	stepClock(t, time.Millisecond)
 
-	// Every cut run removes at least one level, so 150 levels end within 400
-	// runs on any machine; the strict progress below is the real assertion.
-	prev := 150
+	// About 140 unlinks a run, so 605 directories take about 5 runs; the bound
+	// only stops a loop, the strict progress below is the assertion.
+	prev := entrySize(t, deep) + entrySize(t, newer)
+	runs := 0
 	for run := 1; ; run++ {
-		if run > 400 {
-			t.Fatalf("still going after 400 cut runs: deep %d, newer %d", chainDepth(t, deep), chainDepth(t, newer))
+		if run > 700 {
+			t.Fatalf("still going after 700 cut runs: deep %d, newer %d", chainDepth(t, deep), chainDepth(t, newer))
 		}
 		err := trimGoCachePressure(base, func(string) (uint64, error) { return 0, nil }, 1<<40)
+		runs = run
 		if err == nil {
 			break
 		}
 		if !errors.Is(err, errBudget) {
 			t.Fatalf("run %d: %v", run, err)
 		}
-		if d := chainDepth(t, deep); d >= prev {
-			t.Fatalf("run %d left the deep entry at depth %d, it was %d: a cut run made no progress", run, d, prev)
-		} else if d >= 0 {
-			prev = d
+		left := entrySize(t, deep) + entrySize(t, newer)
+		if left >= prev {
+			t.Fatalf("run %d left %d directories, it was %d: a cut run made no progress", run, left, prev)
 		}
+		prev = left
+	}
+	if runs < 3 {
+		t.Fatalf("finished in %d runs: the budget did not cut, so this test proved nothing", runs)
 	}
 	for _, p := range []string{deep, newer} {
 		if _, err := os.Lstat(p); err == nil {
 			t.Errorf("%s is still there after the runs", p)
 		}
+	}
+}
+
+// A run whose listing spent the budget after finding an entry still removes
+// something from it, or a cache whose listing outlasts the budget would never
+// shrink.
+func TestPressureTrimRemovesSomethingWhenTheListingSpentTheBudget(t *testing.T) {
+	base := t.TempDir()
+	entry := filepath.Join(base, "gocache", "00", "01-d")
+	deepChain(t, entry, 5)
+	old := pressureBudget
+	pressureBudget = 50 * time.Millisecond // the listing reads the clock 256 times
+	defer func() { pressureBudget = old }()
+	stepClock(t, time.Millisecond)
+
+	err := trimGoCachePressure(base, func(string) (uint64, error) { return 0, nil }, 1<<40)
+	if !errors.Is(err, errBudget) {
+		t.Fatalf("error %v, want errBudget: the listing was cut", err)
+	}
+	if d := chainDepth(t, entry); d < 0 || d >= 5 {
+		t.Fatalf("depth %d after the run: want the entry present and smaller than 5", d)
 	}
 }
 
