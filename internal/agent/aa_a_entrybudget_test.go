@@ -87,20 +87,20 @@ func TestTreeRemoverHoistsOnlyBelowTheTopAndOncePerRun(t *testing.T) {
 	// Right below the top first: this case does not crash without the guard,
 	// it moves t/x, so the assertion and not a panic says what the guard is for.
 	w := treeRemover{top: r, path: []string{"t"}}
-	if w.hoist("x") {
+	if w.hoist("x", lstat(t, dir, "t/x")) {
 		t.Error("hoist right below the top = true, want false")
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "t", "x")); err != nil {
 		t.Errorf("t/x: %v: moved by a hoist right below the top", err)
 	}
 	w.path = []string{"t", "a"}
-	if !w.hoist("x") || w.steps != 1 {
+	if !w.hoist("x", lstat(t, dir, "t/a/x")) || w.steps != 1 {
 		t.Fatalf("hoist of t/a/x = false or %d steps, want true and 1", w.steps)
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "t", "a", "x")); err == nil {
 		t.Error("t/a/x is still in place after its hoist")
 	}
-	if w.hoist("y") {
+	if w.hoist("y", lstat(t, dir, "t/a/y")) {
 		t.Error("a second hoist in the same run = true, want false")
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "t", "a", "y")); err != nil {
@@ -108,10 +108,88 @@ func TestTreeRemoverHoistsOnlyBelowTheTopAndOncePerRun(t *testing.T) {
 	}
 	top := treeRemover{top: r}
 	var ok bool
-	noPanic(t, "a hoist at the top", func() { ok = top.hoist("t") })
+	fi := lstat(t, dir, "t")
+	noPanic(t, "a hoist at the top", func() { ok = top.hoist("t", fi) })
 	if ok {
 		t.Error("hoist at the top = true, want false")
 	}
+}
+
+func lstat(t *testing.T, dir, rel string) fs.FileInfo {
+	t.Helper()
+	fi, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(rel)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi
+}
+
+// hoist moves nothing when the path from the top no longer names the directory
+// the descent reached: an ancestor swapped for a link to a sibling would make
+// the rename move the sibling's subtree (offload#31, third review, H2).
+func TestTreeRemoverHoistRefusesAPathThatNamesAnotherDirectory(t *testing.T) {
+	dir := t.TempDir()
+	for _, p := range []string{"t/a/x", "t/sib/x/keep"} {
+		if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(p)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reached := lstat(t, dir, "t/a/x")
+	if err := os.Rename(filepath.Join(dir, "t", "a"), filepath.Join(dir, "t", "a.old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("sib", filepath.Join(dir, "t", "a")); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	w := treeRemover{top: r, path: []string{"t", "a"}}
+	if w.hoist("x", reached) {
+		t.Error("hoist through a swapped ancestor = true, want false")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "t", "sib", "x", "keep")); err != nil {
+		t.Errorf("t/sib/x/keep: %v: the sibling's subtree was moved", err)
+	}
+}
+
+// A run whose first step was an unlink that FAILED still hoists a chain deeper
+// than half its budget: a failed unlink is no progress, and an entry that cannot
+// be unlinked, met before the chain, must not keep the chain whole run after run
+// (offload#31, third review, H1).
+func TestTreeRemoverHoistsAfterAFailedUnlink(t *testing.T) {
+	dir := t.TempDir()
+	tree := filepath.Join(dir, "t")
+	deepChain(t, tree, 100)
+	if err := os.MkdirAll(filepath.Join(dir, "full", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	stepClock(t, time.Millisecond)
+	w := treeRemover{deadline: time.Now().Add(40 * time.Millisecond), top: r}
+	w.hoistAt = budgetNow().Add(20 * time.Millisecond)
+	if err := w.unlink(r, "full"); err == nil {
+		t.Fatal("a non-empty directory was unlinked")
+	}
+	if err := w.remove(r, "t"); !errors.Is(err, errBudget) {
+		t.Fatalf("error %v, want errBudget", err)
+	}
+	ents, err := os.ReadDir(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), ".trimcut-") {
+			return
+		}
+	}
+	t.Errorf("no .trimcut- directory under the top after a failed first unlink: %v", ents)
 }
 
 // The time budget of the pressure trim bounds the work inside ONE entry, not

@@ -203,9 +203,11 @@ the work inside one entry: an entry is removed bottom-up, one unlink at a
 time, each relative to an open directory, and the clock is read before every
 unlink and before descending into every directory (on macOS one step costs more
 the deeper it is, so the descent of a deep chain is charged too). A run that
-spends half its budget descending before its first unlink moves the directory
-it reached up to the top of the entry (a rename to `.trimcut-<n>`), which cuts
-the chain in two and leaves no chain deeper than half a budget of descent. A
+spends half its budget descending before its first successful unlink (a
+failed one is no progress) moves the directory it reached up to the top of the
+entry (a rename to `.trimcut-<n>`, after checking that the path still names
+that directory), which cuts the chain in two and leaves no chain deeper than
+half a budget of descent. A
 run cut by the budget keeps what it did, so the entry is smaller or shallower
 and the next cleanup goes on from there; every run takes at least one step
 whatever its budget, so a tree of any depth is gone after a bounded number of

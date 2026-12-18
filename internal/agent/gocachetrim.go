@@ -114,7 +114,9 @@ func goCacheEntries(root string) []goCacheEntry {
 // per level cost more the deeper the level (measured 0.18 s for 1000 levels,
 // 0.8 to 1.3 s for 2000), so a deep enough chain spends the whole budget before
 // its first unlink. A run that spent HALF its budget descending before its
-// first step HOISTS the directory it stands on: it renames it, through the root
+// first SUCCESSFUL unlink HOISTS the directory it stands on (a failed unlink is
+// no progress: one entry that cannot be unlinked, met before the chain, must not
+// keep the chain whole run after run, offload#31 third review): it renames it, through the root
 // the run started from, to a fresh name right below the tree's top
 // (`.trimcut-<n>`), which cuts the chain it was on, and returns errBudget. So no
 // chain is left deeper than half a budget of descent, and a later run that
@@ -133,6 +135,7 @@ type treeRemover struct {
 	deadline time.Time
 	hoistAt  time.Time // half way from the start of the run to its deadline
 	steps    int       // unlinks tried and hoists done by this run
+	unlinked int       // unlinks that left the name gone
 	top      *os.Root
 	path     []string // the directories from the top root down to the current one
 	hoisted  bool     // a hoist was tried by this run
@@ -170,7 +173,7 @@ func (w *treeRemover) remove(r *os.Root, name string) error {
 	if w.steps > 0 && !now.Before(w.deadline) {
 		return errBudget
 	}
-	if w.steps == 0 && !now.Before(w.hoistAt) && w.hoist(name) {
+	if w.unlinked == 0 && !now.Before(w.hoistAt) && w.hoist(name, fi) {
 		return errBudget
 	}
 	perm := fi.Mode().Perm()
@@ -213,12 +216,22 @@ func (w *treeRemover) remove(r *os.Root, name string) error {
 // hoist renames the directory name, below the current path, to a fresh name
 // right below the tree's top, once per run, and reports whether it did. It does
 // nothing at the top or right below it, where a rename shortens no chain.
-func (w *treeRemover) hoist(name string) bool {
+//
+// The rename goes through the top root by path, so it first checks that the
+// path still names fi, the directory Lstat'ed through the descent's own
+// descriptors: an ancestor swapped for a link to a sibling during the descent
+// would otherwise move the sibling's subtree (offload#31, third review). The
+// window between that check and the rename stays; it is open to the user who
+// owns the cache only, and a hoist moves inside the tree, it deletes nothing.
+func (w *treeRemover) hoist(name string, fi fs.FileInfo) bool {
 	if w.hoisted || len(w.path) < 2 {
 		return false
 	}
 	w.hoisted = true
 	from := filepath.Join(append(append([]string(nil), w.path...), name)...)
+	if st, err := w.top.Lstat(from); err != nil || !os.SameFile(fi, st) {
+		return false
+	}
 	for i := 0; i < 8; i++ {
 		// A name, not a budget: the wall clock, so a test clock counts budget reads only.
 		to := filepath.Join(w.path[0], fmt.Sprintf(".trimcut-%d-%d", time.Now().UnixNano(), i))
@@ -244,6 +257,7 @@ func (w *treeRemover) unlink(r *os.Root, name string) error {
 	if err := r.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
+	w.unlinked++
 	return nil
 }
 
