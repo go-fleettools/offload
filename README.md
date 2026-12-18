@@ -199,11 +199,19 @@ planted as a cache directory or entry is skipped, and listing and removal go
 through an `os.Root` on the cache, so a directory swapped for a link in
 between is refused); it lists at most 1048576 entries and stops after 30
 seconds, listing included, the next cleanup going on. The budget also bounds
-the preparation walk inside one entry (a very deep directory chain is left
-whole and reported); the unlinking of an entry, once begun, is linear in its
-size and is not interrupted, and the module and fuzz cache removals and a
-finished run's removal have the same 30 second bound on that walk (a tree cut by
-it stays and a later cleanup goes on). If a re-read of the free
+the unlinking inside one entry: an entry is removed bottom-up, one unlink at a
+time, each relative to an open directory (constant cost per step), and the
+clock is read before every unlink. A run cut by the budget keeps what it
+removed, so the entry is smaller and the next cleanup goes on from there; every
+run removes at least one entry whatever its budget, so a tree of any depth is
+gone after a bounded number of runs. After a cut the pressure trim stops (the
+budget is its own) and the newer entries wait for the oldest to finish. The
+module and fuzz cache removals and a finished run's removal have the same 30
+second bound and the same progress. One descriptor is held per level of the
+tree being descended; if one cannot be opened, that directory is removed by
+`Root.RemoveAll`, which finishes but cannot be interrupted (on macOS its cost
+grows about quadratically with depth) and does not chmod, so a read-only
+subdirectory below it is reported. If a re-read of the free
 space fails it stops rather than remove blind. `--min-free-gb
 0` switches it off with the floor. It never removes the module cache or the
 fuzz corpus; those keep their own size and age bounds.

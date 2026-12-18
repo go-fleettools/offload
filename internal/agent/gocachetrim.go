@@ -92,35 +92,79 @@ func goCacheEntries(root string) []goCacheEntry {
 	return es
 }
 
-// makeTreeWritable gives the owner write access down a directory tree inside r
-// (the go command makes an executable entry's tree read-only), so RemoveAll can
-// unlink it. It stays inside r. It descends with one os.Root per level, so the
-// walk is linear in the number of directories whatever the depth, and it checks
-// the deadline at every directory: past it, it stops and returns errBudget,
-// leaving the entry whole (some directories already chmod'ed 0700, which the go
-// command does not mind) for the next GC.
-func makeTreeWritable(r *os.Root, name string, deadline time.Time) error {
-	if !budgetNow().Before(deadline) {
-		return errBudget
-	}
+// treeRemover removes trees inside an os.Root, post-order, under a deadline.
+//
+// Every directory is given mode 0700 before it is listed (the go command makes
+// an executable entry's tree, and the module cache, read-only), its contents are
+// removed, then the directory itself, so whatever a run has finished is gone for
+// good: a run cut by the deadline leaves a SMALLER tree, and the next run starts
+// from what is left. A tree of any depth is therefore removed after a bounded
+// number of cut runs (offload#30). The deadline is read before each unlink and
+// only after the first one of the run, so a run always makes progress, whatever
+// its budget. Descending, listing and chmod'ing are not counted: one descent
+// costs at most one open per level, and the cut is meant for the unlinking.
+//
+// It descends with one os.Root per level, so every step is relative to an open
+// directory and the cost of a step does not depend on the depth. That holds one
+// descriptor per level for the length of the descent; a level that cannot be
+// opened (the process is out of descriptors, or the directory went away) is
+// removed by Root.RemoveAll instead, which finishes but cannot be interrupted
+// and, on darwin, takes about the square of the depth of what it removes.
+type treeRemover struct {
+	deadline time.Time
+	removed  int // unlinks done by this run
+}
+
+// remove removes name from r, a directory with everything in it or any other
+// kind of entry itself (a symlink is unlinked, never followed). It stays inside
+// r. It returns errBudget when the deadline is spent. Any other error is held
+// back until the siblings were tried, and the directory that holds it stays.
+func (w *treeRemover) remove(r *os.Root, name string) error {
 	fi, err := r.Lstat(name)
-	if err != nil || !fi.IsDir() {
-		return nil
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !fi.IsDir() {
+		return w.unlink(r, name)
 	}
 	_ = r.Chmod(name, 0o700)
 	sr, err := openSubRoot(r, name)
 	if err != nil {
-		return nil
+		return r.RemoveAll(name)
 	}
-	defer sr.Close()
 	ents, _ := fs.ReadDir(sr.FS(), ".")
+	var first error
 	for _, e := range ents {
-		if e.IsDir() {
-			if err := makeTreeWritable(sr, e.Name(), deadline); err != nil {
+		if err := w.remove(sr, e.Name()); err != nil {
+			if errors.Is(err, errBudget) {
+				sr.Close()
 				return err
+			}
+			if first == nil {
+				first = err
 			}
 		}
 	}
+	sr.Close()
+	if first != nil {
+		return first
+	}
+	return w.unlink(r, name)
+}
+
+// unlink removes one file, symlink or empty directory, unless the deadline is
+// spent and this run already did its share.
+func (w *treeRemover) unlink(r *os.Root, name string) error {
+	if w.removed > 0 && !budgetNow().Before(w.deadline) {
+		return errBudget
+	}
+	if err := r.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	w.removed++
 	return nil
 }
 
@@ -145,10 +189,8 @@ func removeGoCacheEntry(root *os.Root, e goCacheEntry, deadline time.Time) error
 		return err
 	}
 	defer sr.Close()
-	if err := makeTreeWritable(sr, e.name, deadline); err != nil {
-		return err
-	}
-	return sr.RemoveAll(e.name)
+	w := treeRemover{deadline: deadline}
+	return w.remove(sr, e.name)
 }
 
 // trimGoCachePressure removes build cache entries, oldest modification time
@@ -203,7 +245,7 @@ func trimGoCachePressure(base string, free func(string) (uint64, error), target 
 			break
 		}
 		if err := removeGoCacheEntry(root, e, deadline); err != nil {
-			if errors.Is(err, errBudget) { // spent inside one entry, which is left whole
+			if errors.Is(err, errBudget) { // spent inside one entry: what was removed stays removed, and the budget is the trim's, so the rest waits for the next GC
 				if !cut {
 					errs = append(errs, err)
 				}
