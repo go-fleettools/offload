@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -442,5 +443,85 @@ func TestListGoCacheStopsAtItsDeadline(t *testing.T) {
 	es, cut = listGoCache(r, time.Now().Add(time.Hour))
 	if cut || len(es) != 1 {
 		t.Fatalf("cut %v, %d entries with time to spare", cut, len(es))
+	}
+}
+
+// A directory swapped for a link to ANOTHER directory of the cache (which the
+// root would follow) is refused all the same, and what it points at is kept.
+func TestPressureTrimDoesNotFollowALinkInsideTheCache(t *testing.T) {
+	base := t.TempDir()
+	putEntry(t, base, "aa", "01-a", 100, 50*time.Hour)
+	kept := putEntry(t, base, "zz", "01-a", 100, 60*time.Hour) // zz is no cache subdirectory
+	afterGoCacheList = func() {
+		d := filepath.Join(base, "gocache", "aa")
+		if err := os.RemoveAll(d); err != nil {
+			t.Error(err)
+		}
+		if err := os.Symlink("zz", d); err != nil {
+			t.Error(err)
+		}
+	}
+	defer func() { afterGoCacheList = nil }()
+	if err := trimGoCachePressure(base, func(string) (uint64, error) { return 0, nil }, 1<<40); err == nil {
+		t.Error("the swapped directory raised no error")
+	}
+	if _, err := os.Lstat(kept); err != nil {
+		t.Fatalf("an entry reached through the swapped link was removed: %v", err)
+	}
+}
+
+// A subdirectory that cannot be opened any more is an error, not a crash.
+func TestPressureTrimReportsASubdirectoryThatCannotBeOpened(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("permission bits do not stop this user")
+	}
+	base := t.TempDir()
+	putEntry(t, base, "aa", "01-a", 100, 50*time.Hour)
+	d := filepath.Join(base, "gocache", "aa")
+	afterGoCacheList = func() {
+		if err := os.Chmod(d, 0); err != nil {
+			t.Error(err)
+		}
+	}
+	defer func() { afterGoCacheList = nil; _ = os.Chmod(d, 0o755) }()
+	if err := trimGoCachePressure(base, func(string) (uint64, error) { return 0, nil }, 1<<40); err == nil {
+		t.Error("an unopenable subdirectory raised no error")
+	}
+}
+
+// A missing cache directory is an error, not a crash.
+func TestPressureTrimReportsAMissingCache(t *testing.T) {
+	base := t.TempDir()
+	if err := trimGoCachePressure(base, func(string) (uint64, error) { return 0, nil }, 1<<40); err == nil {
+		t.Error("a missing gocache raised no error")
+	}
+}
+
+// goCacheEntries of a directory that is not there lists nothing.
+func TestGoCacheEntriesOfAMissingDirectoryIsEmpty(t *testing.T) {
+	if es := goCacheEntries(filepath.Join(t.TempDir(), "none")); len(es) != 0 {
+		t.Fatalf("%d entries from a missing directory", len(es))
+	}
+}
+
+// makeTreeWritable leaves a plain file alone and ignores a missing name.
+func TestMakeTreeWritableTouchesOnlyDirectories(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("permission bits")
+	}
+	dir := t.TempDir()
+	f := filepath.Join(dir, "f")
+	if err := os.WriteFile(f, nil, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	makeTreeWritable(r, "f")
+	makeTreeWritable(r, "missing")
+	if fi, _ := os.Lstat(f); fi.Mode().Perm() != 0o400 {
+		t.Fatalf("a regular file was chmodded to %v", fi.Mode().Perm())
 	}
 }
