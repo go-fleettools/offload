@@ -446,6 +446,78 @@ func TestTreeRemoverFailingUnlinksStillMeetTheDeadline(t *testing.T) {
 	}
 }
 
+// A run that took its first step and then meets its deadline before a
+// directory does not descend into it: the deadline is charged to the descent,
+// not only to the unlinks at its bottom (offload#31, second review).
+func TestTreeRemoverDoesNotDescendPastTheDeadline(t *testing.T) {
+	dir := t.TempDir()
+	deepChain(t, filepath.Join(dir, "top", "b"), 10)
+	if err := os.WriteFile(filepath.Join(dir, "top", "a"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opens := 0
+	prev := openSubRoot
+	openSubRoot = func(r *os.Root, name string) (*os.Root, error) { opens++; return prev(r, name) }
+	t.Cleanup(func() { openSubRoot = prev })
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	// Readings: 1 the start of the run, 2 before top, 3 before b, which is past.
+	stepClock(t, time.Millisecond)
+	w := treeRemover{deadline: time.Now().Add(2500 * time.Microsecond)}
+	if err := w.remove(r, "top"); !errors.Is(err, errBudget) {
+		t.Fatalf("error %v, want errBudget", err)
+	}
+	if opens != 1 {
+		t.Errorf("%d directories opened, want top alone: the run descended into b after its deadline", opens)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "top", "a")); err == nil {
+		t.Error("top/a is still there: the run's first step was not taken")
+	}
+}
+
+// hoist moves nothing at the top of the tree or right below it, where no chain
+// is shortened, and at most once per run.
+func TestTreeRemoverHoistsOnlyBelowTheTopAndOncePerRun(t *testing.T) {
+	dir := t.TempDir()
+	for _, p := range []string{"t/x", "t/a/x", "t/a/y"} {
+		if err := os.MkdirAll(filepath.Join(dir, p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	w := treeRemover{top: r}
+	var ok bool
+	noPanic(t, "a hoist at the top", func() { ok = w.hoist("t") })
+	if ok {
+		t.Error("hoist at the top = true, want false")
+	}
+	w.path = []string{"t"}
+	noPanic(t, "a hoist right below the top", func() { ok = w.hoist("x") })
+	if ok {
+		t.Error("hoist right below the top = true, want false")
+	}
+	w.path = []string{"t", "a"}
+	if !w.hoist("x") || w.steps != 1 {
+		t.Fatalf("hoist of t/a/x = false or %d steps, want true and 1", w.steps)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "t", "a", "x")); err == nil {
+		t.Error("t/a/x is still in place after its hoist")
+	}
+	if w.hoist("y") {
+		t.Error("a second hoist in the same run = true, want false")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "t", "a", "y")); err != nil {
+		t.Errorf("t/a/y: %v: moved by a second hoist", err)
+	}
+}
+
 // A run that spent half its budget descending a chain before its first step
 // hoists the directory it reached to the top of the tree, and stops: the chain
 // is cut, nothing is lost, and the tree is lighter (offload#31, second review).
