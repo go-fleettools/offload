@@ -19,18 +19,6 @@ import (
 	"testing"
 )
 
-// noPanic runs f and turns a panic into a test failure, so a guard that a
-// mutation removes is caught by this assertion, not by a crash of the suite.
-func noPanic(t *testing.T, what string, f func()) {
-	t.Helper()
-	defer func() {
-		if p := recover(); p != nil {
-			t.Fatalf("%s panicked instead of refusing: %v", what, p)
-		}
-	}()
-	f()
-}
-
 // A base whose parent cannot be opened (here a regular file) is refused with the
 // open's error, never walked with no Root.
 func TestOpenParentRootRefusesABaseWhoseParentCannotBeOpened(t *testing.T) {

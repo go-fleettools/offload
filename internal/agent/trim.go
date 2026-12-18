@@ -114,17 +114,33 @@ var removeTree = removeWritable
 
 // removeWritable removes a tree whose directories may be read-only (the module
 // cache is created 0555).
+//
+// It removes bottom-up through an os.Root on the parent (see treeRemover), and
+// stops after removeBudget with errBudget (offload#30: a path walk that
+// resolved its whole path again at every level took 11 s at depth 500, and the
+// trims run with every core lock held). What a run removed stays removed, so a
+// tree cut by the budget is SMALLER and the next call goes on from there: a tree
+// of any depth is gone after a bounded number of calls, each of which removes at
+// least one entry. Callers: the module and fuzz cache trims (the unit is tried
+// again by the next GC, and a cache unit missing, partial or present is a valid
+// cache: the go command re-downloads what it lacks), and the removal of a
+// finished run's directory (what is left is smaller, and the next
+// call for the same path, from the age and size caps of a later GC, goes on).
 func removeWritable(path string) error {
-	_ = safeWalk(path, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() {
-			// before the walk lists it: a directory at mode 0000 cannot be listed
-			// (or opened) until its mode is reset by name.
-			makeRemovable(path, p)
+	pr, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) { // no parent, nothing to remove
+			return nil
 		}
-		return nil
-	})
-	return os.RemoveAll(path)
+		return err
+	}
+	defer pr.Close()
+	w := treeRemover{deadline: budgetNow().Add(removeBudget)}
+	return w.remove(pr, filepath.Base(path))
 }
+
+// removeBudget bounds one call of removeWritable.
+var removeBudget = 30 * time.Second
 
 // maxTreeEntries bounds the walk of one tree; a tree with more entries reports
 // the largest size, so every cap reads it as over.

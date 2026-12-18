@@ -504,14 +504,29 @@ func TestGoCacheEntriesOfAMissingDirectoryIsEmpty(t *testing.T) {
 	}
 }
 
-// makeTreeWritable leaves a plain file alone and ignores a missing name.
-func TestMakeTreeWritableTouchesOnlyDirectories(t *testing.T) {
+// treeRemover removes a read-only file, ignores a missing name, and unlinks a
+// symlink to a directory without following it: the directory it points to, and
+// its mode, are untouched.
+func TestTreeRemoverUnlinksAFileAndALinkAndIgnoresAMissingName(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("permission bits")
+		t.Skip("permission bits and symlinks")
 	}
 	dir := t.TempDir()
-	f := filepath.Join(dir, "f")
-	if err := os.WriteFile(f, nil, 0o400); err != nil {
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "keep"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(outside, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(outside, 0o700) })
+	if err := os.WriteFile(filepath.Join(dir, "f"), nil, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "l")); err != nil {
 		t.Fatal(err)
 	}
 	r, err := os.OpenRoot(dir)
@@ -519,9 +534,21 @@ func TestMakeTreeWritableTouchesOnlyDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	makeTreeWritable(r, "f")
-	makeTreeWritable(r, "missing")
-	if fi, _ := os.Lstat(f); fi.Mode().Perm() != 0o400 {
-		t.Fatalf("a regular file was chmodded to %v", fi.Mode().Perm())
+	w := treeRemover{deadline: time.Now().Add(time.Hour)}
+	for _, name := range []string{"f", "l", "missing"} {
+		if err := w.remove(r, name); err != nil {
+			t.Fatalf("remove(%s) = %v", name, err)
+		}
+	}
+	for _, name := range []string{"f", "l"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			t.Errorf("%s was not removed", name)
+		}
+	}
+	if fi, err := os.Stat(outside); err != nil || fi.Mode().Perm() != 0o500 {
+		t.Errorf("the link target is %v, %v: the removal followed the link", fi, err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "keep")); err != nil {
+		t.Errorf("the link target lost a file: %v", err)
 	}
 }
