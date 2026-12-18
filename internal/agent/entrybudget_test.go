@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -275,11 +276,121 @@ func TestTreeRemoverFallsBackWhenADirectoryCannotBeOpened(t *testing.T) {
 	w := treeRemover{deadline: time.Now().Add(time.Hour)}
 	if err := w.remove(r, "."); err == nil {
 		t.Error("remove = nil, want the error of the fallback on a read-only subdirectory")
+	} else if !strings.Contains(err.Error(), "bad") {
+		t.Errorf("remove = %v, want the error of bad itself, held back until its siblings were tried", err)
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "bad", "inner", "f")); err != nil {
 		t.Errorf("bad/inner/f: %v: the walk went on into a directory it could not open", err)
 	}
 	if _, err := os.Lstat(good); err == nil {
 		t.Error("good was not removed: the sibling of the unopenable directory must still go")
+	}
+}
+
+// A file is unlinked as one entry and counted; a name that is gone is not an
+// error; a name the root refuses is an error and never a crash.
+func TestTreeRemoverCountsAFileAndReportsWhatItCannotStat(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	w := treeRemover{deadline: time.Now().Add(time.Hour)}
+	if err := w.remove(r, "f"); err != nil || w.removed != 1 {
+		t.Fatalf("remove(file) = %v with %d unlinks, want nil and 1", err, w.removed)
+	}
+	if err := w.remove(r, "f"); err != nil || w.removed != 1 {
+		t.Fatalf("remove(gone) = %v with %d unlinks, want nil and still 1", err, w.removed)
+	}
+	var rerr error
+	noPanic(t, "remove of a name outside the root", func() { rerr = w.remove(r, "../x") })
+	if rerr == nil {
+		t.Fatal("remove(../x) = nil, want the refusal of the root")
+	}
+}
+
+// unlink: a name that vanished is a success that counts; any other failure is
+// reported and does not count.
+func TestTreeRemoverUnlinkTellsAVanishedNameFromAFailure(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "full", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	w := treeRemover{deadline: time.Now().Add(time.Hour)}
+	if err := w.unlink(r, "gone"); err != nil || w.removed != 1 {
+		t.Fatalf("unlink(gone) = %v, %d unlinks; want nil, 1", err, w.removed)
+	}
+	if err := w.unlink(r, "full"); err == nil || w.removed != 1 {
+		t.Fatalf("unlink(non-empty dir) = %v, %d unlinks; want an error and still 1", err, w.removed)
+	}
+}
+
+// A cut stops the walk at once: the siblings still to go are not visited, so
+// the clock is not read once more for each of them.
+func TestTreeRemoverStopsAtTheCutWithoutVisitingTheSiblings(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 40; i++ {
+		if err := os.WriteFile(filepath.Join(dir, string(rune('a'+i%26))+string(rune('a'+i/26))), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	n := stepClock(t, time.Millisecond)
+	w := treeRemover{deadline: time.Now().Add(3 * time.Millisecond)}
+	if err := w.remove(r, "."); !errors.Is(err, errBudget) {
+		t.Fatalf("error %v, want errBudget", err)
+	}
+	if *n > 6 {
+		t.Fatalf("%d clock readings after a cut at 3: the walk went on through the siblings", *n)
+	}
+}
+
+// removeWritable: a missing path or parent is nothing to do; a parent that is
+// not a directory is an error; a link is removed and its target is not.
+func TestRemoveWritableMissingParentLinkAndBadParent(t *testing.T) {
+	dir := t.TempDir()
+	if err := removeWritable(filepath.Join(dir, "no", "such")); err != nil {
+		t.Errorf("missing parent: %v, want nil", err)
+	}
+	if err := removeWritable(filepath.Join(dir, "none")); err != nil {
+		t.Errorf("missing path: %v, want nil", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	noPanic(t, "removeWritable under a file", func() { err = removeWritable(filepath.Join(dir, "file", "x")) })
+	if err == nil {
+		t.Error("a parent that is a file: nil, want an error")
+	}
+	target := filepath.Join(dir, "target")
+	if e := os.MkdirAll(filepath.Join(target, "keep"), 0o755); e != nil {
+		t.Fatal(e)
+	}
+	link := filepath.Join(dir, "link")
+	if e := os.Symlink(target, link); e != nil {
+		t.Skip("no symlinks:", e)
+	}
+	if e := removeWritable(link); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := os.Lstat(link); e == nil {
+		t.Error("the link is still there")
+	}
+	if _, e := os.Lstat(filepath.Join(target, "keep")); e != nil {
+		t.Errorf("the target of the link was touched: %v", e)
 	}
 }

@@ -159,6 +159,7 @@ var allowedPathFuncs = map[string]string{
 	"internal/agent os.Root.FS":        "read-only view of the root, used to list a directory",
 	"internal/agent os.Root.Close":     "closes the root",
 	"internal/agent os.Root.Name":      "the directory name the root was opened with",
+	"internal/agent os.Root.Remove":    "unlinks one name inside the root (a file, a link or an emptied directory); the root refuses escapes",
 	"internal/agent os.Root.RemoveAll": "removes a name inside the root; the root refuses escapes",
 	"internal/agent io/fs.ReadDir":     "lists a directory of an os.Root's FS, which cannot leave the root",
 	"internal/cli debug/elf.Open":      "reads the header of the binary the user named",

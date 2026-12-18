@@ -127,18 +127,11 @@ var removeTree = removeWritable
 // finished run's directory (what is left is smaller, and the next
 // call for the same path, from the age and size caps of a later GC, goes on).
 func removeWritable(path string) error {
-	fi, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if !fi.IsDir() { // a file, or a link, which is removed and never followed
-		return os.RemoveAll(path)
-	}
 	pr, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) { // no parent, nothing to remove
+			return nil
+		}
 		return err
 	}
 	defer pr.Close()
