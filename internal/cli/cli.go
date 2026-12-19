@@ -153,6 +153,7 @@ func NewRoot(d Deps) *cobra.Command {
 		RunE:               func(cmd *cobra.Command, args []string) error { return runSetup(cmd, d, args) },
 	})
 	addStartbench(root, d)
+	addHook(root)
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
 		Short: "Print the version",

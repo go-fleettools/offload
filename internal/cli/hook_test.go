@@ -1,0 +1,223 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestJudge(t *testing.T) {
+	for _, c := range []struct {
+		cmd  string
+		want string // "" = allowed, else a word the refusal must hold
+	}{
+		// whole suites
+		{"go test ./...", "offload test ./..."},
+		{"go test .", "offload test ."},
+		{"gotest ./...", "offload test ./..."},
+		{"go test -count=1 -race ./...", "whole suite"},
+		{"cd x && go test ./... </dev/null > out.txt 2>&1", "whole suite"},
+		{"GOMAXPROCS=4 go test ./...", "whole suite"},
+		{"timeout 600 go test ./...", "whole suite"},
+		{"nice -n 10 go test ./...", "whole suite"},
+		{"env -i go test ./...", "whole suite"},
+		{"/usr/local/go/bin/go test ./...", "whole suite"},
+		{"go -C sub test ./...", "whole suite"},
+		{"git status; go test ./...", "whole suite"},
+		{"(go test ./...)", "whole suite"},
+		{"go vet . && go test .", "whole suite"},
+		// benchmarks and fuzzing
+		{"go test -run '^$' -bench . ./...", "offload bench"},
+		{"go test -bench=Foo -run X .", "offload bench"},
+		{"gotest -run Foo -test.bench=. .", "offload bench"},
+		{"go test -run=XXX -fuzz FuzzParse .", "offload fuzz"},
+		// mutation sweeps
+		{"mutsweep -diff origin/main", "mutation sweep"},
+		{"~/.local/bin/mutsweep -timeout 15m -diff origin/main -- go test ./...", "mutation sweep"},
+		{"mutsweep -diff origin/main -unread-exit 71-77 -- offload test -failfast ./...", ""},
+		{"mutsweep -diff origin/main -- ~/.local/bin/offload test ./...", ""},
+		{"mutsweep -h", ""},
+		// light or remote: allowed
+		{"go test -run TestFoo .", ""},
+		{"gotest -run 'TestA|TestB' -v .", ""},
+		{"go test -run=TestFoo -bench=^$ .", ""},
+		{"go test -c -o x.test .", ""},
+		{"go test -list . ./...", ""},
+		{"go test -h", ""},
+		{`go test -exec "offload exec" ./...`, ""},
+		{"go test -exec=offload\\ exec ./...", ""},
+		{"offload test ./...", ""},
+		{"offload bench -bench . .", ""},
+		{"go build ./...", ""},
+		{"go vet ./...", ""},
+		{"echo 'go test ./...'", ""},
+		{"git commit -m \"go test ./...\"", ""},
+		{"gofmt -l .", ""},
+		{"", ""},
+	} {
+		got := Judge(c.cmd)
+		switch {
+		case c.want == "" && got != "":
+			t.Errorf("Judge(%q) refused, want allowed: %s", c.cmd, got)
+		case c.want != "" && got == "":
+			t.Errorf("Judge(%q) allowed, want a refusal naming %q", c.cmd, c.want)
+		case c.want != "" && !strings.Contains(got, c.want):
+			t.Errorf("Judge(%q) = %q, want it to name %q", c.cmd, got, c.want)
+		}
+	}
+}
+
+func TestSegments(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want string
+	}{
+		{`a b; c`, `[a b] [c]`},
+		{`a 'b c' "d \" e" f\ g`, `[a b c d " e f g]`},
+		{"a \\\nb", `[a b]`},
+		{`a && b || c | d & e`, `[a] [b] [c] [d] [e]`},
+		{`a 'unterminated`, `[a unterminated]`},
+		{`a ''`, `[a ]`},
+		{"(a)\nb", `[a] [b]`},
+	} {
+		var parts []string
+		for _, s := range segments(c.in) {
+			parts = append(parts, "["+strings.Join(s, " ")+"]")
+		}
+		if got := strings.Join(parts, " "); got != c.want {
+			t.Errorf("segments(%q) = %s, want %s", c.in, got, c.want)
+		}
+	}
+}
+
+func TestStripPrefix(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"A=1 B=2 go", "go"},
+		{"timeout -k 5 60 go", "go"},
+		{"nice -5 go", "go"},
+		{"nice go", "go"},
+		{"command exec nohup time go", "go"},
+		{"1A=x go", "1A=x go"},
+		{"=x go", "=x go"},
+		{"timeout", ""},
+	} {
+		if got := strings.Join(stripPrefix(strings.Fields(c.in)), " "); got != c.want {
+			t.Errorf("stripPrefix(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func hookRun(t *testing.T, ev any) string {
+	t.Helper()
+	in, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	root := NewRoot(Deps{})
+	root.SetArgs([]string{"hook"})
+	root.SetIn(bytes.NewReader(in))
+	root.SetOut(&out)
+	root.SetErr(&out)
+	if err := root.Execute(); err != nil {
+		t.Fatalf("hook: %v", err)
+	}
+	return out.String()
+}
+
+func bashEvent(cwd, command string) map[string]any {
+	return map[string]any{
+		"tool_name": "Bash", "cwd": cwd, "hook_event_name": "PreToolUse",
+		"tool_input": map[string]any{"command": command},
+	}
+}
+
+func TestHookRefusesWithDecision(t *testing.T) {
+	out := hookRun(t, bashEvent(t.TempDir(), "go test ./..."))
+	var got struct {
+		H hookDecision `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("output %q: %v", out, err)
+	}
+	if got.H.HookEventName != "PreToolUse" || got.H.PermissionDecision != "deny" ||
+		!strings.Contains(got.H.PermissionDecisionReason, "offload test ./...") {
+		t.Fatalf("decision = %+v", got.H)
+	}
+}
+
+func TestHookAllows(t *testing.T) {
+	for name, ev := range map[string]any{
+		"light":     bashEvent(t.TempDir(), "go test -run TestX ."),
+		"not bash":  map[string]any{"tool_name": "Read", "tool_input": map[string]any{"command": "go test ./..."}},
+		"no input":  map[string]any{"tool_name": "Bash"},
+		"remote":    bashEvent("", "offload test ./..."),
+		"no module": bashEvent("", "go vet ."),
+	} {
+		if out := hookRun(t, ev); out != "" {
+			t.Errorf("%s: output %q, want none (allowed)", name, out)
+		}
+	}
+}
+
+func TestHookUnreadableEventIsAllowed(t *testing.T) {
+	var out bytes.Buffer
+	root := NewRoot(Deps{})
+	root.SetArgs([]string{"hook"})
+	root.SetIn(strings.NewReader("{not json"))
+	root.SetOut(&out)
+	if err := root.Execute(); err != nil || out.Len() != 0 {
+		t.Fatalf("err %v, output %q; want allowed in silence", err, out.String())
+	}
+}
+
+func TestHookWaiver(t *testing.T) {
+	mod := t.TempDir()
+	sub := filepath.Join(mod, "a", "b")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(mod, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module x\n")
+
+	if out := hookRun(t, bashEvent(sub, "go test ./...")); out == "" {
+		t.Fatal("module without waiver: allowed, want refused")
+	}
+	write(WaiverFile, "")
+	if out := hookRun(t, bashEvent(sub, "go test ./...")); out == "" {
+		t.Fatal("empty waiver: allowed, want refused (the reason is the waiver)")
+	}
+	write(WaiverFile, "cgo on AppKit: needs macOS\n")
+	if out := hookRun(t, bashEvent(sub, "go test ./...")); out != "" {
+		t.Fatalf("waived module: refused %q", out)
+	}
+
+	// A waiver above the module root belongs to another module.
+	inner := filepath.Join(mod, "inner")
+	if err := os.MkdirAll(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inner, "go.mod"), []byte("module y\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out := hookRun(t, bashEvent(inner, "go test ./...")); out == "" {
+		t.Fatal("nested module: inherited its parent's waiver")
+	}
+}
+
+func TestWaiverOutsideAnyModule(t *testing.T) {
+	if w := waiver(t.TempDir()); w != "" {
+		t.Fatalf("waiver = %q, want none", w)
+	}
+	if w := waiver(""); w != "" {
+		t.Fatalf("waiver(\"\") = %q", w)
+	}
+}

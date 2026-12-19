@@ -40,6 +40,35 @@ Offload flags: `--host` (default `$OFFLOAD_HOST` or `fractal`), `--cores N`
 `--min-free-gb X` (default 5; 0 switches the check off), `--go VERSION`,
 `--env NAME=VALUE`, `--pass NAME`, `--agent-binary PATH`, `-v`.
 
+## Hook: keep heavy runs off the workstation
+
+`offload hook` is a Claude Code `PreToolUse` hook for the `Bash` tool. It reads
+the hook event on stdin and refuses, naming the `offload` command to run
+instead:
+
+- a whole test suite (`go test` or `gotest` without `-run`) → `offload test`;
+- a benchmark (`-bench` other than `^$`) → `offload bench`;
+- a fuzz run (`-fuzz`) → `offload fuzz`;
+- `mutsweep` without an `offload` runner after `--` →
+  `mutsweep ... -unread-exit 71-77 -- offload test -failfast ./...`.
+
+`-h`, `-c`, `-list`, `-exec offload …` and a `-run` selection stay local. The
+command is split on `;`, `&`, `|` and newlines, and leading `NAME=value`,
+`env`, `time`, `nohup`, `nice`, `timeout`, `command` and `exec` are looked
+through. An event it cannot read is allowed: a refusal is a verdict, not a
+failure mode.
+
+```json
+{"hooks": {"PreToolUse": [
+  {"matcher": "Bash", "hooks": [{"type": "command", "command": "offload hook"}]}
+]}}
+```
+
+A module whose tests must run locally (they drive macOS, a GPU, a display)
+commits a non-empty `.offload-local` at its root; its first line is the
+reason. The waiver covers that module only: a nested module with its own
+`go.mod` does not inherit it.
+
 ## Start-up benchmark
 
 `offload startbench` measures the start-up wall time of several linux/amd64
