@@ -134,6 +134,18 @@ func TestJudge(t *testing.T) {
 		{"cat 3<<E 0<&3 | bash\ngo test ./...\nE", "whole suite"},
 		{"bash 3<<E 4<&3\ngo test ./...\nE", ""},
 		{"cat <&3\nbash 3<<E\ngo test ./...\nE", ""},
+		{"bash 12<<E <&12\ngo test ./...\nE", "whole suite"},
+		{"bash 3<<E <&-\ngo test ./...\nE", ""},
+		{"bash 3<<E 0<&4\ngo test ./...\nE", ""},
+		// dash and ksh take both spellings as arguments
+		{"dash -c 'timeout 30>log go test ./...'", "whole suite"},
+		{"ksh -c 'timeout 2&>log go test ./...'", "whole suite"},
+		{"dash <<E\ntimeout 30>log go test ./...\nE", "whole suite"},
+		// each here-document is read by its own shell, its eval too
+		{"bash <<A; zsh <<B\nls\nA\ntimeout 30>log go test ./...\nB", "whole suite"},
+		{"zsh <<A; bash <<B\nls\nA\ntimeout 30>log go test ./...\nB", ""},
+		{"bash -c 'zsh <<E\neval \"timeout 30>log go test ./...\"\nE'", "whole suite"},
+		{"(cat; bash) <<E\ngo test ./...\nE", "whole suite"},
 		// zsh's forced and combined redirections
 		{">! log go test ./...", "whole suite"},
 		{">>! log go test ./...", "whole suite"},
@@ -243,27 +255,32 @@ func TestSegments(t *testing.T) {
 		{`a >`, `[a]`},
 		{"a 0<<E b\nx\nE\nc", `[a b] [c]`},
 	} {
-		if got := joinSegments(c.in, false); got != c.want {
+		if got := joinSegments(c.in, bash); got != c.want {
 			t.Errorf("segments(%q) = %s, want %s", c.in, got, c.want)
 		}
 	}
 	// Where the shells differ.
-	for _, c := range []struct{ in, bash, zsh string }{
-		{`a 3>x b`, `[a b]`, `[a b]`},
-		{`a 30>x b`, `[a b]`, `[a 30 b]`},
-		{`a 3&>x b`, `[a 3 b]`, `[a b]`},
-		{`a 30&>x b`, `[a 30 b]`, `[a 30 b]`},
+	for _, c := range []struct {
+		in   string
+		want [3]string // bash, zsh, posix
+	}{
+		{`a 3>x b`, [3]string{`[a b]`, `[a b]`, `[a b]`}},
+		{`a 30>x b`, [3]string{`[a b]`, `[a 30 b]`, `[a 30 b]`}},
+		{`a 3&>x b`, [3]string{`[a 3 b]`, `[a b]`, `[a 3 b]`}},
+		{`a 30&>x b`, [3]string{`[a 30 b]`, `[a 30 b]`, `[a 30 b]`}},
 	} {
-		if bash, zsh := joinSegments(c.in, false), joinSegments(c.in, true); bash != c.bash || zsh != c.zsh {
-			t.Errorf("segments(%q) = %s in bash, %s in zsh, want %s, %s", c.in, bash, zsh, c.bash, c.zsh)
+		for i, sh := range []dialect{bash, zsh, posix} {
+			if got := joinSegments(c.in, sh); got != c.want[i] {
+				t.Errorf("segments(%q) as dialect %d = %s, want %s", c.in, sh, got, c.want[i])
+			}
 		}
 	}
 }
 
-func joinSegments(in string, zsh bool) string {
+func joinSegments(in string, sh dialect) string {
 	var parts []string
-	for _, s := range segments(in, zsh) {
-		parts = append(parts, "["+strings.Join(s, " ")+"]")
+	for _, c := range segments(in, sh) {
+		parts = append(parts, "["+strings.Join(c.words, " ")+"]")
 	}
 	return strings.Join(parts, " ")
 }
