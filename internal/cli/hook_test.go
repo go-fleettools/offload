@@ -127,7 +127,10 @@ func TestJudge(t *testing.T) {
 		{"zsh -c 'timeout 30>log 60 go test ./...'", ""},
 		{"eval 'timeout 30>log go test ./...'", "whole suite"},
 		{"eval 'timeout 30>log 60 go test ./...'", "whole suite"},
-		{"bash <<E\ntimeout 30>log go test ./...\nE", ""},
+		// ... but a here-document is read as every shell would: one started inside
+		// it takes over the rest, so bash's own reading does not clear it
+		{"bash <<E\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"cat <<E\ntimeout 30>log go test ./...\nE", ""},
 		{"zsh <<E\ntimeout 30>log go test ./...\nE", "whole suite"},
 		// another descriptor's here-document, made standard input
 		{"bash 3<<E <&3\ngo test ./...\nE", "whole suite"},
@@ -144,22 +147,25 @@ func TestJudge(t *testing.T) {
 		{"dash -c 'timeout 30>log go test ./...'", "whole suite"},
 		{"ksh -c 'timeout 2&>log go test ./...'", "whole suite"},
 		{"dash <<E\ntimeout 30>log go test ./...\nE", "whole suite"},
-		// each here-document is read by its own shell, its eval too
+		// several here-documents, shells and groups on one line
 		{"bash <<A; zsh <<B\nls\nA\ntimeout 30>log go test ./...\nB", "whole suite"},
-		{"zsh <<A; bash <<B\nls\nA\ntimeout 30>log go test ./...\nB", ""},
+		{"zsh <<A; bash <<B\nls\nA\ntimeout 30>log go test ./...\nB", "whole suite"},
 		{"bash -c 'zsh <<E\neval \"timeout 30>log go test ./...\"\nE'", "whole suite"},
 		{"(cat; bash) <<E\ngo test ./...\nE", "whole suite"},
-		// ... by any shell of the line when it is not written after one
 		{"(zsh; bash) <<E\ntimeout 30>log go test ./...\nE", "whole suite"},
 		{"{ bash; zsh; } <<E\ntimeout 2&>log go test ./...\nE", "whole suite"},
 		{"(cat; zsh) <<E | bash\ntimeout 30>log go test ./...\nE", "whole suite"},
 		{"<<E zsh\ntimeout 30>log go test ./...\nE", "whole suite"},
-		// ... and by a shell its body starts, which takes over the rest
+		// ... and a shell the body starts, which takes over the rest
 		{"bash <<E\nzsh\ntimeout 30>log go test ./...\nE", "whole suite"},
 		{"zsh <<E\nbash\ntimeout 2&>log go test ./...\nE", "whole suite"},
 		{"bash <<E\nbash\nzsh\ntimeout 30>log go test ./...\nE", "whole suite"},
 		{"bash <<E\nzsh\ndash\ntimeout 2&>log go test ./...\nE", "whole suite"},
-		{"bash <<E\nzsh x.sh\ntimeout 30>log go test ./...\nE", ""},
+		{"bash <<E\nbash -c zsh\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"bash <<E\nzsh -c S\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"bash <<E\nzsh /dev/stdin\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"zsh <<E\neval ksh\ntimeout 2&>log go test ./...\nE", "whole suite"},
+		{"dash <<E $(bash)\ntimeout 30>log go test ./...\nE", "whole suite"},
 		// zsh's forced and combined redirections
 		{">! log go test ./...", "whole suite"},
 		{">>! log go test ./...", "whole suite"},

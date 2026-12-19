@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/go-hamadryad/hamadryad/cobra"
@@ -492,14 +491,12 @@ func isAssignment(s string) bool {
 }
 
 // heredoc is a pending here-document: the line that ends it, whether leading
-// tabs are stripped before comparing (<<-), whether it feeds a descriptor other
-// than standard input (3<<EOF), and the index of the command it is written
-// after, or -1 when no word precedes it (<<EOF cat, (a; b) <<EOF).
+// tabs are stripped before comparing (<<-), and whether it feeds a descriptor
+// other than standard input (3<<EOF).
 type heredoc struct {
 	delim    string
 	tabs     bool
 	notStdin bool
-	at       int
 }
 
 // readDelimiter reads the word after "<<" at s[i:], quoted or bare, and
@@ -606,27 +603,19 @@ type command struct {
 	sh    dialect
 }
 
-// stdinShells returns the shells, among the commands from index from on, that
-// read their commands from standard input: those with neither -c nor a script
-// (bash, cat <<EOF | sh). It gives the dialect of each by the index of its
-// command, and the distinct dialects.
-func stdinShells(cmds []command, from int) (byCommand map[int]dialect, all []dialect) {
-	byCommand = map[int]dialect{}
-	for i := from; i < len(cmds); i++ {
-		w := stripPrefix(cmds[i].words)
-		b := filepath.Base(head(w))
-		if !shells[b] {
+// feedsShell reports whether one of cmds is a shell that reads its commands
+// from standard input: one with neither -c nor a script (bash, cat <<EOF | sh).
+func feedsShell(cmds []command) bool {
+	for _, c := range cmds {
+		w := stripPrefix(c.words)
+		if !shells[filepath.Base(head(w))] {
 			continue
 		}
 		if _, stdin := shellArgs(w[1:]); stdin {
-			d := dialectOf(b)
-			byCommand[i] = d
-			if !slices.Contains(all, d) {
-				all = append(all, d)
-			}
+			return true
 		}
 	}
-	return byCommand, all
+	return false
 }
 
 // segments splits a shell command into the word lists of its simple
@@ -634,11 +623,12 @@ func stdinShells(cmds []command, from int) (byCommand map[int]dialect, all []dia
 // parentheses separate commands. It is a reader for a gate, not a shell: a
 // command built at run time (sh -c "$x") is invisible to it. A here-document's
 // body is the command's input, not commands, unless a shell on its line reads
-// commands from standard input: then its commands are read as well. Comments
-// are skipped, and arithmetic ($(( )), (( ))) is one word, so its << is not a
-// here-document. A redirection (2>&1, >log, < in, &>x) is not a word of its
-// command, wherever it stands on the line; a command substituted into its
-// target is read. sh is the shell that reads s; a body in seen is not read again.
+// commands from standard input: then its commands are read as well, in every
+// dialect. Comments are skipped, and arithmetic ($(( )), (( ))) is one word, so
+// its << is not a here-document. A redirection (2>&1, >log, < in, &>x) is not a
+// word of its command, wherever it stands on the line; a command substituted
+// into its target is read. sh is the shell that reads s; a body in seen is not
+// read again.
 func segments(s string, sh dialect, seen readings) []command {
 	closing := closers(s)
 	var (
@@ -715,10 +705,7 @@ func segments(s string, sh dialect, seen readings) []command {
 			fd := endBeforeRedirection(i)
 			var d heredoc
 			d, i = readDelimiter(s, i+2)
-			d.notStdin, d.at = strings.Trim(fd, "0") != "", -1
-			if len(words) > 0 {
-				d.at = len(out)
-			}
+			d.notStdin = strings.Trim(fd, "0") != ""
 			pending = append(pending, d)
 		case c == '<' || c == '>' || sh != posix && strings.HasPrefix(s[i:], "&>"):
 			// A redirection: the operator (< > >> <<< <> >& <& >| &> &>>, and
@@ -756,25 +743,17 @@ func segments(s string, sh dialect, seen readings) []command {
 				var bodies []string
 				i, bodies = skipBodies(s, i+1, pending)
 				i--
-				// A body is read by the shell it is written after, if any. Else any
-				// shell of the line may read it (cat <<E | bash, (zsh; bash) <<E).
-				byCommand, all := stdinShells(out, lineStart)
+				// Which shell reads a body is not worked out: the line may hold
+				// several, and one started inside the body takes over the rest of
+				// it. The body is read as each of them would.
+				feeds := feedsShell(out[lineStart:])
 				for k, d := range pending {
-					if d.notStdin && !dup {
+					if !feeds || d.notStdin && !dup {
 						continue
 					}
-					readers := slices.Clone(all)
-					if own, ok := byCommand[d.at]; ok {
-						readers = []dialect{own}
-					}
-					// A shell started inside the body takes over the rest of it
-					// (bash <<E, then a line that says zsh): it is a reader too.
-					for n := 0; n < len(readers); n++ {
-						if r := readers[n]; seen.first(reading{bodies[k], r}) {
-							inside := segments(bodies[k], r, seen)
-							_, more := stdinShells(inside, 0)
-							readers = append(readers, more...)
-							out = append(out, inside...)
+					for _, r := range []dialect{bash, zsh, posix} {
+						if seen.first(reading{bodies[k], r}) {
+							out = append(out, segments(bodies[k], r, seen)...)
 						}
 					}
 				}

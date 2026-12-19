@@ -75,8 +75,10 @@ is judged too. Not visible to the hook: a command assembled at run time
 follows a target that holds a `$(…)` with more text after it
 (`> $(date).log go test ./...`, `go > $(date +%s) test ./...`). Where bash and
 zsh read a line differently (`timeout 30>log …`, `2&>log`), it is judged as
-each would run it; a nested `bash`, `zsh`, `dash` or `ksh` is read as itself,
-and `sh` as bash. An event it cannot read is allowed:
+each would run it. The string of a nested `bash -c`, `zsh -c`, `dash -c` or
+`ksh -c` is read as that shell would, and `sh -c` as bash; a here-document
+that feeds a shell is read as every one of them would. An event it cannot read
+is allowed:
 a refusal is a verdict, not a failure mode.
 
 ```json
