@@ -136,6 +136,8 @@ var allowedPathFuncs = map[string]string{
 	"internal/client os/exec.CommandContext":  "runs ssh/scp of the user's own machine",
 	"internal/tree os/exec.Command":           "runs git -C <root> of the user's own tree",
 	"internal/tree os/exec.Cmd.Run":           "runs the git command above; the program is fixed",
+	"internal/cli os/exec.Command":            "offload hook: runs git diff in the cwd of the user's own tool call",
+	"internal/cli os/exec.Cmd.Run":            "runs the git diff above; the program is fixed",
 	"internal/agent os/exec.Cmd.Start":        "starts the job built by exec.CommandContext above",
 	"internal/agent os/exec.Cmd.Wait":         "waits for that job",
 	"internal/client os/exec.Cmd.Run":         "runs the ssh/scp command built above",
