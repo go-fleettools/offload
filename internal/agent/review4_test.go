@@ -84,7 +84,8 @@ func TestGCEvictsASaturatedRunFirstAndKeepsWhatFits(t *testing.T) {
 	if err := os.Chtimes(big, now.Add(-90*time.Minute), now.Add(-90*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	one, _ := treeSize(small1)
+	settledSize(t, small2)
+	one := settledSize(t, small1)
 	if one == math.MaxInt64 || one == 0 {
 		t.Fatalf("a small run measures %d", one)
 	}

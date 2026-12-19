@@ -30,7 +30,7 @@ func skipNoFlock(t *testing.T) {
 func mkRun(t *testing.T, base, name string, age time.Duration, size int, now time.Time, withLock bool) string {
 	t.Helper()
 	dir := filepath.Join(base, "runs", name)
-	write(t, filepath.Join(dir, "tmp", "blob"), make([]byte, size), now.Add(-age))
+	write(t, filepath.Join(dir, "tmp", "blob"), incompressible(t, size), now.Add(-age))
 	if withLock {
 		write(t, filepath.Join(dir, runLockName), nil, now.Add(-age))
 	}

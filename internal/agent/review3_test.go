@@ -117,8 +117,9 @@ func TestTrimUnitsTotalSaturatesAndTheCapHolds(t *testing.T) {
 func TestTreeSizeIsTheSameWhateverTheBatch(t *testing.T) {
 	dir := t.TempDir()
 	for i := 0; i < 40; i++ {
-		write(t, filepath.Join(dir, "d", string(rune('a'+i%26))+string(rune('a'+i/26))), make([]byte, 5000), time.Now())
+		write(t, filepath.Join(dir, "d", string(rune('a'+i%26))+string(rune('a'+i/26))), incompressible(t, 5000), time.Now())
 	}
+	settledSize(t, dir)
 	// A walk that never ends fails here instead of hanging the suite.
 	within := func() int64 {
 		c := make(chan int64, 1)

@@ -62,7 +62,10 @@ options' values) are looked through; the string of `sh -c` / `bash -c` (after op
 `-o pipefail`, `-O extglob`, `+x`, `--norc`) and the words of `eval` are
 judged as command lines of their own. Comments are skipped, and arithmetic
 (`$(( ))`, `(( ))`) is one word, so its `<<` is a shift; `((cd x && …) )` is
-two subshells, as in bash, and its commands are judged. A here-document's
+two subshells, as in bash, and its commands are judged. A redirection
+(`2>&1`, `> log`, `&> log`), wherever it stands, is not a word of its command,
+so it is neither judged nor repeated in the suggestion; a command substitution
+in its target is judged. A here-document's
 body is input, not commands, and is skipped, unless a shell on its line reads
 commands from standard input (`bash <<'EOF'`, `cat <<EOF | sh`): then the body
 is judged too. A command assembled at run time (`sh -c "$x"`, a

@@ -122,10 +122,7 @@ func TestGCBoundsTheSizeOfRunsAndSparesALiveRun(t *testing.T) {
 	newer := mk("newer", 3*time.Hour, 4)
 	live := mk("live", time.Minute, 40) // alone above the cap, but live
 	t.Cleanup(func() { _ = removeWritable(filepath.Join(base, "runs")) })
-	for _, dir := range []string{oldest, older, newer} {
-		settledSize(t, dir, 4*u)
-	}
-	settledSize(t, live, 40*u)
+	settledSize(t, filepath.Join(base, "runs"))
 
 	p := DefaultGC
 	p.RunMax = int64(10 * u)
@@ -143,7 +140,7 @@ func TestGCBoundsTheSizeOfRunsAndSparesALiveRun(t *testing.T) {
 	// Within the cap nothing goes, and a zero cap disables the bound.
 	a := mk("a", 5*time.Hour, 3)
 	b := mk("b", 4*time.Hour, 3)
-	sizeA, sizeB := settledSize(t, a, 3*u), settledSize(t, b, 3*u)
+	sizeA, sizeB := settledSize(t, a), settledSize(t, b)
 	p.RunMax = int64(100 * u)
 	if err := GC(base, now, p); err != nil || !exists(a) || !exists(b) {
 		t.Errorf("runs under the cap were evicted: %v", err)

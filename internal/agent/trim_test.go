@@ -308,18 +308,35 @@ func incompressible(t *testing.T, n int) []byte {
 	return b
 }
 
-// settledSize is treeSize(dir) once it accounts for at least want bytes. ZFS
-// reports the blocks of a new file only after its transaction group commits,
-// about 5 s later, fsync or not; other file systems answer at once.
-func settledSize(t *testing.T, dir string, want int) int64 {
+// settledSize is treeSize(dir) once every file below it, of incompressible
+// content, occupies at least its length. ZFS reports the blocks of a new file
+// only after its transaction group commits, about 5 s later, fsync or not;
+// other file systems answer at once.
+func settledSize(t *testing.T, dir string) int64 {
 	t.Helper()
-	for deadline := time.Now().Add(time.Minute); ; time.Sleep(50 * time.Millisecond) {
-		n, _ := treeSize(dir)
-		if n >= int64(want) {
-			return n
+	deadline := time.Now().Add(time.Minute)
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s occupies %d bytes after a minute, want at least %d", dir, n, want)
+		for {
+			fi, err := os.Lstat(p)
+			if err != nil {
+				return err
+			}
+			n, _, _ := fileUsage(fi)
+			if n >= fi.Size() {
+				return nil
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s occupies %d bytes after a minute, its length is %d", p, n, fi.Size())
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	n, _ := treeSize(dir)
+	return n
 }
