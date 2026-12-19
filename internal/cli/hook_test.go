@@ -136,8 +136,11 @@ func TestJudge(t *testing.T) {
 		{"cat <&3\nbash 3<<E\ngo test ./...\nE", ""},
 		{"bash 12<<E <&12\ngo test ./...\nE", "whole suite"},
 		{"bash 3<<E <&-\ngo test ./...\nE", ""},
-		{"bash 3<<E 0<&4\ngo test ./...\nE", ""},
-		// dash and ksh take both spellings as arguments
+		{"bash 3<<E <&$x\ngo test ./...\nE", "whole suite"},
+		{"bash 3<<E 4<&3 <&4\ngo test ./...\nE", "whole suite"},
+		// dash and ksh take 30 as an argument, and end the command at the & of &>
+		{"dash -c 'echo 2&>log go test ./...'", "whole suite"},
+		{"bash -c 'echo 2&>log go test ./...'", ""},
 		{"dash -c 'timeout 30>log go test ./...'", "whole suite"},
 		{"ksh -c 'timeout 2&>log go test ./...'", "whole suite"},
 		{"dash <<E\ntimeout 30>log go test ./...\nE", "whole suite"},
@@ -146,6 +149,11 @@ func TestJudge(t *testing.T) {
 		{"zsh <<A; bash <<B\nls\nA\ntimeout 30>log go test ./...\nB", ""},
 		{"bash -c 'zsh <<E\neval \"timeout 30>log go test ./...\"\nE'", "whole suite"},
 		{"(cat; bash) <<E\ngo test ./...\nE", "whole suite"},
+		// ... by any shell of the line when it is not written after one
+		{"(zsh; bash) <<E\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"{ bash; zsh; } <<E\ntimeout 2&>log go test ./...\nE", "whole suite"},
+		{"(cat; zsh) <<E | bash\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"<<E zsh\ntimeout 30>log go test ./...\nE", "whole suite"},
 		// zsh's forced and combined redirections
 		{">! log go test ./...", "whole suite"},
 		{">>! log go test ./...", "whole suite"},
@@ -266,8 +274,8 @@ func TestSegments(t *testing.T) {
 	}{
 		{`a 3>x b`, [3]string{`[a b]`, `[a b]`, `[a b]`}},
 		{`a 30>x b`, [3]string{`[a b]`, `[a 30 b]`, `[a 30 b]`}},
-		{`a 3&>x b`, [3]string{`[a 3 b]`, `[a b]`, `[a 3 b]`}},
-		{`a 30&>x b`, [3]string{`[a 30 b]`, `[a 30 b]`, `[a 30 b]`}},
+		{`a 3&>x b`, [3]string{`[a 3 b]`, `[a b]`, `[a 3] [b]`}},
+		{`a 30&>x b`, [3]string{`[a 30 b]`, `[a 30 b]`, `[a 30] [b]`}},
 	} {
 		for i, sh := range []dialect{bash, zsh, posix} {
 			if got := joinSegments(c.in, sh); got != c.want[i] {
@@ -279,7 +287,7 @@ func TestSegments(t *testing.T) {
 
 func joinSegments(in string, sh dialect) string {
 	var parts []string
-	for _, c := range segments(in, sh) {
+	for _, c := range segments(in, sh, readings{}) {
 		parts = append(parts, "["+strings.Join(c.words, " ")+"]")
 	}
 	return strings.Join(parts, " ")
@@ -297,6 +305,18 @@ func TestJudgeIsLinear(t *testing.T) {
 		if d := time.Since(start); d > 10*time.Second {
 			t.Errorf("%q repeated to 1 MiB took %v", unit, d)
 		}
+	}
+}
+
+// Each level may be read by three shells: reading each text once per shell keeps
+// 200 levels from being 3^200 readings.
+func TestJudgeNestedBodies(t *testing.T) {
+	nested := strings.Repeat("(bash; zsh; dash) <<E\n", 200)
+	if got := Judge(nested + "ls"); got != "" {
+		t.Errorf("nested bodies running ls are refused: %s", got)
+	}
+	if got := Judge(nested + "go test ./..."); !strings.Contains(got, "whole suite") {
+		t.Errorf("nested bodies running the suite: got %q, want a refusal", got)
 	}
 }
 

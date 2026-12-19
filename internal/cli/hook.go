@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/go-hamadryad/hamadryad/cobra"
@@ -116,30 +117,54 @@ func committed(dir, name string) bool {
 // The session's shell may be bash or zsh, so the command is read as each of them
 // would: it is refused when either would run heavy work.
 func Judge(command string) string {
-	if r := judgeAs(command, bash); r != "" {
+	seen := readings{}
+	if r := judgeAs(command, bash, seen); r != "" {
 		return r
 	}
-	return judgeAs(command, zsh)
+	return judgeAs(command, zsh, seen)
+}
+
+// reading is a text as one shell reads it.
+type reading struct {
+	text string
+	sh   dialect
+}
+
+// readings are those already read. Each is read once, its commands being judged
+// with those around it: a nested text that several shells may read would
+// otherwise double the work at each level.
+type readings map[reading]bool
+
+// first reports whether r is new, and records it.
+func (seen readings) first(r reading) bool {
+	if seen[r] {
+		return false
+	}
+	seen[r] = true
+	return true
 }
 
 // judgeAs is Judge for one shell.
-func judgeAs(command string, sh dialect) string {
-	for _, c := range segments(command, sh) {
-		if r := judgeSegment(c.words, c.sh); r != "" {
+func judgeAs(command string, sh dialect, seen readings) string {
+	if !seen.first(reading{command, sh}) {
+		return ""
+	}
+	for _, c := range segments(command, sh, seen) {
+		if r := judgeSegment(c.words, c.sh, seen); r != "" {
 			return r
 		}
 	}
 	return ""
 }
 
-// dialect is how a shell reads the digits before a redirection: which of
-// 30>log and 2&>log name a descriptor, and which give the command an argument.
+// dialect is how a shell reads a redirection: whether the digits before it, in
+// 30>log and 2&>log, name a descriptor or give the command an argument.
 type dialect int
 
 const (
 	bash  dialect = iota // 30>log is a descriptor, 2&>log an argument
 	zsh                  // the reverse
-	posix                // dash and ksh: both are arguments
+	posix                // dash and ksh: 30>log an argument; & ends the command in 2&>log
 )
 
 // dialectOf is the dialect of the shell called name. sh is read as bash, which
@@ -166,7 +191,7 @@ func (d dialect) isDescriptor(n int, amp bool) bool {
 const tail = ` This machine is shared by ~25 sessions; heavy runs go to the offload hosts (fractal). ` +
 	`If offload status exits 71 (host unreachable), ask the user. A module that needs this OS commits ` + WaiverFile + ` with its reason.`
 
-func judgeSegment(w []string, sh dialect) string {
+func judgeSegment(w []string, sh dialect, seen readings) string {
 	w = stripPrefix(w)
 	switch b := filepath.Base(head(w)); b {
 	case "go":
@@ -188,9 +213,9 @@ func judgeSegment(w []string, sh dialect) string {
 		// sh -c 'cmd', bash -o pipefail -c 'cmd': the string is a command
 		// line of its own, read by the shell named here.
 		cmd, _ := shellArgs(w[1:])
-		return judgeAs(cmd, dialectOf(b))
+		return judgeAs(cmd, dialectOf(b), seen)
 	case "eval":
-		return judgeAs(strings.Join(w[1:], " "), sh)
+		return judgeAs(strings.Join(w[1:], " "), sh, seen)
 	}
 	return ""
 }
@@ -467,13 +492,14 @@ func isAssignment(s string) bool {
 }
 
 // heredoc is a pending here-document: the line that ends it, whether leading
-// tabs are stripped before comparing (<<-), the descriptor it feeds (3<<EOF;
-// "" is standard input), and the index of its command.
+// tabs are stripped before comparing (<<-), whether it feeds a descriptor other
+// than standard input (3<<EOF), and the index of the command it is written
+// after, or -1 when no word precedes it (<<EOF cat, (a; b) <<EOF).
 type heredoc struct {
-	delim string
-	tabs  bool
-	fd    string
-	at    int
+	delim    string
+	tabs     bool
+	notStdin bool
+	at       int
 }
 
 // readDelimiter reads the word after "<<" at s[i:], quoted or bare, and
@@ -580,18 +606,12 @@ type command struct {
 	sh    dialect
 }
 
-// stdinShell is a shell that reads its commands from standard input, and its
-// index among the commands.
-type stdinShell struct {
-	at int
-	sh dialect
-}
-
 // stdinShells returns the shells, among the commands from index from on, that
 // read their commands from standard input: those with neither -c nor a script
-// (bash, cat <<EOF | sh).
-func stdinShells(cmds []command, from int) []stdinShell {
-	var found []stdinShell
+// (bash, cat <<EOF | sh). It gives the dialect of each by the index of its
+// command, and the distinct dialects.
+func stdinShells(cmds []command, from int) (byCommand map[int]dialect, all []dialect) {
+	byCommand = map[int]dialect{}
 	for i := from; i < len(cmds); i++ {
 		w := stripPrefix(cmds[i].words)
 		b := filepath.Base(head(w))
@@ -599,10 +619,14 @@ func stdinShells(cmds []command, from int) []stdinShell {
 			continue
 		}
 		if _, stdin := shellArgs(w[1:]); stdin {
-			found = append(found, stdinShell{i, dialectOf(b)})
+			d := dialectOf(b)
+			byCommand[i] = d
+			if !slices.Contains(all, d) {
+				all = append(all, d)
+			}
 		}
 	}
-	return found
+	return byCommand, all
 }
 
 // segments splits a shell command into the word lists of its simple
@@ -614,11 +638,11 @@ func stdinShells(cmds []command, from int) []stdinShell {
 // are skipped, and arithmetic ($(( )), (( ))) is one word, so its << is not a
 // here-document. A redirection (2>&1, >log, < in, &>x) is not a word of its
 // command, wherever it stands on the line; a command substituted into its
-// target is read. sh is the shell that reads s.
-func segments(s string, sh dialect) []command {
+// target is read. sh is the shell that reads s; a body in seen is not read again.
+func segments(s string, sh dialect, seen readings) []command {
 	closing := closers(s)
 	var (
-		onStdin   = map[string]bool{} // descriptors made standard input (<&3) on this line
+		dup       bool // standard input is a copy of another descriptor (<&3) on this line
 		out       []command
 		words     []string
 		cur       strings.Builder
@@ -691,18 +715,19 @@ func segments(s string, sh dialect) []command {
 			fd := endBeforeRedirection(i)
 			var d heredoc
 			d, i = readDelimiter(s, i+2)
-			d.fd, d.at = strings.TrimLeft(fd, "0"), len(out)
+			d.notStdin, d.at = strings.Trim(fd, "0") != "", -1
+			if len(words) > 0 {
+				d.at = len(out)
+			}
 			pending = append(pending, d)
-		case c == '<' || c == '>' || strings.HasPrefix(s[i:], "&>"):
+		case c == '<' || c == '>' || sh != posix && strings.HasPrefix(s[i:], "&>"):
 			// A redirection: the operator (< > >> <<< <> >& <& >| &> &>>, and
 			// zsh's >! >>! >&| >&! &>| &>!) and the word after it.
 			fd := endBeforeRedirection(i)
-			if from, ok := strings.CutPrefix(s[i:], "<&"); ok && strings.Trim(fd, "0") == "" {
-				n := 0
-				for n < len(from) && from[n] >= '0' && from[n] <= '9' {
-					n++
-				}
-				onStdin[from[:n]] = true
+			// Which descriptor is copied is not looked at: it may be a variable,
+			// or a copy of a copy. <&- copies none, it closes standard input.
+			if from, ok := strings.CutPrefix(s[i:], "<&"); ok && strings.Trim(fd, "0") == "" && !strings.HasPrefix(from, "-") {
+				dup = true
 			}
 			for i+1 < len(s) && (s[i+1] == '<' || s[i+1] == '>') {
 				i++
@@ -731,21 +756,26 @@ func segments(s string, sh dialect) []command {
 				var bodies []string
 				i, bodies = skipBodies(s, i+1, pending)
 				i--
-				// A body goes to the shell of its own command or to the next one
-				// on the line (cat <<E | bash), else to the last ((cat; bash) <<E).
-				// One reader for each body, so nesting costs no more than length.
-				readers := stdinShells(out, lineStart)
+				// A body is read by the shell it is written after, if any. Else any
+				// shell of the line may read it (cat <<E | bash, (zsh; bash) <<E).
+				byCommand, all := stdinShells(out, lineStart)
 				for k, d := range pending {
-					for len(readers) > 1 && readers[0].at < d.at {
-						readers = readers[1:]
+					if d.notStdin && !dup {
+						continue
 					}
-					if len(readers) > 0 && (d.fd == "" || onStdin[d.fd]) {
-						out = append(out, segments(bodies[k], readers[0].sh)...)
+					readers := all
+					if own, ok := byCommand[d.at]; ok {
+						readers = []dialect{own}
+					}
+					for _, r := range readers {
+						if seen.first(reading{bodies[k], r}) {
+							out = append(out, segments(bodies[k], r, seen)...)
+						}
 					}
 				}
 				pending = nil
 			}
-			clear(onStdin)
+			dup = false
 			lineStart = len(out)
 		case c == ';' || c == '&' || c == '|' || c == '(' || c == ')':
 			endSeg()
