@@ -149,12 +149,37 @@ func eachShell(t *testing.T, parallel bool, fn func(t *testing.T, shell []string
 				}
 				t.Skip(err)
 			}
+			shell := append([]string{p}, argv[1:]...)
+			requirePathCommands(t, shell)
 			if parallel {
 				t.Parallel()
 			}
-			fn(t, append([]string{p}, argv[1:]...))
+			fn(t, shell)
 		})
 	}
+}
+
+// requirePathCommands skips a shell that does not run the commands of PATH: a
+// BusyBox built to prefer its applets runs its own find, id and mkdir, so the
+// failing ones of the scenarios are never called and prove nothing. Under CI
+// that is a failure.
+func requirePathCommands(t *testing.T, shell []string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "id"), []byte("#!/bin/sh\necho from-path\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(shell[0], append(shell[1:len(shell):len(shell)], "-c", "exec sh -c id")...)
+	cmd.Env = []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + dir}
+	out, err := cmd.CombinedOutput()
+	if err == nil && strings.TrimSpace(string(out)) == "from-path" {
+		return
+	}
+	why := strings.Join(shell, " ") + " does not run the commands of PATH (a BusyBox that prefers its applets): " + errStr(err) + ", " + strings.TrimSpace(string(out))
+	if os.Getenv("CI") != "" {
+		t.Fatal(why)
+	}
+	t.Skip(why)
 }
 
 func requireDevFd(t *testing.T) {
