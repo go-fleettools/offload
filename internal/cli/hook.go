@@ -543,25 +543,41 @@ func feedsShell(cmds [][]string) bool {
 // body is the command's input, not commands, unless a shell on its line reads
 // commands from standard input: then its commands are read as well. Comments
 // are skipped, and arithmetic ($(( )), (( ))) is one word, so its << is not a
-// here-document.
+// here-document. A redirection (2>&1, >log, < in, &>x) is not a word of its
+// command, wherever it stands on the line; a command substituted into its
+// target is read.
 func segments(s string) [][]string {
 	var (
 		out       [][]string
 		words     []string
 		cur       strings.Builder
 		inW       bool
+		target    bool // the next word is a redirection's target
 		pending   []heredoc
 		lineStart int // index in out of the first command of the current line
 	)
 	endWord := func() {
 		if inW {
-			words = append(words, cur.String())
+			if !target {
+				words = append(words, cur.String())
+			}
+			cur.Reset()
+			inW = false
+			target = false
+		}
+	}
+	// endBeforeRedirection ends the word that the operator at s[i] follows,
+	// and drops it when it is the operator's file descriptor: unquoted digits.
+	endBeforeRedirection := func(i int) {
+		if w := cur.String(); isNumber(w) && strings.HasSuffix(s[:i], w) {
 			cur.Reset()
 			inW = false
 		}
+		endWord()
 	}
 	endSeg := func() {
 		endWord()
+		target = false
 		if len(words) > 0 {
 			out = append(out, words)
 			words = nil
@@ -596,10 +612,25 @@ func segments(s string) [][]string {
 			}
 		case c == '<' && strings.HasPrefix(s[i:], "<<") && !strings.HasPrefix(s[i:], "<<<"):
 			// A here-document: its body is data for the command, not commands.
-			endWord()
+			endBeforeRedirection(i)
 			var d heredoc
 			d, i = readDelimiter(s, i+2)
 			pending = append(pending, d)
+		case c == '<' || c == '>' || strings.HasPrefix(s[i:], "&>"):
+			// A redirection: the operator (< > >> <<< <> >& <& >| &> &>>) and
+			// the word after it.
+			if c == '&' {
+				endWord() // the digits before &> are an argument
+			} else {
+				endBeforeRedirection(i)
+			}
+			for i+1 < len(s) && (s[i+1] == '<' || s[i+1] == '>') {
+				i++
+			}
+			if i+1 < len(s) && (s[i+1] == '&' || s[i+1] == '|') {
+				i++
+			}
+			target = true
 		case c == '#' && !inW:
 			// A comment runs to the end of its line; the newline still separates.
 			for i+1 < len(s) && s[i+1] != '\n' {
