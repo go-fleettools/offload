@@ -85,7 +85,9 @@ func waiver(dir string) string {
 	if dir == "" {
 		return ""
 	}
-	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+	// The walk stops when Dir stops moving (the root): that bound is the loop
+	// condition, so the root itself is still examined.
+	for d, prev := filepath.Clean(dir), ""; d != prev; prev, d = d, filepath.Dir(d) {
 		if _, err := os.Stat(filepath.Join(d, "go.mod")); err == nil {
 			p := filepath.Join(d, WaiverFile)
 			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
@@ -93,10 +95,8 @@ func waiver(dir string) string {
 			}
 			return ""
 		}
-		if filepath.Dir(d) == d {
-			return ""
-		}
 	}
+	return ""
 }
 
 // Judge returns why command would run heavy work on this machine, or "".

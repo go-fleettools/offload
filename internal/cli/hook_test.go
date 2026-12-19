@@ -40,6 +40,13 @@ func TestJudge(t *testing.T) {
 		{"mutsweep -diff origin/main -unread-exit 71-77 -- offload test -failfast ./...", ""},
 		{"mutsweep -diff origin/main -- ~/.local/bin/offload test ./...", ""},
 		{"mutsweep -h", ""},
+		// a positional value spelled like an allowed flag is not that flag
+		{"mutsweep -dir hook -- go test ./...", "mutation sweep"},
+		// nothing left once the prefix is stripped
+		{"FOO=1", ""},
+		{"env", ""},
+		// nice "" runs the empty command, not go
+		{`nice "" go test ./...`, ""},
 		// light or remote: allowed
 		{"go test -run TestFoo .", ""},
 		{"gotest -run 'TestA|TestB' -v .", ""},
@@ -171,6 +178,37 @@ func TestHookUnreadableEventIsAllowed(t *testing.T) {
 	root.SetOut(&out)
 	if err := root.Execute(); err != nil || out.Len() != 0 {
 		t.Fatalf("err %v, output %q; want allowed in silence", err, out.String())
+	}
+}
+
+// An event that decodes only in part is unreadable too: encoding/json fills
+// the fields it could before reporting the mistyped one, and a gate must not
+// judge a half-read event.
+func TestHookPartlyDecodedEventIsAllowed(t *testing.T) {
+	var out bytes.Buffer
+	root := NewRoot(Deps{})
+	root.SetArgs([]string{"hook"})
+	root.SetIn(strings.NewReader(`{"tool_name":"Bash","tool_input":{"command":"go test ./..."},"cwd":5}`))
+	root.SetOut(&out)
+	if err := root.Execute(); err != nil || out.Len() != 0 {
+		t.Fatalf("err %v, output %q; want allowed in silence", err, out.String())
+	}
+}
+
+// waiver("") must not fall back to the hook process's own directory.
+func TestWaiverEmptyDirIsNotTheProcessDir(t *testing.T) {
+	mod := t.TempDir()
+	for name, body := range map[string]string{"go.mod": "module x\n", WaiverFile: "needs macOS\n"} {
+		if err := os.WriteFile(filepath.Join(mod, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(mod)
+	if w := waiver("."); w == "" {
+		t.Fatal(`waiver(".") found nothing in a waived module`)
+	}
+	if w := waiver(""); w != "" {
+		t.Fatalf(`waiver("") = %q, want none`, w)
 	}
 }
 
