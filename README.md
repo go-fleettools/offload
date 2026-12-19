@@ -50,7 +50,8 @@ instead:
 - a benchmark (`-bench` other than `^$`) → `offload bench`;
 - a fuzz run (`-fuzz`) → `offload fuzz`;
 - `mutsweep` without an `offload` runner after `--` →
-  `mutsweep ... -unread-exit 71-77 -- offload test -failfast ./...`.
+  `mutsweep ... -unread-exit 71-77 -- offload test -failfast ./...`
+  (`mutsweep -tally` runs nothing and is allowed).
 
 `-h`, `-c`, `-list`, `-exec offload …` and a non-empty `-run` selection stay
 local (`-run ''` selects every test, so it is a whole suite). The command is
@@ -64,12 +65,15 @@ judged as command lines of their own. Comments are skipped, and arithmetic
 (`$(( ))`, `(( ))`) is one word, so its `<<` is a shift; `((cd x && …) )` is
 two subshells, as in bash, and its commands are judged. A redirection
 (`2>&1`, `> log`, `&> log`), wherever it stands, is not a word of its command,
-so it is neither judged nor repeated in the suggestion; a command substitution
+so it is neither judged nor repeated in the suggestion; an unquoted `$(…)`
 in its target is judged. A here-document's
 body is input, not commands, and is skipped, unless a shell on its line reads
 commands from standard input (`bash <<'EOF'`, `cat <<EOF | sh`): then the body
-is judged too. A command assembled at run time (`sh -c "$x"`, a
-script file) is not visible to the hook. An event it cannot read is allowed:
+is judged too. Not visible to the hook: a command assembled at run time
+(`sh -c "$x"`, a script file), a command substitution in double quotes
+(`"$(…)"`) or backticks, a shell fed by a here-string (`bash <<<'…'`), and what
+follows a target that holds a `$(…)` with more text after it
+(`> $(date).log go test ./...`). An event it cannot read is allowed:
 a refusal is a verdict, not a failure mode.
 
 ```json

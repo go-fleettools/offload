@@ -41,6 +41,9 @@ func TestJudge(t *testing.T) {
 		{"mutsweep -diff origin/main -unread-exit 71-77 -- offload test -failfast ./...", ""},
 		{"mutsweep -diff origin/main -- ~/.local/bin/offload test ./...", ""},
 		{"mutsweep -h", ""},
+		{"mutsweep -dir . -diff origin/main -tally", ""},
+		{"mutsweep -tally=true", ""},
+		{"mutsweep -tally=false -- go test ./...", "mutation sweep"},
 		// a positional value spelled like an allowed flag is not that flag
 		{"mutsweep -dir hook -- go test ./...", "mutation sweep"},
 		// reserved words and groups open a command without being it
@@ -94,6 +97,29 @@ func TestJudge(t *testing.T) {
 		{"go test ./internal/cli/ </dev/null", "run `offload test ./internal/cli/`"},
 		{"go test -bench . ./x > out.txt 2>&1", "run `offload bench -bench . ./x`"},
 		{"go test -run TestFoo . 2>&1 | tail", ""},
+		// a here-document glued to a redirection's target
+		{"2>&1<<E go test ./...\nE", "whole suite"},
+		{"go >&2<<E test ./...\nE", "whole suite"},
+		{"2>&1<<E bash\ngo test ./...\nE", "whole suite"},
+		// a here-document on another descriptor is not the shell's commands
+		{"bash 3<<E\ngo test ./...\nE", ""},
+		{"bash 0<<E\ngo test ./...\nE", "whole suite"},
+		{"bash 3<<A <<B\nls\nA\ngo test ./...\nB", "whole suite"},
+		{"bash 3<<A <<B\ngo test ./...\nA\nls\nB", ""},
+		// digits one shell reads as a descriptor and the other as an argument
+		{"timeout 30>log go test ./...", "whole suite"},
+		{"timeout 2&>log go test ./...", "whole suite"},
+		{"xargs -n 10>log go test", "whole suite"},
+		{"go 10>log test ./...", "whole suite"},
+		{"go 2&>log test ./...", "whole suite"},
+		{"10>log go test ./...", "whole suite"},
+		{"2&>log go test ./...", "whole suite"},
+		{"FOO=1 2&>log go test ./...", "whole suite"},
+		// zsh's forced and combined redirections
+		{">! log go test ./...", "whole suite"},
+		{">>! log go test ./...", "whole suite"},
+		{">>&| log go test ./...", "whole suite"},
+		{"&>! log go test ./...", "whole suite"},
 		// comments
 		{"# it's slow\ngo test ./...", "whole suite"},
 		{"ls # later; go test ./...", ""},
@@ -184,7 +210,11 @@ func TestSegments(t *testing.T) {
 		{`a 2>&- 10<&3 b`, `[a b]`},
 		{`> x a b`, `[a b]`},
 		{`a > 'b c' d`, `[a d]`},
-		{`a 2&>x b`, `[a 2 b]`},
+		{`a 2&>x b`, `[a b]`},
+		{`timeout 30>x b`, `[timeout 30 b]`},
+		{`timeout 3>x b`, `[timeout b]`},
+		{`a 2>&1>x b`, `[a b]`},
+		{`a >!x >&|y b`, `[a b]`},
 		{`a x2>y b`, `[a x2 b]`},
 		{`a '2'>y b`, `[a 2 b]`},
 		{`a '>' ">x" \<`, `[a > >x <]`},
