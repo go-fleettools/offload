@@ -111,7 +111,7 @@ func TestGCBoundsTheSizeOfRunsAndSparesALiveRun(t *testing.T) {
 	u := diskBlock(t) // sizes below are in disk blocks (treeSize counts blocks)
 	mk := func(name string, age time.Duration, blocks int) string {
 		dir := filepath.Join(base, "runs", name)
-		write(t, filepath.Join(dir, "tmp", "blob"), make([]byte, blocks*u), now.Add(-age))
+		write(t, filepath.Join(dir, "tmp", "blob"), incompressible(t, blocks*u), now.Add(-age))
 		if err := os.Chtimes(dir, now.Add(-age), now.Add(-age)); err != nil {
 			t.Fatal(err)
 		}
@@ -122,6 +122,10 @@ func TestGCBoundsTheSizeOfRunsAndSparesALiveRun(t *testing.T) {
 	newer := mk("newer", 3*time.Hour, 4)
 	live := mk("live", time.Minute, 40) // alone above the cap, but live
 	t.Cleanup(func() { _ = removeWritable(filepath.Join(base, "runs")) })
+	for _, dir := range []string{oldest, older, newer} {
+		settledSize(t, dir, 4*u)
+	}
+	settledSize(t, live, 40*u)
 
 	p := DefaultGC
 	p.RunMax = int64(10 * u)
@@ -139,6 +143,7 @@ func TestGCBoundsTheSizeOfRunsAndSparesALiveRun(t *testing.T) {
 	// Within the cap nothing goes, and a zero cap disables the bound.
 	a := mk("a", 5*time.Hour, 3)
 	b := mk("b", 4*time.Hour, 3)
+	sizeA, sizeB := settledSize(t, a, 3*u), settledSize(t, b, 3*u)
 	p.RunMax = int64(100 * u)
 	if err := GC(base, now, p); err != nil || !exists(a) || !exists(b) {
 		t.Errorf("runs under the cap were evicted: %v", err)
@@ -152,7 +157,7 @@ func TestGCBoundsTheSizeOfRunsAndSparesALiveRun(t *testing.T) {
 	if err := removeWritable(live); err != nil {
 		t.Fatal(err)
 	}
-	p.RunMax = int64(4 * u)
+	p.RunMax = sizeB + sizeA/2
 	if err := GC(base, now, p); err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,7 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -294,4 +295,31 @@ func diskBlock(t *testing.T) int {
 		t.Fatal("a one-byte file occupies no block")
 	}
 	return int(n)
+}
+
+// incompressible is n random bytes, for a test that counts disk blocks: a
+// file of zeros occupies almost none on a compressing file system.
+func incompressible(t *testing.T, n int) []byte {
+	t.Helper()
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// settledSize is treeSize(dir) once it accounts for at least want bytes. ZFS
+// reports the blocks of a new file only after its transaction group commits,
+// about 5 s later, fsync or not; other file systems answer at once.
+func settledSize(t *testing.T, dir string, want int) int64 {
+	t.Helper()
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(50 * time.Millisecond) {
+		n, _ := treeSize(dir)
+		if n >= int64(want) {
+			return n
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s occupies %d bytes after a minute, want at least %d", dir, n, want)
+		}
+	}
 }

@@ -167,7 +167,8 @@ func TestServeStopsARunThatGrowsItsDirectory(t *testing.T) {
 	cfg := serveCfg(t, "echo go")
 	cfg.RunDirMax = 64 << 10
 	cfg.GrowthPoll = 10 * time.Millisecond
-	f := script(`head -c 1048576 /dev/zero > "$TMPDIR/big"; sleep 60`)
+	// Not /dev/zero: a compressing file system stores zeros in no block.
+	f := script(`head -c 1048576 /dev/urandom > "$TMPDIR/big"; sleep 60`)
 	h := execHello(f)
 	r := serveLiveUpload(t, cfg, h, f)
 	if r.err != nil {
