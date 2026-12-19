@@ -316,7 +316,12 @@ var wrappers = map[string]map[string]bool{
 	"exec":       {"-a": true},
 	"caffeinate": {"-t": true, "-w": true},
 	"sudo": {"-u": true, "-g": true, "-C": true, "-D": true, "-h": true, "-p": true,
-		"-r": true, "-t": true, "-T": true, "-U": true},
+		"-r": true, "-t": true, "-T": true, "-U": true, "--user": true, "--group": true,
+		"--close-from": true, "--chdir": true, "--host": true, "--prompt": true,
+		"--role": true, "--type": true, "--command-timeout": true, "--other-user": true},
+	"stdbuf":     {"-i": true, "-o": true, "-e": true},
+	"arch":       {"-arch": true, "-e": true},
+	"taskpolicy": {"-c": true, "-d": true, "-g": true, "-p": true, "-t": true, "-l": true},
 	"xargs": {"-n": true, "-P": true, "-I": true, "-L": true, "-s": true, "-E": true,
 		"-d": true, "-a": true, "-J": true, "-R": true, "-S": true},
 }
@@ -486,6 +491,36 @@ func skipBodies(s string, i int, pending []heredoc) (int, []string) {
 	return i, bodies
 }
 
+// arithEnd returns the index of the last ")" of the arithmetic that starts at
+// s[i:] ("$((" or "(("), or -1 when s[i:] is not arithmetic. Arithmetic is
+// "((" whose inner parenthesis is closed by a ")" followed at once by ")";
+// anything else is nested subshells, "((cd x && go test) )", whose commands
+// must be read, as is an unterminated "((": it does not swallow what follows.
+func arithEnd(s string, i int) int {
+	if s[i] == '$' {
+		i++
+	}
+	if !strings.HasPrefix(s[i:], "((") {
+		return -1
+	}
+	depth := 0
+	for j := i; j < len(s); j++ {
+		switch s[j] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 1 {
+				if j+1 < len(s) && s[j+1] == ')' {
+					return j + 1
+				}
+				return -1
+			}
+		}
+	}
+	return -1
+}
+
 // feedsShell reports whether one of the commands reads its commands from
 // standard input: a shell with neither -c nor a script (bash, cat <<EOF | sh).
 func feedsShell(cmds [][]string) bool {
@@ -570,15 +605,12 @@ func segments(s string) [][]string {
 			for i+1 < len(s) && s[i+1] != '\n' {
 				i++
 			}
-		case strings.HasPrefix(s[i:], "$((") || (c == '(' && !inW && strings.HasPrefix(s[i:], "((")):
-			// Arithmetic: one word up to its "))", so its << is a shift.
+		case (c == '$' || (c == '(' && !inW)) && arithEnd(s, i) >= 0:
+			// Arithmetic: one word, so its << is a shift.
+			e := arithEnd(s, i)
 			inW = true
-			j := strings.Index(s[i:], "))")
-			if j < 0 {
-				j = len(s) - i - 2
-			}
-			cur.WriteString(s[i : i+j+2])
-			i += j + 1
+			cur.WriteString(s[i : e+1])
+			i = e
 		case c == '\n':
 			endSeg()
 			if len(pending) > 0 {
