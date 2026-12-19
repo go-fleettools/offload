@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestJudge(t *testing.T) {
@@ -115,6 +116,56 @@ func TestJudge(t *testing.T) {
 		{"10>log go test ./...", "whole suite"},
 		{"2&>log go test ./...", "whole suite"},
 		{"FOO=1 2&>log go test ./...", "whole suite"},
+		{"timeout -k 10>log 30 go test ./...", "whole suite"},
+		{"timeout 22>log 30 go test ./...", "whole suite"},
+		{"go test -run X -bench 10>log", "offload bench"},
+		{"go test -run X 10>log .", ""},
+		// ... a nested shell reads its own command line, in its own way
+		{"bash -c 'timeout 30>log 60 go test ./...'", "whole suite"},
+		{"bash -c 'timeout 30>log go test ./...'", ""},
+		{"zsh -c 'timeout 30>log go test ./...'", "whole suite"},
+		{"zsh -c 'timeout 30>log 60 go test ./...'", ""},
+		{"eval 'timeout 30>log go test ./...'", "whole suite"},
+		{"eval 'timeout 30>log 60 go test ./...'", "whole suite"},
+		// ... but a here-document is read as every shell would: one started inside
+		// it takes over the rest, so bash's own reading does not clear it
+		{"bash <<E\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"cat <<E\ntimeout 30>log go test ./...\nE", ""},
+		{"zsh <<E\ntimeout 30>log go test ./...\nE", "whole suite"},
+		// another descriptor's here-document, made standard input
+		{"bash 3<<E <&3\ngo test ./...\nE", "whole suite"},
+		{"cat 3<<E 0<&3 | bash\ngo test ./...\nE", "whole suite"},
+		{"bash 3<<E 4<&3\ngo test ./...\nE", ""},
+		{"cat <&3\nbash 3<<E\ngo test ./...\nE", ""},
+		{"bash 12<<E <&12\ngo test ./...\nE", "whole suite"},
+		{"bash 3<<E <&-\ngo test ./...\nE", ""},
+		{"bash 3<<E <&$x\ngo test ./...\nE", "whole suite"},
+		{"bash 3<<E 4<&3 <&4\ngo test ./...\nE", "whole suite"},
+		// dash and ksh take 30 as an argument, and end the command at the & of &>
+		{"dash -c 'echo 2&>log go test ./...'", "whole suite"},
+		{"bash -c 'echo 2&>log go test ./...'", ""},
+		{"dash -c 'timeout 30>log go test ./...'", "whole suite"},
+		{"ksh -c 'timeout 2&>log go test ./...'", "whole suite"},
+		{"dash <<E\ntimeout 30>log go test ./...\nE", "whole suite"},
+		// several here-documents, shells and groups on one line
+		{"bash <<A; zsh <<B\nls\nA\ntimeout 30>log go test ./...\nB", "whole suite"},
+		{"zsh <<A; bash <<B\nls\nA\ntimeout 30>log go test ./...\nB", "whole suite"},
+		{"bash -c 'zsh <<E\neval \"timeout 30>log go test ./...\"\nE'", "whole suite"},
+		{"(cat; bash) <<E\ngo test ./...\nE", "whole suite"},
+		{"(zsh; bash) <<E\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"{ bash; zsh; } <<E\ntimeout 2&>log go test ./...\nE", "whole suite"},
+		{"(cat; zsh) <<E | bash\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"<<E zsh\ntimeout 30>log go test ./...\nE", "whole suite"},
+		// ... and a shell the body starts, which takes over the rest
+		{"bash <<E\nzsh\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"zsh <<E\nbash\ntimeout 2&>log go test ./...\nE", "whole suite"},
+		{"bash <<E\nbash\nzsh\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"bash <<E\nzsh\ndash\ntimeout 2&>log go test ./...\nE", "whole suite"},
+		{"bash <<E\nbash -c zsh\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"bash <<E\nzsh -c S\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"bash <<E\nzsh /dev/stdin\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"zsh <<E\neval ksh\ntimeout 2&>log go test ./...\nE", "whole suite"},
+		{"dash <<E $(bash)\ntimeout 30>log go test ./...\nE", "whole suite"},
 		// zsh's forced and combined redirections
 		{">! log go test ./...", "whole suite"},
 		{">>! log go test ./...", "whole suite"},
@@ -210,9 +261,7 @@ func TestSegments(t *testing.T) {
 		{`a 2>&- 10<&3 b`, `[a b]`},
 		{`> x a b`, `[a b]`},
 		{`a > 'b c' d`, `[a d]`},
-		{`a 2&>x b`, `[a b]`},
-		{`timeout 30>x b`, `[timeout 30 b]`},
-		{`timeout 3>x b`, `[timeout b]`},
+		{`a 3>x b`, `[a b]`},
 		{`a 2>&1>x b`, `[a b]`},
 		{`a >!x >&|y b`, `[a b]`},
 		{`a x2>y b`, `[a x2 b]`},
@@ -226,13 +275,95 @@ func TestSegments(t *testing.T) {
 		{`a >`, `[a]`},
 		{"a 0<<E b\nx\nE\nc", `[a b] [c]`},
 	} {
-		var parts []string
-		for _, s := range segments(c.in) {
-			parts = append(parts, "["+strings.Join(s, " ")+"]")
-		}
-		if got := strings.Join(parts, " "); got != c.want {
+		if got := joinSegments(c.in, bash); got != c.want {
 			t.Errorf("segments(%q) = %s, want %s", c.in, got, c.want)
 		}
+	}
+	// Where the shells differ.
+	for _, c := range []struct {
+		in   string
+		want [3]string // bash, zsh, posix
+	}{
+		{`a 3>x b`, [3]string{`[a b]`, `[a b]`, `[a b]`}},
+		{`a 30>x b`, [3]string{`[a b]`, `[a 30 b]`, `[a 30 b]`}},
+		{`a 3&>x b`, [3]string{`[a 3 b]`, `[a b]`, `[a 3] [b]`}},
+		{`a 30&>x b`, [3]string{`[a 30 b]`, `[a 30 b]`, `[a 30] [b]`}},
+	} {
+		for i, sh := range []dialect{bash, zsh, posix} {
+			if got := joinSegments(c.in, sh); got != c.want[i] {
+				t.Errorf("segments(%q) as dialect %d = %s, want %s", c.in, sh, got, c.want[i])
+			}
+		}
+	}
+}
+
+func joinSegments(in string, sh dialect) string {
+	var parts []string
+	for _, c := range segments(in, sh, readings{}) {
+		parts = append(parts, "["+strings.Join(c.words, " ")+"]")
+	}
+	return strings.Join(parts, " ")
+}
+
+// The hook runs before every command: its time must not grow with the square
+// of the command's length. The first of these once took 39 s.
+func TestJudgeIsLinear(t *testing.T) {
+	const size = 1 << 20
+	for _, unit := range []string{"a 10>x ", "A=1 10>x ", "(", "$(( "} {
+		start := time.Now()
+		if got := Judge(strings.Repeat(unit, size/len(unit))); got != "" {
+			t.Errorf("%q repeated is refused: %s", unit, got)
+		}
+		if d := time.Since(start); d > 10*time.Second {
+			t.Errorf("%q repeated to 1 MiB took %v", unit, d)
+		}
+	}
+}
+
+// Kept before TestJudgeNestedBodies: without this, that one never ends, and with
+// -failfast this one says so at once.
+func TestReadingsFirst(t *testing.T) {
+	seen := readings{}
+	for _, c := range []struct {
+		r    reading
+		want bool
+	}{
+		{reading{"a", bash}, true},
+		{reading{"a", bash}, false},
+		{reading{"a", zsh}, true},
+		{reading{"b", bash}, true},
+		{reading{"a", zsh}, false},
+	} {
+		if got := seen.first(c.r); got != c.want {
+			t.Errorf("first(%v) = %v, want %v", c.r, got, c.want)
+		}
+	}
+}
+
+// A command line already judged for a shell is not judged again for it, and still
+// is for another.
+func TestJudgeAsReadsOnce(t *testing.T) {
+	const suite = "go test ./..."
+	seen := readings{}
+	for _, c := range []struct {
+		sh   dialect
+		want bool
+	}{{bash, true}, {bash, false}, {zsh, true}, {zsh, false}} {
+		if got := judgeAs(suite, c.sh, seen); (got != "") != c.want {
+			t.Errorf("judgeAs(%q, %v) = %q, want a refusal: %v", suite, c.sh, got, c.want)
+		}
+	}
+}
+
+// Each level may be read by three shells: reading each text once per shell keeps
+// 200 levels from being 3^200 readings.
+func TestJudgeNestedBodies(t *testing.T) {
+	nested := strings.Repeat("(bash; zsh; dash) <<E\n", 200)
+	if got := Judge(nested + "ls"); got != "" {
+		t.Errorf("nested bodies running ls are refused: %s", got)
+	}
+	if got := Judge(nested + "go test ./..."); !strings.Contains(got, "whole suite") {
+		t.Errorf("nested bodies running the suite: got %q, want a refusal", got)
 	}
 }
 
