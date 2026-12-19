@@ -340,6 +340,21 @@ func TestReadingsFirst(t *testing.T) {
 	}
 }
 
+// A command line already judged for a shell is not judged again for it, and still
+// is for another.
+func TestJudgeAsReadsOnce(t *testing.T) {
+	const suite = "go test ./..."
+	seen := readings{}
+	for _, c := range []struct {
+		sh   dialect
+		want bool
+	}{{bash, true}, {bash, false}, {zsh, true}, {zsh, false}} {
+		if got := judgeAs(suite, c.sh, seen); (got != "") != c.want {
+			t.Errorf("judgeAs(%q, %v) = %q, want a refusal: %v", suite, c.sh, got, c.want)
+		}
+	}
+}
+
 // Each level may be read by three shells: reading each text once per shell keeps
 // 200 levels from being 3^200 readings.
 func TestJudgeNestedBodies(t *testing.T) {
