@@ -154,6 +154,12 @@ func TestJudge(t *testing.T) {
 		{"{ bash; zsh; } <<E\ntimeout 2&>log go test ./...\nE", "whole suite"},
 		{"(cat; zsh) <<E | bash\ntimeout 30>log go test ./...\nE", "whole suite"},
 		{"<<E zsh\ntimeout 30>log go test ./...\nE", "whole suite"},
+		// ... and by a shell its body starts, which takes over the rest
+		{"bash <<E\nzsh\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"zsh <<E\nbash\ntimeout 2&>log go test ./...\nE", "whole suite"},
+		{"bash <<E\nbash\nzsh\ntimeout 30>log go test ./...\nE", "whole suite"},
+		{"bash <<E\nzsh\ndash\ntimeout 2&>log go test ./...\nE", "whole suite"},
+		{"bash <<E\nzsh x.sh\ntimeout 30>log go test ./...\nE", ""},
 		// zsh's forced and combined redirections
 		{">! log go test ./...", "whole suite"},
 		{">>! log go test ./...", "whole suite"},
@@ -304,6 +310,26 @@ func TestJudgeIsLinear(t *testing.T) {
 		}
 		if d := time.Since(start); d > 10*time.Second {
 			t.Errorf("%q repeated to 1 MiB took %v", unit, d)
+		}
+	}
+}
+
+// Kept before TestJudgeNestedBodies: without this, that one never ends, and with
+// -failfast this one says so at once.
+func TestReadingsFirst(t *testing.T) {
+	seen := readings{}
+	for _, c := range []struct {
+		r    reading
+		want bool
+	}{
+		{reading{"a", bash}, true},
+		{reading{"a", bash}, false},
+		{reading{"a", zsh}, true},
+		{reading{"b", bash}, true},
+		{reading{"a", zsh}, false},
+	} {
+		if got := seen.first(c.r); got != c.want {
+			t.Errorf("first(%v) = %v, want %v", c.r, got, c.want)
 		}
 	}
 }

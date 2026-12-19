@@ -763,13 +763,18 @@ func segments(s string, sh dialect, seen readings) []command {
 					if d.notStdin && !dup {
 						continue
 					}
-					readers := all
+					readers := slices.Clone(all)
 					if own, ok := byCommand[d.at]; ok {
 						readers = []dialect{own}
 					}
-					for _, r := range readers {
-						if seen.first(reading{bodies[k], r}) {
-							out = append(out, segments(bodies[k], r, seen)...)
+					// A shell started inside the body takes over the rest of it
+					// (bash <<E, then a line that says zsh): it is a reader too.
+					for n := 0; n < len(readers); n++ {
+						if r := readers[n]; seen.first(reading{bodies[k], r}) {
+							inside := segments(bodies[k], r, seen)
+							_, more := stdinShells(inside, 0)
+							readers = append(readers, more...)
+							out = append(out, inside...)
 						}
 					}
 				}
