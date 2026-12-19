@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -90,13 +91,25 @@ func waiver(dir string) string {
 	for d, prev := filepath.Clean(dir), ""; d != prev; prev, d = d, filepath.Dir(d) {
 		if _, err := os.Stat(filepath.Join(d, "go.mod")); err == nil {
 			p := filepath.Join(d, WaiverFile)
-			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 && committed(d, WaiverFile) {
 				return p
 			}
 			return ""
 		}
 	}
 	return ""
+}
+
+// committed reports whether name, in dir, is in the commit HEAD names and the
+// working copy holds that same content: a waiver written on the spot by the
+// session it would excuse is not one, it has to go through review first.
+func committed(dir, name string) bool {
+	git := func(args ...string) bool {
+		c := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		c.Stdin, c.Stdout, c.Stderr = nil, nil, nil
+		return c.Run() == nil
+	}
+	return git("cat-file", "-e", "HEAD:./"+name) && git("diff", "--quiet", "HEAD", "--", name)
 }
 
 // Judge returns why command would run heavy work on this machine, or "".
@@ -130,6 +143,18 @@ func judgeSegment(w []string) string {
 		return judgeTest("gotest", w[1:])
 	case "mutsweep":
 		return judgeMutsweep(w[1:])
+	case "sh", "bash", "zsh", "dash", "ksh":
+		// sh -c 'cmd', sh -ec 'cmd': the string is a command line of its own.
+		for i, a := range w[1:] {
+			if !strings.HasPrefix(a, "-") {
+				break // a script file, read from disk: not visible here
+			}
+			if !strings.HasPrefix(a, "--") && strings.ContainsRune(a, 'c') && i+2 < len(w) {
+				return Judge(w[i+2])
+			}
+		}
+	case "eval":
+		return Judge(strings.Join(w[1:], " "))
 	}
 	return ""
 }
@@ -163,7 +188,11 @@ func judgeTest(name string, args []string) string {
 				return ""
 			}
 		case "run":
-			run = true
+			if !hasV && i+1 < len(args) {
+				v = args[i+1]
+			}
+			// -run '' selects every test: it is the whole suite.
+			run = run || v != ""
 		case "bench":
 			if !hasV && i+1 < len(args) {
 				v = args[i+1]
@@ -217,14 +246,24 @@ func flagOf(a string) (name, value string, hasValue bool) {
 	return strings.TrimPrefix(a, "test."), "", false
 }
 
-// stripPrefix drops variable assignments and the wrappers that run the rest
-// of the line as a command (env, time, nice, nohup, command, exec, timeout).
+// shellWords are the reserved words and grouping marks that may open a simple
+// command without being it: `if ! go test ./...; then`, `{ go test ./...; }`.
+var shellWords = map[string]bool{
+	"!": true, "{": true, "}": true, "if": true, "then": true, "else": true,
+	"elif": true, "do": true, "while": true, "until": true,
+}
+
+// stripPrefix drops variable assignments, the shell's reserved words, and the
+// wrappers that run the rest of the line as a command (env, time, nice, nohup,
+// command, exec, timeout).
 func stripPrefix(w []string) []string {
 	for len(w) > 0 {
 		switch b := filepath.Base(w[0]); {
-		case isAssignment(w[0]):
+		case isAssignment(w[0]) || shellWords[w[0]]:
 			w = w[1:]
-		case b == "env" || b == "time" || b == "nohup" || b == "command" || b == "exec":
+		case b == "env":
+			w = stripEnv(w[1:])
+		case b == "time" || b == "nohup" || b == "command" || b == "exec":
 			w = w[1:]
 			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
 				w = w[1:]
@@ -255,6 +294,29 @@ func stripPrefix(w []string) []string {
 	return w
 }
 
+// stripEnv drops env's options, with the value of those that take one
+// (-u NAME, -C DIR); -S STRING splits STRING into the command's words.
+func stripEnv(w []string) []string {
+	for len(w) > 0 && strings.HasPrefix(w[0], "-") {
+		o := w[0]
+		w = w[1:]
+		switch {
+		case o == "-u" || o == "--unset" || o == "-C" || o == "--chdir":
+			if len(w) > 0 {
+				w = w[1:]
+			}
+		case o == "-S" || o == "--split-string":
+			if len(w) > 0 {
+				w = append(strings.Fields(w[0]), w[1:]...)
+			}
+			return w
+		case strings.HasPrefix(o, "--split-string="):
+			return append(strings.Fields(strings.TrimPrefix(o, "--split-string=")), w...)
+		}
+	}
+	return w
+}
+
 func isNumber(s string) bool {
 	if s == "" {
 		return false
@@ -280,16 +342,83 @@ func isAssignment(s string) bool {
 	return true
 }
 
+// heredoc is a pending here-document: the line that ends it, and whether
+// leading tabs are stripped before comparing (<<-).
+type heredoc struct {
+	delim string
+	tabs  bool
+}
+
+// readDelimiter reads the word after "<<" at s[i:], quoted or bare, and
+// returns it with the index of its last byte.
+func readDelimiter(s string, i int) (heredoc, int) {
+	var d heredoc
+	if i < len(s) && s[i] == '-' {
+		d.tabs = true
+		i++
+	}
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	var b strings.Builder
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c == '\'' || c == '"' {
+			j := strings.IndexByte(s[i+1:], c)
+			if j < 0 {
+				b.WriteString(s[i+1:])
+				return heredoc{b.String(), d.tabs}, len(s)
+			}
+			b.WriteString(s[i+1 : i+1+j])
+			i += j + 1
+			continue
+		}
+		if strings.IndexByte(" \t\n;&|<>()", c) >= 0 {
+			break
+		}
+		if c != '\\' {
+			b.WriteByte(c)
+		}
+	}
+	d.delim = b.String()
+	return d, i - 1
+}
+
+// skipBodies returns the index just past the bodies of the pending
+// here-documents that start at s[i:], one after the other; a body that is
+// never closed runs to the end of the command, as in the shell.
+func skipBodies(s string, i int, pending []heredoc) int {
+	for _, d := range pending {
+		for i < len(s) {
+			line, rest, found := strings.Cut(s[i:], "\n")
+			if found {
+				i = len(s) - len(rest)
+			} else {
+				i = len(s)
+			}
+			if d.tabs {
+				line = strings.TrimLeft(line, "\t")
+			}
+			if line == d.delim {
+				break
+			}
+		}
+	}
+	return i
+}
+
 // segments splits a shell command into the word lists of its simple
 // commands: quotes and backslashes are honoured; ; & | && || newlines and
 // parentheses separate commands. It is a reader for a gate, not a shell: a
-// command built at run time (eval, sh -c "$x") is invisible to it.
+// command built at run time (sh -c "$x") is invisible to it. A here-document's
+// body is skipped: it is the command's input, not commands.
 func segments(s string) [][]string {
 	var (
-		out   [][]string
-		words []string
-		cur   strings.Builder
-		inW   bool
+		out     [][]string
+		words   []string
+		cur     strings.Builder
+		inW     bool
+		pending []heredoc
 	)
 	endWord := func() {
 		if inW {
@@ -332,6 +461,16 @@ func segments(s string) [][]string {
 				inW = true
 				cur.WriteByte(s[i])
 			}
+		case c == '<' && strings.HasPrefix(s[i:], "<<") && !strings.HasPrefix(s[i:], "<<<"):
+			// A here-document: its body is data for the command, not commands.
+			endWord()
+			var d heredoc
+			d, i = readDelimiter(s, i+2)
+			pending = append(pending, d)
+		case c == '\n' && len(pending) > 0:
+			endSeg()
+			i = skipBodies(s, i+1, pending) - 1
+			pending = nil
 		case c == ';' || c == '&' || c == '|' || c == '\n' || c == '(' || c == ')':
 			endSeg()
 		case c == ' ' || c == '\t':

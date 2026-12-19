@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -42,6 +43,39 @@ func TestJudge(t *testing.T) {
 		{"mutsweep -h", ""},
 		// a positional value spelled like an allowed flag is not that flag
 		{"mutsweep -dir hook -- go test ./...", "mutation sweep"},
+		// reserved words and groups open a command without being it
+		{"if ! go test ./...; then echo red; fi", "whole suite"},
+		{"{ go test ./... ; } | tail", "whole suite"},
+		{"while true; do go test ./...; done", "whole suite"},
+		{"if true; then echo ok; fi", ""},
+		// env options that take a value, and env -S
+		{"env -u GOFLAGS go test ./...", "whole suite"},
+		{"env -C sub go test ./...", "whole suite"},
+		{"env --unset=GOFLAGS go test ./...", "whole suite"},
+		{"env -S 'go test ./...'", "whole suite"},
+		{"env --split-string='go test ./...'", "whole suite"},
+		{"env -u GOFLAGS go test -run TestX .", ""},
+		// an empty -run selects every test
+		{"go test -run '' ./...", "whole suite"},
+		{"go test -run= ./...", "whole suite"},
+		{"go test -run '' -run TestX .", ""},
+		// a command line given as a string
+		{"bash -c 'go test ./...'", "whole suite"},
+		{"sh -ec 'go vet . && go test ./...'", "whole suite"},
+		{"eval go test ./...", "whole suite"},
+		{"bash -c 'go test -run X .'", ""},
+		{"bash script.sh -c 'go test ./...'", ""},
+		{"sh -c", ""},
+		// a here-document's body is data
+		{"git commit -F - <<'EOF'\ngo test ./...\nEOF", ""},
+		{"cat <<EOF\ngo test ./...", ""},
+		{"cat <<< 'go test ./...'", ""},
+		{"cat <<EOF\nx\nEOF\ngo test ./...", "whole suite"},
+		{"cat <<-\"EOF\"\n\tgo test ./...\n\tEOF\ngo test ./...", "whole suite"},
+		{"cat <<A <<B\ngo test ./...\nA\ngo test ./...\nB\ngo test ./...", "whole suite"},
+		{"cat <<A <<B\ngo test ./...\nA\ngo test ./...\nB\necho done", ""},
+		{"cat <<E\\OF; echo\ngo test ./...\nEOF\ngo test .", "offload test ."},
+		{"cat <<'unterminated\ngo test ./...", ""},
 		// nothing left once the prefix is stripped
 		{"FOO=1", ""},
 		{"env", ""},
@@ -110,9 +144,32 @@ func TestStripPrefix(t *testing.T) {
 		{"1A=x go", "1A=x go"},
 		{"=x go", "=x go"},
 		{"timeout", ""},
+		{"! { if go", "go"},
+		{"env -u X -C d -i go", "go"},
+		{"env -u", ""},
+		{"env -S", ""},
 	} {
 		if got := strings.Join(stripPrefix(strings.Fields(c.in)), " "); got != c.want {
 			t.Errorf("stripPrefix(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	if got := strings.Join(stripPrefix([]string{"env", "-S", "go test", "./..."}), " "); got != "go test ./..." {
+		t.Errorf("env -S: %q", got)
+	}
+}
+
+// gitCommit makes dir a repository (again, harmlessly) and commits the files written in it so far.
+func gitCommit(t *testing.T, dir string) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "-A"},
+		{"-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+			"commit", "-q", "--allow-empty", "-m", "fixture"},
+	} {
+		c := exec.Command("git", append([]string{"-C", dir, "-c", "core.hooksPath=" + os.DevNull}, args...)...)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
 	}
 }
@@ -203,6 +260,7 @@ func TestWaiverEmptyDirIsNotTheProcessDir(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	gitCommit(t, mod)
 	t.Chdir(mod)
 	if w := waiver("."); w == "" {
 		t.Fatal(`waiver(".") found nothing in a waived module`)
@@ -230,13 +288,23 @@ func TestHookWaiver(t *testing.T) {
 		t.Fatal("module without waiver: allowed, want refused")
 	}
 	write(WaiverFile, "")
+	gitCommit(t, mod)
 	if out := hookRun(t, bashEvent(sub, "go test ./...")); out == "" {
-		t.Fatal("empty waiver: allowed, want refused (the reason is the waiver)")
+		t.Fatal("empty committed waiver: allowed, want refused (the reason is the waiver)")
 	}
 	write(WaiverFile, "cgo on AppKit: needs macOS\n")
+	if out := hookRun(t, bashEvent(sub, "go test ./...")); out == "" {
+		t.Fatal("waiver written but not committed: allowed, want refused")
+	}
+	gitCommit(t, mod)
 	if out := hookRun(t, bashEvent(sub, "go test ./...")); out != "" {
 		t.Fatalf("waived module: refused %q", out)
 	}
+	write(WaiverFile, "edited by the session it excuses\n")
+	if out := hookRun(t, bashEvent(sub, "go test ./...")); out == "" {
+		t.Fatal("committed waiver edited in the working copy: allowed, want refused")
+	}
+	write(WaiverFile, "cgo on AppKit: needs macOS\n")
 
 	// A waiver above the module root belongs to another module.
 	inner := filepath.Join(mod, "inner")

@@ -52,11 +52,16 @@ instead:
 - `mutsweep` without an `offload` runner after `--` →
   `mutsweep ... -unread-exit 71-77 -- offload test -failfast ./...`.
 
-`-h`, `-c`, `-list`, `-exec offload …` and a `-run` selection stay local. The
-command is split on `;`, `&`, `|` and newlines, and leading `NAME=value`,
-`env`, `time`, `nohup`, `nice`, `timeout`, `command` and `exec` are looked
-through. An event it cannot read is allowed: a refusal is a verdict, not a
-failure mode.
+`-h`, `-c`, `-list`, `-exec offload …` and a non-empty `-run` selection stay
+local (`-run ''` selects every test, so it is a whole suite). The command is
+split on `;`, `&`, `|`, parentheses and newlines; leading `NAME=value`, the
+shell's reserved words (`if`, `then`, `do`, `!`, `{` …), `env` (with `-u`,
+`-C`, `-S`), `time`, `nohup`, `nice`, `timeout`, `command` and `exec` are
+looked through; the string of `sh -c` / `bash -c` and the words of `eval` are
+judged as command lines of their own. A here-document's body is skipped: it
+is input, not commands. A command assembled at run time (`sh -c "$x"`, a
+script file) is not visible to the hook. An event it cannot read is allowed:
+a refusal is a verdict, not a failure mode.
 
 ```json
 {"hooks": {"PreToolUse": [
@@ -66,8 +71,12 @@ failure mode.
 
 A module whose tests must run locally (they drive macOS, a GPU, a display)
 commits a non-empty `.offload-local` at its root; its first line is the
-reason. The waiver covers that module only: a nested module with its own
-`go.mod` does not inherit it.
+reason. It counts only once committed, and only while the working copy holds
+the committed content: a waiver written on the spot by the session it would
+excuse is refused until it has been through review. The waiver covers that
+module only: a nested module with its own `go.mod` does not inherit it. It is
+looked up from the session's working directory (the event's `cwd`), not from
+a `cd` or `go -C` inside the command.
 
 ## Start-up benchmark
 
