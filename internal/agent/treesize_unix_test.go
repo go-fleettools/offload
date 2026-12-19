@@ -29,10 +29,10 @@ func TestTreeSizeCountsBlocksNotApparentSize(t *testing.T) {
 func TestTreeSizeCountsAHardLinkedFileOnce(t *testing.T) {
 	dir := t.TempDir()
 	one := filepath.Join(dir, "a")
-	if err := os.WriteFile(one, make([]byte, 1<<20), 0o600); err != nil {
+	if err := os.WriteFile(one, incompressible(t, 1<<20), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	single, _ := treeSize(dir)
+	single := settledSize(t, dir)
 	for _, n := range []string{"b", "c", "d"} {
 		if err := os.Link(one, filepath.Join(dir, n)); err != nil {
 			t.Skipf("no hard links here: %v", err)

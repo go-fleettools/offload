@@ -272,10 +272,12 @@ const plain = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./
 
 func judgeMutsweep(args []string) string {
 	for i, a := range args {
-		f, _, _ := flagOf(a)
+		f, v, hasV := flagOf(a)
 		switch {
 		case f == "h" || f == "help" || f == "hook":
 			return ""
+		case f == "tally" && (!hasV || v == "true"):
+			return "" // counts the refusals and runs nothing
 		case a == "--":
 			if i+1 < len(args) && filepath.Base(args[i+1]) == "offload" {
 				return ""
@@ -423,11 +425,19 @@ func isAssignment(s string) bool {
 	return true
 }
 
-// heredoc is a pending here-document: the line that ends it, and whether
-// leading tabs are stripped before comparing (<<-).
+// takesValue reports whether words are a wrapper that takes the next word as
+// its own value (timeout, xargs -n) rather than as the command it runs.
+func takesValue(words []string) bool {
+	return len(stripPrefix(append(words[:len(words):len(words)], "0", "x"))) == 1
+}
+
+// heredoc is a pending here-document: the line that ends it, whether leading
+// tabs are stripped before comparing (<<-), and whether it feeds a descriptor
+// other than standard input (3<<EOF).
 type heredoc struct {
-	delim string
-	tabs  bool
+	delim    string
+	tabs     bool
+	notStdin bool
 }
 
 // readDelimiter reads the word after "<<" at s[i:], quoted or bare, and
@@ -543,25 +553,50 @@ func feedsShell(cmds [][]string) bool {
 // body is the command's input, not commands, unless a shell on its line reads
 // commands from standard input: then its commands are read as well. Comments
 // are skipped, and arithmetic ($(( )), (( ))) is one word, so its << is not a
-// here-document.
+// here-document. A redirection (2>&1, >log, < in, &>x) is not a word of its
+// command, wherever it stands on the line; a command substituted into its
+// target is read.
 func segments(s string) [][]string {
 	var (
 		out       [][]string
 		words     []string
 		cur       strings.Builder
 		inW       bool
+		target    bool // the next word is a redirection's target
 		pending   []heredoc
 		lineStart int // index in out of the first command of the current line
 	)
 	endWord := func() {
 		if inW {
-			words = append(words, cur.String())
+			if !target {
+				words = append(words, cur.String())
+			}
+			cur.Reset()
+			inW = false
+			target = false
+		}
+	}
+	// endBeforeRedirection ends the word that the operator at s[i] follows,
+	// and drops it when it is the operator's file descriptor: unquoted digits,
+	// which it returns. Digits that are the previous redirection's target (the
+	// 1 of 2>&1<<E) are not one. Shells disagree on two spellings: 30>log is a
+	// descriptor in bash and an argument in zsh, 2&>log the reverse. There the
+	// digits stay a word when a wrapper takes them as its value, so that
+	// `timeout 30>log go test` is read as the run it is in one of the shells.
+	endBeforeRedirection := func(i int) (fd string) {
+		w := cur.String()
+		if !target && isNumber(w) && strings.HasSuffix(s[:i], w) &&
+			!((s[i] == '&' || len(w) > 1) && takesValue(words)) {
+			fd = w
 			cur.Reset()
 			inW = false
 		}
+		endWord()
+		return fd
 	}
 	endSeg := func() {
 		endWord()
+		target = false
 		if len(words) > 0 {
 			out = append(out, words)
 			words = nil
@@ -596,10 +631,25 @@ func segments(s string) [][]string {
 			}
 		case c == '<' && strings.HasPrefix(s[i:], "<<") && !strings.HasPrefix(s[i:], "<<<"):
 			// A here-document: its body is data for the command, not commands.
-			endWord()
+			fd := endBeforeRedirection(i)
 			var d heredoc
 			d, i = readDelimiter(s, i+2)
+			d.notStdin = strings.Trim(fd, "0") != ""
 			pending = append(pending, d)
+		case c == '<' || c == '>' || strings.HasPrefix(s[i:], "&>"):
+			// A redirection: the operator (< > >> <<< <> >& <& >| &> &>>, and
+			// zsh's >! >>! >&| >&! &>| &>!) and the word after it.
+			endBeforeRedirection(i)
+			for i+1 < len(s) && (s[i+1] == '<' || s[i+1] == '>') {
+				i++
+			}
+			if i+1 < len(s) && s[i+1] == '&' {
+				i++
+			}
+			if i+1 < len(s) && (s[i+1] == '|' || s[i+1] == '!') {
+				i++
+			}
+			target = true
 		case c == '#' && !inW:
 			// A comment runs to the end of its line; the newline still separates.
 			for i+1 < len(s) && s[i+1] != '\n' {
@@ -618,8 +668,10 @@ func segments(s string) [][]string {
 				i, bodies = skipBodies(s, i+1, pending)
 				i--
 				if feedsShell(out[lineStart:]) {
-					for _, b := range bodies {
-						out = append(out, segments(b)...)
+					for k, b := range bodies {
+						if !pending[k].notStdin {
+							out = append(out, segments(b)...)
+						}
 					}
 				}
 				pending = nil

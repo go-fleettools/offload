@@ -30,7 +30,7 @@ func skipNoFlock(t *testing.T) {
 func mkRun(t *testing.T, base, name string, age time.Duration, size int, now time.Time, withLock bool) string {
 	t.Helper()
 	dir := filepath.Join(base, "runs", name)
-	write(t, filepath.Join(dir, "tmp", "blob"), make([]byte, size), now.Add(-age))
+	write(t, filepath.Join(dir, "tmp", "blob"), incompressible(t, size), now.Add(-age))
 	if withLock {
 		write(t, filepath.Join(dir, runLockName), nil, now.Add(-age))
 	}
@@ -167,7 +167,8 @@ func TestServeStopsARunThatGrowsItsDirectory(t *testing.T) {
 	cfg := serveCfg(t, "echo go")
 	cfg.RunDirMax = 64 << 10
 	cfg.GrowthPoll = 10 * time.Millisecond
-	f := script(`head -c 1048576 /dev/zero > "$TMPDIR/big"; sleep 60`)
+	// Not /dev/zero: a compressing file system stores zeros in no block.
+	f := script(`head -c 1048576 /dev/urandom > "$TMPDIR/big"; sleep 60`)
 	h := execHello(f)
 	r := serveLiveUpload(t, cfg, h, f)
 	if r.err != nil {
