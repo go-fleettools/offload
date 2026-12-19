@@ -76,6 +76,34 @@ func TestJudge(t *testing.T) {
 		{"cat <<A <<B\ngo test ./...\nA\ngo test ./...\nB\necho done", ""},
 		{"cat <<E\\OF; echo\ngo test ./...\nEOF\ngo test .", "offload test ."},
 		{"cat <<'unterminated\ngo test ./...", ""},
+		// ... unless a shell on its line reads commands from it
+		{"bash <<'EOF'\ngo test ./...\nEOF", "whole suite"},
+		{"cat <<EOF | bash\ngo test ./...\nEOF", "whole suite"},
+		{"cat <<EOF | sh -s -- x\ngo test ./...\nEOF", "whole suite"},
+		{"cat <<EOF | grep x\ngo test ./...\nEOF", ""},
+		{"bash -c 'cat' <<EOF\ngo test ./...\nEOF", ""},
+		{"bash x.sh <<EOF\ngo test ./...\nEOF", ""},
+		// comments
+		{"# it's slow\ngo test ./...", "whole suite"},
+		{"ls # later; go test ./...", ""},
+		{"echo a#b; go test ./...", "whole suite"},
+		// arithmetic: << is a shift, not a here-document
+		{"echo $((1<<2))\ngo test ./...", "whole suite"},
+		{"((x = 1 << 2))\ngo test ./...", "whole suite"},
+		// shell options before -c
+		{"bash -o pipefail -c 'go test ./...'", "whole suite"},
+		{"bash -O extglob -c 'go test ./...'", "whole suite"},
+		{"bash +x -c 'go test ./...'", "whole suite"},
+		{"bash --norc -c 'go test ./...'", "whole suite"},
+		{"bash --rcfile x -c 'go test ./...'", "whole suite"},
+		// wrappers
+		{"caffeinate -i go test ./...", "whole suite"},
+		{"caffeinate -t 60 go test ./...", "whole suite"},
+		{"sudo -u x go test ./...", "whole suite"},
+		{"go list ./... | xargs go test", "whole suite"},
+		{"xargs -n 1 go test < pkgs", "whole suite"},
+		{"exec -a name go test ./...", "whole suite"},
+		{"sudo -u x -- go test ./...", "whole suite"},
 		// nothing left once the prefix is stripped
 		{"FOO=1", ""},
 		{"env", ""},
@@ -154,6 +182,54 @@ func TestReadDelimiter(t *testing.T) {
 			t.Errorf("readDelimiter(%q) = {%q %v} %d, want {%q %v} %d",
 				c.in, d.delim, d.tabs, end, c.delim, c.tabs, c.end)
 		}
+	}
+}
+
+func TestShellArgs(t *testing.T) {
+	for _, c := range []struct {
+		args    []string
+		command string
+		stdin   bool
+	}{
+		{nil, "", true},
+		{[]string{"-c", "go test"}, "go test", false},
+		{[]string{"-ec", "go test"}, "go test", false},
+		{[]string{"-o", "pipefail", "-c", "go test"}, "go test", false},
+		{[]string{"-O", "extglob", "-c", "go test"}, "go test", false},
+		{[]string{"+x", "-c", "go test"}, "go test", false},
+		{[]string{"--rcfile", "-c", "-c", "go test"}, "go test", false},
+		{[]string{"--norc", "-c", "go test"}, "go test", false},
+		{[]string{"-c"}, "", false},
+		{[]string{"-s", "x"}, "", true},
+		{[]string{"-x"}, "", true},
+		{[]string{"--", "x.sh"}, "", false},
+		{[]string{"-"}, "", true},
+		{[]string{"x.sh", "-c", "go test"}, "", false},
+	} {
+		command, stdin := shellArgs(c.args)
+		if command != c.command || stdin != c.stdin {
+			t.Errorf("shellArgs(%q) = %q %v, want %q %v", c.args, command, stdin, c.command, c.stdin)
+		}
+	}
+}
+
+func TestQuoteArgs(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-run", "TestA|TestB", "./..."}, "-run 'TestA|TestB' ./..."},
+		{[]string{"-run", ""}, "-run ''"},
+		{[]string{"it's"}, `'it'\''s'`},
+		{[]string{"-count=1", "./x/..."}, "-count=1 ./x/..."},
+	} {
+		if got := quoteArgs(c.args); got != c.want {
+			t.Errorf("quoteArgs(%q) = %q, want %q", c.args, got, c.want)
+		}
+	}
+	got := Judge(`go test -tags "a b" ./...`)
+	if !strings.Contains(got, "offload test -tags 'a b' ./...") {
+		t.Errorf("the suggestion lost its quotes: %s", got)
 	}
 }
 

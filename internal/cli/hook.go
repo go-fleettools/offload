@@ -109,7 +109,7 @@ func committed(dir, name string) bool {
 		c.Stdin, c.Stdout, c.Stderr = nil, nil, nil
 		return c.Run() == nil
 	}
-	return git("cat-file", "-e", "HEAD:./"+name) && git("diff", "--quiet", "HEAD", "--", name)
+	return git("cat-file", "-e", "HEAD:./"+name) && git("diff", "--quiet", "--no-ext-diff", "--no-textconv", "HEAD", "--", name)
 }
 
 // Judge returns why command would run heavy work on this machine, or "".
@@ -144,19 +144,56 @@ func judgeSegment(w []string) string {
 	case "mutsweep":
 		return judgeMutsweep(w[1:])
 	case "sh", "bash", "zsh", "dash", "ksh":
-		// sh -c 'cmd', sh -ec 'cmd': the string is a command line of its own.
-		for i, a := range w[1:] {
-			if !strings.HasPrefix(a, "-") {
-				break // a script file, read from disk: not visible here
-			}
-			if !strings.HasPrefix(a, "--") && strings.ContainsRune(a, 'c') && i+2 < len(w) {
-				return Judge(w[i+2])
-			}
-		}
+		// sh -c 'cmd', bash -o pipefail -c 'cmd': the string is a command
+		// line of its own.
+		cmd, _ := shellArgs(w[1:])
+		return Judge(cmd)
 	case "eval":
 		return Judge(strings.Join(w[1:], " "))
 	}
 	return ""
+}
+
+// shells are the command words that run a shell.
+var shells = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true}
+
+// shellArgs reads a shell's arguments: the command string of -c ("" without
+// one), and whether the shell reads its commands from standard input (no -c
+// and no script file, or -s). The values of -o/-O/+o/+O, --rcfile and
+// --init-file are skipped, so `bash -o pipefail -c cmd` finds cmd.
+func shellArgs(args []string) (command string, stdin bool) {
+	var c, s bool
+	i := 0
+	for ; i < len(args); i++ {
+		a := args[i]
+		if a == "--" || a == "-" {
+			i++
+			break
+		}
+		if a == "--rcfile" || a == "--init-file" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			continue
+		}
+		dash := strings.HasPrefix(a, "-")
+		if !dash && !strings.HasPrefix(a, "+") {
+			break // the command string of -c, or a script file
+		}
+		c = c || dash && strings.ContainsRune(a, 'c')
+		s = s || dash && strings.ContainsRune(a, 's')
+		if strings.HasSuffix(a, "o") || strings.HasSuffix(a, "O") {
+			i++ // the option's name: -o pipefail
+		}
+	}
+	switch {
+	case c && i < len(args):
+		return args[i], false
+	case c:
+		return "", false
+	}
+	return "", s || i >= len(args)
 }
 
 // head is the command word of a segment, "" for a segment that is only a
@@ -204,17 +241,34 @@ func judgeTest(name string, args []string) string {
 			fuzz = true
 		}
 	}
-	cmd := strings.TrimSpace(name + " " + strings.Join(args, " "))
+	q := quoteArgs(args)
+	cmd := strings.TrimSpace(name + " " + q)
 	switch {
 	case fuzz:
-		return "offload hook: `" + cmd + "` fuzzes on this machine; run `offload fuzz " + strings.Join(args, " ") + "`." + tail
+		return "offload hook: `" + cmd + "` fuzzes on this machine; run `offload fuzz " + q + "`." + tail
 	case bench:
-		return "offload hook: `" + cmd + "` benchmarks on this machine; run `offload bench " + strings.Join(args, " ") + "`." + tail
+		return "offload hook: `" + cmd + "` benchmarks on this machine; run `offload bench " + q + "`." + tail
 	case !run:
-		return "offload hook: `" + cmd + "` runs a whole suite on this machine; run `offload test " + strings.Join(args, " ") + "`, or select tests with -run." + tail
+		return "offload hook: `" + cmd + "` runs a whole suite on this machine; run `offload test " + q + "`, or select tests with -run." + tail
 	}
 	return ""
 }
+
+// quoteArgs joins args into a shell command line that gives them back as
+// they are: a word holding anything but plain characters is single-quoted,
+// so the command the refusal suggests can be pasted.
+func quoteArgs(args []string) string {
+	q := make([]string, len(args))
+	for i, a := range args {
+		q[i] = a
+		if a == "" || strings.Trim(a, plain) != "" {
+			q[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(q, " ")
+}
+
+const plain = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./=:,+@%^-"
 
 func judgeMutsweep(args []string) string {
 	for i, a := range args {
@@ -253,20 +307,42 @@ var shellWords = map[string]bool{
 	"elif": true, "do": true, "while": true, "until": true,
 }
 
+// wrappers run the rest of their line as a command, after options; each maps
+// to its options that take a value (sudo -u root, xargs -n 1, caffeinate -t 60).
+var wrappers = map[string]map[string]bool{
+	"time":       {},
+	"nohup":      {},
+	"command":    {},
+	"exec":       {"-a": true},
+	"caffeinate": {"-t": true, "-w": true},
+	"sudo": {"-u": true, "-g": true, "-C": true, "-D": true, "-h": true, "-p": true,
+		"-r": true, "-t": true, "-T": true, "-U": true},
+	"xargs": {"-n": true, "-P": true, "-I": true, "-L": true, "-s": true, "-E": true,
+		"-d": true, "-a": true, "-J": true, "-R": true, "-S": true},
+}
+
 // stripPrefix drops variable assignments, the shell's reserved words, and the
-// wrappers that run the rest of the line as a command (env, time, nice, nohup,
-// command, exec, timeout).
+// wrappers that run the rest of the line as a command (env, nice, timeout and
+// those of wrappers).
 func stripPrefix(w []string) []string {
 	for len(w) > 0 {
+		valued, wrapper := wrappers[filepath.Base(w[0])]
 		switch b := filepath.Base(w[0]); {
 		case isAssignment(w[0]) || shellWords[w[0]]:
 			w = w[1:]
 		case b == "env":
 			w = stripEnv(w[1:])
-		case b == "time" || b == "nohup" || b == "command" || b == "exec":
+		case wrapper:
 			w = w[1:]
 			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
+				o := w[0]
 				w = w[1:]
+				if o == "--" {
+					break
+				}
+				if valued[o] && len(w) > 0 {
+					w = w[1:] // the option's value
+				}
 			}
 		case b == "nice":
 			w = w[1:]
@@ -383,10 +459,12 @@ func readDelimiter(s string, i int) (heredoc, int) {
 }
 
 // skipBodies returns the index just past the bodies of the pending
-// here-documents that start at s[i:], one after the other; a body that is
-// never closed runs to the end of the command, as in the shell.
-func skipBodies(s string, i int, pending []heredoc) int {
+// here-documents that start at s[i:], one after the other, and the bodies; a
+// body that is never closed runs to the end of the command, as in the shell.
+func skipBodies(s string, i int, pending []heredoc) (int, []string) {
+	bodies := make([]string, 0, len(pending))
 	for _, d := range pending {
+		var body strings.Builder
 		for i < len(s) {
 			line, rest, found := strings.Cut(s[i:], "\n")
 			if found {
@@ -400,23 +478,45 @@ func skipBodies(s string, i int, pending []heredoc) int {
 			if line == d.delim {
 				break
 			}
+			body.WriteString(line)
+			body.WriteByte('\n')
+		}
+		bodies = append(bodies, body.String())
+	}
+	return i, bodies
+}
+
+// feedsShell reports whether one of the commands reads its commands from
+// standard input: a shell with neither -c nor a script (bash, cat <<EOF | sh).
+func feedsShell(cmds [][]string) bool {
+	for _, c := range cmds {
+		w := stripPrefix(c)
+		if len(w) == 0 || !shells[filepath.Base(w[0])] {
+			continue
+		}
+		if _, stdin := shellArgs(w[1:]); stdin {
+			return true
 		}
 	}
-	return i
+	return false
 }
 
 // segments splits a shell command into the word lists of its simple
 // commands: quotes and backslashes are honoured; ; & | && || newlines and
 // parentheses separate commands. It is a reader for a gate, not a shell: a
 // command built at run time (sh -c "$x") is invisible to it. A here-document's
-// body is skipped: it is the command's input, not commands.
+// body is the command's input, not commands, unless a shell on its line reads
+// commands from standard input: then its commands are read as well. Comments
+// are skipped, and arithmetic ($(( )), (( ))) is one word, so its << is not a
+// here-document.
 func segments(s string) [][]string {
 	var (
-		out     [][]string
-		words   []string
-		cur     strings.Builder
-		inW     bool
-		pending []heredoc
+		out       [][]string
+		words     []string
+		cur       strings.Builder
+		inW       bool
+		pending   []heredoc
+		lineStart int // index in out of the first command of the current line
 	)
 	endWord := func() {
 		if inW {
@@ -465,11 +565,35 @@ func segments(s string) [][]string {
 			var d heredoc
 			d, i = readDelimiter(s, i+2)
 			pending = append(pending, d)
-		case c == '\n' && len(pending) > 0:
+		case c == '#' && !inW:
+			// A comment runs to the end of its line; the newline still separates.
+			for i+1 < len(s) && s[i+1] != '\n' {
+				i++
+			}
+		case strings.HasPrefix(s[i:], "$((") || (c == '(' && !inW && strings.HasPrefix(s[i:], "((")):
+			// Arithmetic: one word up to its "))", so its << is a shift.
+			inW = true
+			j := strings.Index(s[i:], "))")
+			if j < 0 {
+				j = len(s) - i - 2
+			}
+			cur.WriteString(s[i : i+j+2])
+			i += j + 1
+		case c == '\n':
 			endSeg()
-			i = skipBodies(s, i+1, pending) - 1
-			pending = nil
-		case c == ';' || c == '&' || c == '|' || c == '\n' || c == '(' || c == ')':
+			if len(pending) > 0 {
+				var bodies []string
+				i, bodies = skipBodies(s, i+1, pending)
+				i--
+				if feedsShell(out[lineStart:]) {
+					for _, b := range bodies {
+						out = append(out, segments(b)...)
+					}
+				}
+				pending = nil
+			}
+			lineStart = len(out)
+		case c == ';' || c == '&' || c == '|' || c == '(' || c == ')':
 			endSeg()
 		case c == ' ' || c == '\t':
 			endWord()

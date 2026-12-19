@@ -56,10 +56,15 @@ instead:
 local (`-run ''` selects every test, so it is a whole suite). The command is
 split on `;`, `&`, `|`, parentheses and newlines; leading `NAME=value`, the
 shell's reserved words (`if`, `then`, `do`, `!`, `{` …), `env` (with `-u`,
-`-C`, `-S`), `time`, `nohup`, `nice`, `timeout`, `command` and `exec` are
-looked through; the string of `sh -c` / `bash -c` and the words of `eval` are
-judged as command lines of their own. A here-document's body is skipped: it
-is input, not commands. A command assembled at run time (`sh -c "$x"`, a
+`-C`, `-S`), `time`, `nohup`, `nice`, `timeout`, `command`, `exec`,
+`caffeinate`, `sudo` and `xargs` (with their options' values) are looked
+through; the string of `sh -c` / `bash -c` (after options such as
+`-o pipefail`, `-O extglob`, `+x`, `--norc`) and the words of `eval` are
+judged as command lines of their own. Comments are skipped, and arithmetic
+(`$(( ))`, `(( ))`) is one word, so its `<<` is a shift. A here-document's
+body is input, not commands, and is skipped, unless a shell on its line reads
+commands from standard input (`bash <<'EOF'`, `cat <<EOF | sh`): then the body
+is judged too. A command assembled at run time (`sh -c "$x"`, a
 script file) is not visible to the hook. An event it cannot read is allowed:
 a refusal is a verdict, not a failure mode.
 
