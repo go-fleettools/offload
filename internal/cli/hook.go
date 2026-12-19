@@ -114,10 +114,7 @@ const tail = ` This machine is shared by ~25 sessions; heavy runs go to the offl
 
 func judgeSegment(w []string) string {
 	w = stripPrefix(w)
-	if len(w) == 0 {
-		return ""
-	}
-	switch filepath.Base(w[0]) {
+	switch filepath.Base(head(w)) {
 	case "go":
 		i := 1
 		for i < len(w) && strings.HasPrefix(w[i], "-") {
@@ -133,6 +130,16 @@ func judgeSegment(w []string) string {
 		return judgeTest("gotest", w[1:])
 	case "mutsweep":
 		return judgeMutsweep(w[1:])
+	}
+	return ""
+}
+
+// head is the command word of a segment, "" for a segment that is only a
+// prefix (FOO=1, env): filepath.Base("") is ".", which names no gated tool,
+// so an empty segment is allowed without a guard that could be deleted.
+func head(w []string) string {
+	for _, s := range w {
+		return s
 	}
 	return ""
 }
