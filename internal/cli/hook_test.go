@@ -134,6 +134,29 @@ func TestSegments(t *testing.T) {
 	}
 }
 
+func TestReadDelimiter(t *testing.T) {
+	for _, c := range []struct {
+		in    string
+		delim string
+		tabs  bool
+		end   int // index of the delimiter's last byte
+	}{
+		{"EOF\nx", "EOF", false, 2},
+		{"'EOF' x", "EOF", false, 4},
+		{"-\"E O\";", "E O", true, 5},
+		{" E\\OF|", "EOF", false, 4},
+		{"'EOF", "EOF", false, 4},
+		{"'E\nx", "E\nx", false, 4},
+		{"A'B", "AB", false, 3},
+	} {
+		d, end := readDelimiter(c.in, 0)
+		if d.delim != c.delim || d.tabs != c.tabs || end != c.end {
+			t.Errorf("readDelimiter(%q) = {%q %v} %d, want {%q %v} %d",
+				c.in, d.delim, d.tabs, end, c.delim, c.tabs, c.end)
+		}
+	}
+}
+
 func TestStripPrefix(t *testing.T) {
 	for _, c := range []struct{ in, want string }{
 		{"A=1 B=2 go", "go"},

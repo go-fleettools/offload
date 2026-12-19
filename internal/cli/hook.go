@@ -364,13 +364,11 @@ func readDelimiter(s string, i int) (heredoc, int) {
 	for ; i < len(s); i++ {
 		c := s[i]
 		if c == '\'' || c == '"' {
-			j := strings.IndexByte(s[i+1:], c)
-			if j < 0 {
-				b.WriteString(s[i+1:])
-				return heredoc{b.String(), d.tabs}, len(s)
-			}
-			b.WriteString(s[i+1 : i+1+j])
-			i += j + 1
+			// An unterminated quote runs to the end: the word is the
+			// rest of s, and i lands past it so the loop ends.
+			w, _, _ := strings.Cut(s[i+1:], string(c))
+			b.WriteString(w)
+			i += len(w) + 1
 			continue
 		}
 		if strings.IndexByte(" \t\n;&|<>()", c) >= 0 {
