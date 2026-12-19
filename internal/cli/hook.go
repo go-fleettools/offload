@@ -113,9 +113,19 @@ func committed(dir, name string) bool {
 }
 
 // Judge returns why command would run heavy work on this machine, or "".
+// The session's shell may be bash or zsh, so the command is read as each of them
+// would: it is refused when either would run heavy work.
 func Judge(command string) string {
-	for _, words := range segments(command) {
-		if r := judgeSegment(words); r != "" {
+	if r := judgeAs(command, false); r != "" {
+		return r
+	}
+	return judgeAs(command, true)
+}
+
+// judgeAs is Judge for one shell, zsh or bash.
+func judgeAs(command string, zsh bool) string {
+	for _, words := range segments(command, zsh) {
+		if r := judgeSegment(words, zsh); r != "" {
 			return r
 		}
 	}
@@ -125,9 +135,9 @@ func Judge(command string) string {
 const tail = ` This machine is shared by ~25 sessions; heavy runs go to the offload hosts (fractal). ` +
 	`If offload status exits 71 (host unreachable), ask the user. A module that needs this OS commits ` + WaiverFile + ` with its reason.`
 
-func judgeSegment(w []string) string {
+func judgeSegment(w []string, zsh bool) string {
 	w = stripPrefix(w)
-	switch filepath.Base(head(w)) {
+	switch b := filepath.Base(head(w)); b {
 	case "go":
 		i := 1
 		for i < len(w) && strings.HasPrefix(w[i], "-") {
@@ -145,11 +155,11 @@ func judgeSegment(w []string) string {
 		return judgeMutsweep(w[1:])
 	case "sh", "bash", "zsh", "dash", "ksh":
 		// sh -c 'cmd', bash -o pipefail -c 'cmd': the string is a command
-		// line of its own.
+		// line of its own, read by the shell named here.
 		cmd, _ := shellArgs(w[1:])
-		return Judge(cmd)
+		return judgeAs(cmd, b == "zsh")
 	case "eval":
-		return Judge(strings.Join(w[1:], " "))
+		return judgeAs(strings.Join(w[1:], " "), zsh)
 	}
 	return ""
 }
@@ -425,12 +435,6 @@ func isAssignment(s string) bool {
 	return true
 }
 
-// takesValue reports whether words are a wrapper that takes the next word as
-// its own value (timeout, xargs -n) rather than as the command it runs.
-func takesValue(words []string) bool {
-	return len(stripPrefix(append(words[:len(words):len(words)], "0", "x"))) == 1
-}
-
 // heredoc is a pending here-document: the line that ends it, whether leading
 // tabs are stripped before comparing (<<-), and whether it feeds a descriptor
 // other than standard input (3<<EOF).
@@ -506,44 +510,53 @@ func skipBodies(s string, i int, pending []heredoc) (int, []string) {
 // "((" whose inner parenthesis is closed by a ")" followed at once by ")";
 // anything else is nested subshells, "((cd x && go test) )", whose commands
 // must be read, as is an unterminated "((": it does not swallow what follows.
-func arithEnd(s string, i int) int {
+//
+// closing is closers(s): looking the parenthesis up, rather than scanning for
+// it from each "((", keeps a long run of open parentheses linear.
+func arithEnd(s string, i int, closing map[int]int) int {
 	if s[i] == '$' {
 		i++
 	}
 	if !strings.HasPrefix(s[i:], "((") {
 		return -1
 	}
-	depth := 0
-	for j := i; j < len(s); j++ {
-		switch s[j] {
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 1 {
-				if j+1 < len(s) && s[j+1] == ')' {
-					return j + 1
-				}
-				return -1
-			}
-		}
+	if j, ok := closing[i+1]; ok && strings.HasPrefix(s[j+1:], ")") {
+		return j + 1
 	}
 	return -1
 }
 
-// feedsShell reports whether one of the commands reads its commands from
-// standard input: a shell with neither -c nor a script (bash, cat <<EOF | sh).
-func feedsShell(cmds [][]string) bool {
+// closers maps the index of each "(" of s to that of the ")" that closes it.
+func closers(s string) map[int]int {
+	var open []int
+	closing := map[int]int{}
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '(':
+			open = append(open, i)
+		case s[i] == ')' && len(open) > 0:
+			closing[open[len(open)-1]] = i
+			open = open[:len(open)-1]
+		}
+	}
+	return closing
+}
+
+// feedsShell returns the shell, among the commands, that reads its commands
+// from standard input, one with neither -c nor a script (bash, cat <<EOF | sh),
+// or "" when there is none.
+func feedsShell(cmds [][]string) string {
 	for _, c := range cmds {
 		w := stripPrefix(c)
-		if len(w) == 0 || !shells[filepath.Base(w[0])] {
+		b := filepath.Base(head(w))
+		if !shells[b] {
 			continue
 		}
 		if _, stdin := shellArgs(w[1:]); stdin {
-			return true
+			return b
 		}
 	}
-	return false
+	return ""
 }
 
 // segments splits a shell command into the word lists of its simple
@@ -555,9 +568,12 @@ func feedsShell(cmds [][]string) bool {
 // are skipped, and arithmetic ($(( )), (( ))) is one word, so its << is not a
 // here-document. A redirection (2>&1, >log, < in, &>x) is not a word of its
 // command, wherever it stands on the line; a command substituted into its
-// target is read.
-func segments(s string) [][]string {
+// target is read. zsh selects that shell's reading where bash's differs: which
+// digits before a redirection are its descriptor.
+func segments(s string, zsh bool) [][]string {
+	closing := closers(s)
 	var (
+		dup       bool // standard input is another descriptor (<&3) on this line
 		out       [][]string
 		words     []string
 		cur       strings.Builder
@@ -580,13 +596,14 @@ func segments(s string) [][]string {
 	// and drops it when it is the operator's file descriptor: unquoted digits,
 	// which it returns. Digits that are the previous redirection's target (the
 	// 1 of 2>&1<<E) are not one. Shells disagree on two spellings: 30>log is a
-	// descriptor in bash and an argument in zsh, 2&>log the reverse. There the
-	// digits stay a word when a wrapper takes them as its value, so that
-	// `timeout 30>log go test` is read as the run it is in one of the shells.
+	// descriptor in bash and an argument in zsh, 2&>log the reverse.
 	endBeforeRedirection := func(i int) (fd string) {
 		w := cur.String()
-		if !target && isNumber(w) && strings.HasSuffix(s[:i], w) &&
-			!((s[i] == '&' || len(w) > 1) && takesValue(words)) {
+		isFD := zsh && len(w) == 1
+		if s[i] != '&' {
+			isFD = !zsh || len(w) == 1
+		}
+		if isFD && !target && isNumber(w) && strings.HasSuffix(s[:i], w) {
 			fd = w
 			cur.Reset()
 			inW = false
@@ -639,7 +656,10 @@ func segments(s string) [][]string {
 		case c == '<' || c == '>' || strings.HasPrefix(s[i:], "&>"):
 			// A redirection: the operator (< > >> <<< <> >& <& >| &> &>>, and
 			// zsh's >! >>! >&| >&! &>| &>!) and the word after it.
-			endBeforeRedirection(i)
+			fd := endBeforeRedirection(i)
+			if strings.HasPrefix(s[i:], "<&") && strings.Trim(fd, "0") == "" {
+				dup = true
+			}
 			for i+1 < len(s) && (s[i+1] == '<' || s[i+1] == '>') {
 				i++
 			}
@@ -655,9 +675,9 @@ func segments(s string) [][]string {
 			for i+1 < len(s) && s[i+1] != '\n' {
 				i++
 			}
-		case (c == '$' || (c == '(' && !inW)) && arithEnd(s, i) >= 0:
+		case (c == '$' || (c == '(' && !inW)) && arithEnd(s, i, closing) >= 0:
 			// Arithmetic: one word, so its << is a shift.
-			e := arithEnd(s, i)
+			e := arithEnd(s, i, closing)
 			inW = true
 			cur.WriteString(s[i : e+1])
 			i = e
@@ -667,15 +687,16 @@ func segments(s string) [][]string {
 				var bodies []string
 				i, bodies = skipBodies(s, i+1, pending)
 				i--
-				if feedsShell(out[lineStart:]) {
+				if sh := feedsShell(out[lineStart:]); sh != "" {
 					for k, b := range bodies {
-						if !pending[k].notStdin {
-							out = append(out, segments(b)...)
+						if dup || !pending[k].notStdin {
+							out = append(out, segments(b, sh == "zsh")...)
 						}
 					}
 				}
 				pending = nil
 			}
+			dup = false
 			lineStart = len(out)
 		case c == ';' || c == '&' || c == '|' || c == '(' || c == ')':
 			endSeg()

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestJudge(t *testing.T) {
@@ -115,6 +116,24 @@ func TestJudge(t *testing.T) {
 		{"10>log go test ./...", "whole suite"},
 		{"2&>log go test ./...", "whole suite"},
 		{"FOO=1 2&>log go test ./...", "whole suite"},
+		{"timeout -k 10>log 30 go test ./...", "whole suite"},
+		{"timeout 22>log 30 go test ./...", "whole suite"},
+		{"go test -run X -bench 10>log", "offload bench"},
+		{"go test -run X 10>log .", ""},
+		// ... a nested shell reads its own command line, in its own way
+		{"bash -c 'timeout 30>log 60 go test ./...'", "whole suite"},
+		{"bash -c 'timeout 30>log go test ./...'", ""},
+		{"zsh -c 'timeout 30>log go test ./...'", "whole suite"},
+		{"zsh -c 'timeout 30>log 60 go test ./...'", ""},
+		{"eval 'timeout 30>log go test ./...'", "whole suite"},
+		{"eval 'timeout 30>log 60 go test ./...'", "whole suite"},
+		{"bash <<E\ntimeout 30>log go test ./...\nE", ""},
+		{"zsh <<E\ntimeout 30>log go test ./...\nE", "whole suite"},
+		// another descriptor's here-document, made standard input
+		{"bash 3<<E <&3\ngo test ./...\nE", "whole suite"},
+		{"cat 3<<E 0<&3 | bash\ngo test ./...\nE", "whole suite"},
+		{"bash 3<<E 4<&3\ngo test ./...\nE", ""},
+		{"cat <&3\nbash 3<<E\ngo test ./...\nE", ""},
 		// zsh's forced and combined redirections
 		{">! log go test ./...", "whole suite"},
 		{">>! log go test ./...", "whole suite"},
@@ -210,9 +229,7 @@ func TestSegments(t *testing.T) {
 		{`a 2>&- 10<&3 b`, `[a b]`},
 		{`> x a b`, `[a b]`},
 		{`a > 'b c' d`, `[a d]`},
-		{`a 2&>x b`, `[a b]`},
-		{`timeout 30>x b`, `[timeout 30 b]`},
-		{`timeout 3>x b`, `[timeout b]`},
+		{`a 3>x b`, `[a b]`},
 		{`a 2>&1>x b`, `[a b]`},
 		{`a >!x >&|y b`, `[a b]`},
 		{`a x2>y b`, `[a x2 b]`},
@@ -226,12 +243,42 @@ func TestSegments(t *testing.T) {
 		{`a >`, `[a]`},
 		{"a 0<<E b\nx\nE\nc", `[a b] [c]`},
 	} {
-		var parts []string
-		for _, s := range segments(c.in) {
-			parts = append(parts, "["+strings.Join(s, " ")+"]")
-		}
-		if got := strings.Join(parts, " "); got != c.want {
+		if got := joinSegments(c.in, false); got != c.want {
 			t.Errorf("segments(%q) = %s, want %s", c.in, got, c.want)
+		}
+	}
+	// Where the shells differ.
+	for _, c := range []struct{ in, bash, zsh string }{
+		{`a 3>x b`, `[a b]`, `[a b]`},
+		{`a 30>x b`, `[a b]`, `[a 30 b]`},
+		{`a 3&>x b`, `[a 3 b]`, `[a b]`},
+		{`a 30&>x b`, `[a 30 b]`, `[a 30 b]`},
+	} {
+		if bash, zsh := joinSegments(c.in, false), joinSegments(c.in, true); bash != c.bash || zsh != c.zsh {
+			t.Errorf("segments(%q) = %s in bash, %s in zsh, want %s, %s", c.in, bash, zsh, c.bash, c.zsh)
+		}
+	}
+}
+
+func joinSegments(in string, zsh bool) string {
+	var parts []string
+	for _, s := range segments(in, zsh) {
+		parts = append(parts, "["+strings.Join(s, " ")+"]")
+	}
+	return strings.Join(parts, " ")
+}
+
+// The hook runs before every command: its time must not grow with the square
+// of the command's length. The first of these once took 39 s.
+func TestJudgeIsLinear(t *testing.T) {
+	const size = 1 << 20
+	for _, unit := range []string{"a 10>x ", "A=1 10>x ", "(", "$(( "} {
+		start := time.Now()
+		if got := Judge(strings.Repeat(unit, size/len(unit))); got != "" {
+			t.Errorf("%q repeated is refused: %s", unit, got)
+		}
+		if d := time.Since(start); d > 10*time.Second {
+			t.Errorf("%q repeated to 1 MiB took %v", unit, d)
 		}
 	}
 }
