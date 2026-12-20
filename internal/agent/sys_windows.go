@@ -14,6 +14,9 @@ var errLockHeld = errors.New("lock held")
 
 var errUnsupported = errors.New("offload agent: not supported on windows")
 
+// FixUmask does nothing: Windows has no umask.
+func FixUmask() {}
+
 func groupAttr() *syscall.SysProcAttr { return nil }
 
 func terminateGroup(int) error { return errUnsupported }

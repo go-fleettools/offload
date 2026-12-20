@@ -292,6 +292,9 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 	if err := os.MkdirAll(cfg.Base, 0o700); err != nil {
 		return o.refuse(wire.CodeProtocol, "state directory: %v", err)
 	}
+	if err := closeDir(cfg.Base); err != nil {
+		return o.refuse(wire.CodeProtocol, "state directory: %v", err)
+	}
 	maybeGC(cfg.Base, func(trim func() error) error { return whileIdle(&cfg, trim) }, gcFreeBound(cfg, &h))
 	// Before the upload, the run directory and the build: a full disk makes the
 	// run void, and the caller can still pick another host.
@@ -344,6 +347,10 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 
 	runDir := filepath.Join(cfg.Base, "runs", randName())
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		return o.refuse(wire.CodeProtocol, "run directory: %v", err)
+	}
+	if err := closeDir(filepath.Dir(runDir)); err != nil {
+		_ = os.Remove(runDir) // still empty
 		return o.refuse(wire.CodeProtocol, "run directory: %v", err)
 	}
 	// The lock is what tells GC this run is alive (see runHeld); it lasts until

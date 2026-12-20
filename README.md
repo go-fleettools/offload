@@ -466,6 +466,15 @@ failure) is reported as 75.
   directory in batches, so its memory does not grow with the tree, and the sums
   saturate rather than wrap. After an agent crash, processes the run
   started in their own process groups may survive it.
+- The agent and the jobs it starts run under umask 022, whatever the host's
+  umask is, so a test that creates files sees the same modes on every host
+  (in-process runs keep the caller's umask). Before each run the agent removes
+  group and other write from its state directory (`~/.cache/offload`) and from
+  `runs/` in it, if an earlier umask left them writable, and keeps their other
+  bits. If it cannot (the directory is another user's, or is reached through a
+  symlink, which it never changes through), the run is refused and the message
+  gives the `chmod go-w` to run. The other directories already there (caches,
+  locks) keep their modes.
 - Installing the agent on the host by building it (`offload setup`, and the
   automatic install on the first command that finds no agent) takes the
   agent's `install.lock` (needs `flock(1)` on the host; the install is refused

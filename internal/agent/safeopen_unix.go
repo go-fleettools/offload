@@ -122,6 +122,31 @@ func openLockFile(path string) (*os.File, error) { return safeOpen(path, os.O_RD
 // the same conditions as openLockFile.
 func createLockFile(path string) (*os.File, error) { return safeOpen(path, os.O_RDWR, wantLockRW) }
 
+// closeDir takes write permission on the directory at path away from group and
+// others, and keeps its other bits. MkdirAll gives 0700 only to what it creates:
+// a state directory left by another umask keeps its mode, and whoever can write
+// to it can swap a run's files. The chmod goes through the descriptor of a
+// directory opened without following a link, so a writable directory behind a
+// symlink, or one of another user's, is an error.
+func closeDir(path string) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Mode().Perm()&0o022 == 0 {
+		return nil
+	}
+	f, fi, err := safeOpenInfo(path, os.O_RDONLY, wantDir)
+	if err == nil {
+		err = f.Chmod(fi.Mode() &^ 0o022)
+		f.Close()
+	}
+	if err != nil {
+		return fmt.Errorf("%s is writable by group or others and cannot be closed (%w): run chmod go-w %s", path, err, path)
+	}
+	return nil
+}
+
 // openDir opens a directory to list it, refusing anything else.
 func openDir(path string) (*os.File, error) { return safeOpen(path, os.O_RDONLY, wantDir) }
 

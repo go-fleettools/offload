@@ -19,6 +19,9 @@ func createLockFile(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 }
 
+// closeDir does nothing: a Windows mode has no group or other write bit.
+func closeDir(string) error { return nil }
+
 func openDir(path string) (*os.File, error) { return os.Open(path) }
 
 // makeRemovable clears the read-only attribute of a directory.

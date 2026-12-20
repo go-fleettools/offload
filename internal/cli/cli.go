@@ -177,6 +177,7 @@ func NewRoot(d Deps) *cobra.Command {
 				Base: filepath.Join(home, ".cache", "offload"), Home: home,
 				Pin: agent.TasksetPin, Build: d.Version, Reserve: d.Reserve,
 			}
+			agent.FixUmask()
 			return agent.Serve(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout(), cfg)
 		},
 	})
