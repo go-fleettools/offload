@@ -19,8 +19,8 @@ func createLockFile(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 }
 
-// closeDir does nothing: a Windows mode has no group or other write bit.
-func closeDir(string) error { return nil }
+// closeState does nothing: a Windows mode has no group or other bits.
+func closeState(string) error { return nil }
 
 func openDir(path string) (*os.File, error) { return os.Open(path) }
 

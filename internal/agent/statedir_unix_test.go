@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/go-fleettools/offload/internal/wire"
 )
@@ -32,16 +34,18 @@ func modeOf(t *testing.T, path string) os.FileMode {
 }
 
 // MkdirAll leaves an existing directory as it is, so a state directory made
-// under umask 002 stayed writable by the group: a run takes that write away,
-// from the base and from runs/, and keeps every other bit.
-func TestServeTakesWriteAwayFromTheStateDirectories(t *testing.T) {
+// under umask 002 stayed writable by the group. A run closes the base and runs/
+// to everybody else: the directories below the base (bin, the caches) may still
+// be writable by the group, and a closed base puts them out of its reach.
+func TestServeClosesTheStateDirectories(t *testing.T) {
 	for _, c := range []struct{ before, after os.FileMode }{
-		{0o775, 0o755},
-		{0o777, 0o755},
+		{0o775, 0o700},
+		{0o777, 0o700},
 		{0o720, 0o700},
 		{0o702, 0o700},
-		{0o775 | os.ModeSetgid, 0o755 | os.ModeSetgid},
-		{0o755, 0o755},
+		{0o755, 0o700},
+		{0o711, 0o700},
+		{0o775 | os.ModeSetgid, 0o700 | os.ModeSetgid},
 		{0o700, 0o700},
 	} {
 		t.Run(c.before.String(), func(t *testing.T) {
@@ -62,9 +66,30 @@ func TestServeTakesWriteAwayFromTheStateDirectories(t *testing.T) {
 	}
 }
 
-// A writable state directory the agent cannot close is refused: here it is
-// reached through a symlink, which the agent never chmods through.
-func TestServeRefusesAWritableStateDirectoryItCannotClose(t *testing.T) {
+// Both directories are closed before anything else is done with them: a run
+// refused for its disk, before the upload, leaves them closed. Closing runs/
+// after a run directory was made in it let another member of the group swap
+// that directory first.
+func TestServeClosesTheStateDirectoriesFirst(t *testing.T) {
+	cfg := serveCfg(t, "")
+	runs := filepath.Join(cfg.Base, "runs")
+	mkdirMode(t, runs, 0o775)
+	mkdirMode(t, cfg.Base, 0o775)
+	cfg.Free = func(string) (uint64, error) { return 3 << 30, nil }
+	h := execHello()
+	h.MinFree = 5 << 30
+	serveBytes(t, cfg, hellos(t, h)).refusal(t, wire.CodeDisk, "bytes free")
+	for _, d := range []string{cfg.Base, runs} {
+		if got := modeOf(t, d); got != 0o700 {
+			t.Errorf("%s: mode %v after the refusal, want 0700", filepath.Base(d), got)
+		}
+	}
+}
+
+// The base may be a link, the user's own layout: its target is what is closed.
+// runs/ is the agent's own, so a link there was planted: the run is refused
+// before the upload and the target keeps its mode.
+func TestServeStateDirectoryLinks(t *testing.T) {
 	t.Run("base", func(t *testing.T) {
 		cfg := serveCfg(t, "")
 		real := filepath.Join(t.TempDir(), "real")
@@ -73,62 +98,116 @@ func TestServeRefusesAWritableStateDirectoryItCannotClose(t *testing.T) {
 		if err := os.Symlink(real, cfg.Base); err != nil {
 			t.Skip(err)
 		}
-		serveBytes(t, cfg, hellos(t, execHello())).refusal(t, wire.CodeProtocol, "chmod go-w "+cfg.Base)
-		if got := modeOf(t, real); got != 0o775 {
-			t.Errorf("the target of the link was chmod'ed to %v", got)
-		}
-	})
-	t.Run("runs", func(t *testing.T) {
-		cfg := serveCfg(t, "")
-		real := filepath.Join(t.TempDir(), "real")
-		mkdirMode(t, real, 0o775)
-		mkdirMode(t, cfg.Base, 0o700)
-		runs := filepath.Join(cfg.Base, "runs")
-		if err := os.Symlink(real, runs); err != nil {
-			t.Skip(err)
-		}
-		f := script("true")
-		serveLiveUpload(t, cfg, execHello(f), f).refusal(t, wire.CodeProtocol, "chmod go-w "+runs)
-	})
-	// a link to a directory nobody else can write to is the user's own layout
-	t.Run("a link to a closed directory is accepted", func(t *testing.T) {
-		cfg := serveCfg(t, "")
-		real := filepath.Join(t.TempDir(), "real")
-		mkdirMode(t, real, 0o755)
-		cfg.Base = filepath.Join(t.TempDir(), "state")
-		if err := os.Symlink(real, cfg.Base); err != nil {
-			t.Skip(err)
-		}
 		f := script("true")
 		if e := serveLiveUpload(t, cfg, execHello(f), f).exit(t); e.Code != 0 {
 			t.Fatalf("%+v", e)
 		}
-	})
-}
-
-// A directory that cannot be read gives the caller the Stat error: the agent
-// reports it to its client, where a crash would only drop the connection.
-func TestCloseDirReturnsTheStatError(t *testing.T) {
-	defer func() {
-		if r := recover(); r != nil {
-			t.Errorf("a missing directory made closeDir panic (%v), want the Stat error", r)
+		if got := modeOf(t, real); got != 0o700 {
+			t.Errorf("the target of the base link has mode %v, want 0700", got)
 		}
-	}()
-	if err := closeDir(filepath.Join(t.TempDir(), "none")); !os.IsNotExist(err) {
-		t.Errorf("a missing directory gave %v, want the Stat error", err)
+	})
+	for _, mode := range []os.FileMode{0o775, 0o755, 0o700} {
+		t.Run("runs to "+mode.String(), func(t *testing.T) {
+			cfg := serveCfg(t, "")
+			real := filepath.Join(t.TempDir(), "real")
+			mkdirMode(t, real, mode)
+			runs := filepath.Join(cfg.Base, "runs")
+			if err := os.Symlink(real, runs); err != nil {
+				t.Skip(err)
+			}
+			r := serveBytes(t, cfg, hellos(t, execHello()))
+			r.refusal(t, wire.CodeProtocol, "run directory: ")
+			r.refusal(t, wire.CodeProtocol, runs)
+			if got := modeOf(t, real); got != mode {
+				t.Errorf("the target of the link was chmod'ed to %v", got)
+			}
+		})
 	}
 }
 
-func TestCloseDirRefusesADirectoryItCannotChmod(t *testing.T) {
+// A run directory is always made by the run: one already there is refused, even
+// empty, and left as it is.
+func TestServeRefusesARunDirectoryItDidNotMake(t *testing.T) {
+	old := randName
+	t.Cleanup(func() { randName = old })
+	randName = func() string { return "fixed" }
+	cfg := serveCfg(t, "")
+	planted := filepath.Join(cfg.Base, "runs", "fixed")
+	mkdirMode(t, planted, 0o755)
+	// recent, so the collection leaves it alone
+	if err := os.Chtimes(planted, time.Now(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f := script("true")
+	serveLiveUpload(t, cfg, execHello(f), f).refusal(t, wire.CodeProtocol, "exists")
+	if got := modeOf(t, planted); got != 0o755 {
+		t.Errorf("the directory already there has mode %v, want 0755", got)
+	}
+	allFree(t, cfg)
+}
+
+// A run directory nothing can be made in: the umask takes every permission from
+// it, as it is made.
+func TestServeRefusesARunDirectoryItCannotUse(t *testing.T) {
 	if os.Geteuid() == 0 {
-		t.Skip("root may chmod any directory")
+		t.Skip("root may write in any directory")
 	}
-	// /tmp is world-writable and root's: the chmod itself fails
-	fi, err := os.Stat("/tmp/.")
-	if err != nil || fi.Mode().Perm()&0o002 == 0 {
-		t.Skip("no world-writable /tmp here")
+	cfg := serveCfg(t, "")
+	mkdirMode(t, filepath.Join(cfg.Base, "runs"), 0o700)
+	old, mask := randName, syscall.Umask(0o022)
+	syscall.Umask(mask)
+	t.Cleanup(func() {
+		randName = old
+		syscall.Umask(mask)
+	})
+	randName = func() string {
+		syscall.Umask(0o777)
+		return "fixed"
 	}
-	if err := closeDir("/tmp/."); err == nil || !strings.Contains(err.Error(), "chmod go-w") {
-		t.Errorf("another user's writable directory gave %v, want a refusal", err)
-	}
+	f := script("true")
+	r := serveLiveUpload(t, cfg, execHello(f), f)
+	syscall.Umask(mask)
+	r.refusal(t, wire.CodeProtocol, filepath.Join("fixed", "tmp"))
+	allFree(t, cfg)
+}
+
+func TestCloseDirRefuses(t *testing.T) {
+	t.Run("a missing directory", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("closeDir panicked (%v), want the open error", r)
+			}
+		}()
+		if err := closeDir(filepath.Join(t.TempDir(), "none")); !os.IsNotExist(err) {
+			t.Errorf("got %v, want the open error", err)
+		}
+	})
+	t.Run("another user's directory", func(t *testing.T) {
+		dir := t.TempDir()
+		mkdirMode(t, dir, 0o755)
+		old := geteuid
+		geteuid = func() int { return os.Geteuid() + 1 }
+		defer func() { geteuid = old }()
+		if err := closeDir(dir); err == nil || !strings.Contains(err.Error(), "its owner or root") {
+			t.Errorf("got %v, want a refusal naming who can fix it", err)
+		}
+		if got := modeOf(t, dir); got != 0o755 {
+			t.Errorf("it was chmod'ed to %v", got)
+		}
+	})
+	t.Run("a directory whose chmod fails", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root may chmod any directory")
+		}
+		fi, err := os.Stat("/tmp/.")
+		if err != nil || fi.Mode().Perm()&0o004 == 0 {
+			t.Skip("no readable /tmp here")
+		}
+		old := geteuid
+		geteuid = func() int { return 0 } // /tmp is root's: the owner check passes
+		defer func() { geteuid = old }()
+		if err := closeDir("/tmp/."); err == nil || !strings.Contains(err.Error(), "chmod go-rwx /tmp/.") {
+			t.Errorf("got %v, want a refusal with the chmod to run", err)
+		}
+	})
 }

@@ -1963,16 +1963,21 @@ func TestServeRunDirectoryErrors(t *testing.T) {
 		cfg := serveCfg(t, "")
 		write(t, filepath.Join(cfg.Base, "runs"), nil, time.Time{})
 		serveLiveUpload(t, cfg, execHello(f), f).refusal(t, wire.CodeProtocol, "run directory: ")
+		// Refused before any core was asked for.
+		if _, err := os.Lstat(filepath.Join(cfg.Base, "locks")); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("locks: %v, want none", err)
+		}
+	})
+	t.Run("the run directory exists", func(t *testing.T) {
+		cfg := serveCfg(t, "")
+		planted := filepath.Join(cfg.Base, "runs", "fixed", "tmp")
+		write(t, planted, nil, time.Time{})
+		serveLiveUpload(t, cfg, execHello(f), f).refusal(t, wire.CodeProtocol, "run directory: ")
+		if _, err := os.Lstat(planted); err != nil {
+			t.Errorf("what was in it is gone: %v", err)
+		}
 		allFree(t, cfg)
 	})
-	for _, name := range []string{"tmp", ".offload-out", "tree"} {
-		t.Run(name, func(t *testing.T) {
-			cfg := serveCfg(t, "")
-			write(t, filepath.Join(cfg.Base, "runs", "fixed", name), nil, time.Time{})
-			serveLiveUpload(t, cfg, execHello(f), f).refusal(t, wire.CodeProtocol, "exists")
-			allFree(t, cfg)
-		})
-	}
 }
 
 func TestServeMaterialiseErrors(t *testing.T) {

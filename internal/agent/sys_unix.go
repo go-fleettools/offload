@@ -12,11 +12,15 @@ import (
 // errLockHeld is what flockNB returns when another process holds the lock.
 var errLockHeld = errors.New("lock held")
 
-// FixUmask gives this process, and the jobs it starts, umask 022 whatever the
-// host's is, so a run makes the same file modes on every host. It is
-// process-wide: the agent command calls it, never Serve, which a client also
-// runs in its own process.
-func FixUmask() { syscall.Umask(0o022) }
+// FixUmask adds 022 to the umask of this process and of the jobs it starts, so
+// what a run makes is never writable by group or others, whatever the host's
+// umask is. It only tightens: a host at 077 stays at 077. It is process-wide: the
+// agent command calls it, never Serve, which a client also runs in its own
+// process.
+func FixUmask() {
+	old := syscall.Umask(0o077) // reading the umask sets it: the strict one meanwhile
+	syscall.Umask(old | 0o022)
+}
 
 func groupAttr() *syscall.SysProcAttr { return &syscall.SysProcAttr{Setpgid: true} }
 
