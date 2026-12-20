@@ -106,11 +106,20 @@ func TestServeRefusesAWritableStateDirectoryItCannotClose(t *testing.T) {
 	})
 }
 
-func TestCloseDirErrors(t *testing.T) {
-	missing := filepath.Join(t.TempDir(), "none")
-	if err := closeDir(missing); !os.IsNotExist(err) {
+// A directory that cannot be read gives the caller the Stat error: the agent
+// reports it to its client, where a crash would only drop the connection.
+func TestCloseDirReturnsTheStatError(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("a missing directory made closeDir panic (%v), want the Stat error", r)
+		}
+	}()
+	if err := closeDir(filepath.Join(t.TempDir(), "none")); !os.IsNotExist(err) {
 		t.Errorf("a missing directory gave %v, want the Stat error", err)
 	}
+}
+
+func TestCloseDirRefusesADirectoryItCannotChmod(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root may chmod any directory")
 	}
