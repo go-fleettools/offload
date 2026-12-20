@@ -347,11 +347,11 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 	queuedMs := time.Since(queued).Milliseconds()
 
 	runDir := filepath.Join(cfg.Base, "runs", randName())
-	err = os.MkdirAll(filepath.Dir(runDir), 0o700)
-	if err == nil {
-		err = os.Mkdir(runDir, 0o700) // one already there is not this run's
+	if err := os.MkdirAll(filepath.Dir(runDir), 0o700); err != nil {
+		return o.refuse(wire.CodeProtocol, "run directory: %v", err)
 	}
-	if err != nil {
+	// Mkdir, not MkdirAll: one already there is not this run's.
+	if err := os.Mkdir(runDir, 0o700); err != nil {
 		return o.refuse(wire.CodeProtocol, "run directory: %v", err)
 	}
 	// The lock is what tells GC this run is alive (see runHeld); it lasts until

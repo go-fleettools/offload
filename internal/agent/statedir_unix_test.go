@@ -169,6 +169,27 @@ func TestServeRefusesARunDirectoryItDidNotMake(t *testing.T) {
 	allFree(t, cfg)
 }
 
+// runs/ that can no longer be made once the queue is over: a file took its name
+// after the directories were closed. The error names runs/, not the run directory
+// that could not have been made in it.
+func TestServeRefusesRunsItCannotMake(t *testing.T) {
+	cfg := serveCfg(t, "")
+	runs := filepath.Join(cfg.Base, "runs")
+	old := randName
+	t.Cleanup(func() { randName = old })
+	randName = func() string {
+		if err := os.WriteFile(runs, nil, 0o600); err != nil {
+			t.Error(err)
+		}
+		return "fixed"
+	}
+	f := script("true")
+	r := serveLiveUpload(t, cfg, execHello(f), f)
+	r.refusal(t, wire.CodeProtocol, "run directory: ")
+	r.refusal(t, wire.CodeProtocol, runs+": ")
+	allFree(t, cfg)
+}
+
 // A run directory nothing can be made in: the umask takes every permission from
 // it, as it is made.
 func TestServeRefusesARunDirectoryItCannotUse(t *testing.T) {
