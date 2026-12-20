@@ -472,13 +472,16 @@ failure) is reported as 75.
   caller's umask). Before each run, and before the upload, the agent closes its
   state directory (`~/.cache/offload`) and `runs/` in it to every other user
   (mode 0700; a setgid bit is kept), whatever an earlier umask left. The
-  directories below (the installed agent, caches, locks) keep their modes and
-  are out of reach behind it. The state directory may be a symlink: its target
-  is closed. The run is refused if either directory belongs to another user, if
-  `runs/` is a symlink, or if the `chmod` fails. Not covered: the parents of the
-  state directory (`~/.cache`) and macOS ACLs are not examined, and what another
-  user planted while the directory was writable is not undone; if that may have
-  happened, remove the state directory while no run or install is live.
+  directories below (the installed agent, caches, locks) keep their modes: once
+  it is closed, no other user can reach them by path. The state directory may be
+  a symlink: its target is closed. The run is refused if either directory belongs
+  to another user, if `runs/` is a symlink, or if the `chmod` fails. Not covered:
+  the parents of the state directory (`~/.cache`), those of its target when it is
+  a symlink, and macOS ACLs are not examined; a process of another user that
+  already held a directory below open keeps that access; installing the agent
+  closes nothing, the first run does; and what another user planted while the
+  directory was writable is not undone. If that may have happened, remove the
+  state directory while no run or install is live.
 - Installing the agent on the host by building it (`offload setup`, and the
   automatic install on the first command that finds no agent) takes the
   agent's `install.lock` (needs `flock(1)` on the host; the install is refused
