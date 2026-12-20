@@ -86,6 +86,29 @@ func TestServeClosesTheStateDirectoriesFirst(t *testing.T) {
 	}
 }
 
+// A base that cannot be closed refuses the run before the upload, and nothing is
+// made in it. There is no runs/ here, so only the base can be what is refused.
+func TestServeRefusesABaseItCannotClose(t *testing.T) {
+	cfg := serveCfg(t, "")
+	mkdirMode(t, cfg.Base, 0o775)
+	old := geteuid
+	geteuid = func() int { return os.Geteuid() + 1 }
+	t.Cleanup(func() { geteuid = old })
+	r := serveBytes(t, cfg, hellos(t, execHello()))
+	r.refusal(t, wire.CodeProtocol, "state directory: ")
+	r.refusal(t, wire.CodeProtocol, "its owner or root")
+	if got := modeOf(t, cfg.Base); got != 0o775 {
+		t.Errorf("the base was chmod'ed to %v", got)
+	}
+	left, err := os.ReadDir(cfg.Base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Errorf("the refused run left %v in the base", left)
+	}
+}
+
 // The base may be a link, the user's own layout: its target is what is closed.
 // runs/ is the agent's own, so a link there was planted: the run is refused
 // before the upload and the target keeps its mode.
