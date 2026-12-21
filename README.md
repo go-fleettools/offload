@@ -7,7 +7,7 @@ running locally.
 
 ```
 GOBIN=~/.local/bin go install github.com/go-fleettools/offload/cmd/offload@v0.2.2
-offload setup            # installs the matching agent on the host (needs ~/sdk/go<ver> there)
+offload setup            # installs the matching agent on the host (fetches ~/sdk/go<ver> through the host's go 1.21+ if absent)
 offload status           # cores, load, free disk, what is running
 ```
 
