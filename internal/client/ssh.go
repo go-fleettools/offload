@@ -224,7 +224,7 @@ func sdkScript(goVersion string) string {
 		`{ echo "could not fetch go` + goVersion + ` with the host's go command (go 1.21 or later is needed on the host, with access to the Go module proxy); install it by hand at $S" >&2; exit 1; }; ` +
 		`[ -x "$T/bin/go" ] || { echo "the toolchain fetched for go` + goVersion + ` has no bin/go under $T; refusing to install" >&2; exit 1; }; ` +
 		`V=$(head -n 1 "$T/VERSION" 2>/dev/null) || V=; ` +
-		`[ "$V" = "go` + goVersion + `" ] || { echo "the host's go ignored GOTOOLCHAIN (go 1.21 or later is needed) and gave a toolchain that is \"$V\", not go` + goVersion + `; refusing to install it as $S" >&2; exit 1; }; ` +
+		`[ "$V" = "go` + goVersion + `" ] || { echo "the host's go ignored GOTOOLCHAIN (go 1.21 or later is needed) and gave a toolchain that is $V, not go` + goVersion + `; refusing to install it as $S" >&2; exit 1; }; ` +
 		`mkdir -p "$HOME/sdk" && rm -rf "$S.part.$$" && cp -R "$T" "$S.part.$$" && chmod -R u+w "$S.part.$$" && mv "$S.part.$$" "$S" || ` +
 		`{ chmod -R u+w "$S.part.$$" 2>/dev/null; rm -rf "$S.part.$$"; echo "could not copy the go` + goVersion + ` toolchain to $S" >&2; exit 1; }; fi; `
 }
