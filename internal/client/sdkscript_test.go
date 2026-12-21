@@ -32,6 +32,7 @@ func newSDKHost(t *testing.T, goBody string) *sdkHost {
 		}
 	}
 	write(filepath.Join(h.tool, "bin", "go"), "#!/bin/sh\ntouch "+h.marker+"\n")
+	write(filepath.Join(h.tool, "VERSION"), "go1.99.9\ntime 2026-01-01T00:00:00Z\n")
 	write(filepath.Join(h.bin, "go"), "#!/bin/sh\necho \"$GOTOOLCHAIN $*\" >> "+h.log+"\n"+goBody)
 	return h
 }
@@ -122,6 +123,23 @@ func TestSDKScriptRefusesAToolchainWithoutGo(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(h.home, "sdk", "go1.99.9")); err == nil {
 		t.Error("an SDK directory was created from a missing toolchain")
+	}
+}
+
+// A host go older than 1.21 ignores GOTOOLCHAIN and answers with its own GOROOT:
+// it must not be installed under the requested version's name.
+func TestSDKScriptRefusesAToolchainOfAnotherVersion(t *testing.T) {
+	h := newSDKHost(t, "")
+	h.bin2(t)
+	if err := os.WriteFile(filepath.Join(h.tool, "VERSION"), []byte("go1.19.8\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := h.run(t)
+	if err == nil || !strings.Contains(out, "not go1.99.9") {
+		t.Fatalf("err=%v out=%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(h.home, "sdk", "go1.99.9")); err == nil {
+		t.Error("a toolchain of another version was installed under the requested name")
 	}
 }
 
