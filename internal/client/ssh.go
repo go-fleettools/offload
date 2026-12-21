@@ -201,10 +201,32 @@ func (s *SSH) Install(ctx context.Context, goVersion, binary string) error {
 // every one of its own steps.
 func buildScript(dir, goVersion, agent string) string {
 	return "set -e; ( umask 077; mkdir -p " + dir + ` ); B="$HOME/.cache/offload"; ` + installLock +
+		sdkScript(goVersion) +
 		"GOBIN=" + dir + ` GOTOOLCHAIN=local GOENV=off GOMODCACHE="$B/gomod" GOCACHE="$B/gocache" GOPATH="$B/gopath" ` +
 		`"$HOME/sdk/go` + goVersion + `/bin/go" install github.com/go-fleettools/offload/cmd/offload@` + agent + ` 9>&-`
 	// 9>&-: the go command and the daemons it starts must not inherit the lock
 	// descriptor; the shell keeps it, so the lock is held until the script ends.
+}
+
+// sdkScript makes sure ~/sdk/go<ver> exists, still under the install lock. An
+// SDK already there is used as it is. A missing one is fetched by the host's
+// own go command through its toolchain mechanism (GOTOOLCHAIN=go<ver>, the
+// toolchain module comes from the default proxy and is verified against the
+// checksum database), then copied to ~/sdk/go<ver> through a temporary name and
+// renamed, so a failed copy never leaves a half SDK that GoRoot would accept.
+// It needs a host go of 1.21 or later; the message says so. The copy keeps the
+// SDK outside the module cache, whose trim must not be able to remove it.
+func sdkScript(goVersion string) string {
+	s := `"$HOME/sdk/go` + goVersion + `"`
+	return `S=` + s + `; if [ ! -x "$S/bin/go" ]; then ` +
+		`echo "offload: installing go` + goVersion + ` into $S" >&2; ` +
+		`T=$(GOTOOLCHAIN=go` + goVersion + ` GOENV=off GOFLAGS= GOMODCACHE="$B/gomod" GOCACHE="$B/gocache" GOPATH="$B/gopath" go env GOROOT 9>&-) || ` +
+		`{ echo "could not fetch go` + goVersion + ` with the host's go command (go 1.21 or later is needed on the host, with access to the Go module proxy); install it by hand at $S" >&2; exit 1; }; ` +
+		`[ -x "$T/bin/go" ] || { echo "the toolchain fetched for go` + goVersion + ` has no bin/go under $T; refusing to install" >&2; exit 1; }; ` +
+		`V=$(head -n 1 "$T/VERSION" 2>/dev/null) || V=; ` +
+		`[ "$V" = "go` + goVersion + `" ] || { echo "the host's go ignored GOTOOLCHAIN (go 1.21 or later is needed) and gave a toolchain that is $V, not go` + goVersion + `; refusing to install it as $S" >&2; exit 1; }; ` +
+		`mkdir -p "$HOME/sdk" && rm -rf "$S.part.$$" && cp -R "$T" "$S.part.$$" && chmod -R u+w "$S.part.$$" && mv "$S.part.$$" "$S" || ` +
+		`{ chmod -R u+w "$S.part.$$" 2>/dev/null; rm -rf "$S.part.$$"; echo "could not copy the go` + goVersion + ` toolchain to $S" >&2; exit 1; }; fi; `
 }
 
 // installLock is the start of the remote script of a build-on-the-host

@@ -192,9 +192,14 @@ func TestRunFuzzReturnsCorpus(t *testing.T) {
 		"f_test.go": "package m\nimport \"testing\"\nfunc FuzzBoom(f *testing.F) { f.Add(\"a\"); f.Fuzz(func(t *testing.T, s string) { if len(s) > 0 && s[0] == 'Z' { t.Fatal(\"found\") } }) }\n",
 	})
 	r, so, se := req("fuzz", dir, ver, "-run=^$", "-fuzz=FuzzBoom", "-fuzztime=20s", ".")
-	res, err := Run(context.Background(), tr, r)
+	// Bounded: the first fuzz run of a toolchain builds an instrumented standard
+	// library into an empty build cache (about 12 s here, minutes on a loaded or
+	// slow machine), and without a bound a stuck run hangs the whole suite.
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	res, err := Run(ctx, tr, r)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("%v\n%s%s", err, so, se)
 	}
 	if res.Code == 0 {
 		t.Skipf("the fuzzer did not find the planted failure in time:\n%s%s", so, se)

@@ -24,7 +24,7 @@ import (
 
 // DefaultGo is the toolchain used on the host. The host's system Go is never
 // used: it is older than the fleet's.
-const DefaultGo = "1.27.4"
+const DefaultGo = "1.27.5"
 
 // DefaultHost is the ssh host that runs the work.
 const DefaultHost = "fractal"
