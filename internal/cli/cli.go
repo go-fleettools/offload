@@ -62,7 +62,8 @@ type Options struct {
 	Go          string
 	Env         map[string]string
 	AgentBinary string
-	Delegate    string // test only: an allow-listed program run locally in place of the host
+	Delegate    string          // test only: an allow-listed program run locally in place of the host
+	Set         map[string]bool // the valued flags given on the command line
 	Verbose     bool
 	Help        bool
 }
@@ -196,7 +197,7 @@ func ParseOptions(args []string, getenv func(string) string) (*Options, []string
 	o := &Options{
 		Host: DefaultHost, Cores: 0, Wait: 2 * time.Minute, MaxLoad: 28, MaxOutputMB: 64,
 		MinFreeGB: float64(agent.DefaultMinFree) / (1 << 30),
-		Go:        DefaultGo, Env: map[string]string{},
+		Go:        DefaultGo, Env: map[string]string{}, Set: map[string]bool{},
 	}
 	if h := getenv("OFFLOAD_HOST"); h != "" {
 		o.Host = h
@@ -236,6 +237,7 @@ func ParseOptions(args []string, getenv func(string) string) (*Options, []string
 			val = args[i]
 		}
 		i++
+		o.Set[name] = true
 		var err error
 		switch name {
 		case "host":
@@ -394,6 +396,14 @@ func runOp(cmd *cobra.Command, d Deps, op string, args []string) error {
 	if o.Delegate != "" {
 		if op != "test" {
 			return fail(wire.CodeUsage, "--delegate is for offload test only")
+		}
+		// These flags shape a run on the host; a delegate runs here, so they
+		// would be dropped without a word.
+		for _, name := range []string{"host", "cores", "wait", "max-load", "max-output-mb", "min-free-gb",
+			"avoid", "go", "env", "pass", "agent-binary"} {
+			if o.Set[name] {
+				return fail(wire.CodeUsage, "--delegate is incompatible with --%s (it shapes a run on the host; give the delegate its own flags after its path)", name)
+			}
 		}
 		return runDelegate(cmd, d, o.Delegate, rest)
 	}

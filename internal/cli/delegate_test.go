@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -160,8 +161,18 @@ func TestDelegateNotStartable(t *testing.T) {
 	_ = se
 }
 
+// The operating system words a missing file its own way, so what is asserted is
+// the error's kind, not its text.
+func TestDelegateRegularFileOfAMissingPath(t *testing.T) {
+	_, err := regularFile(filepath.Join(t.TempDir(), "nope"))
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a missing path: %v", err)
+	}
+}
+
 func TestDelegateRefusals(t *testing.T) {
 	bin := self(t)
+	missing := filepath.Join(t.TempDir(), "nope")
 	other := filepath.Join(t.TempDir(), "other")
 	if err := os.WriteFile(other, []byte("x"), 0o755); err != nil {
 		t.Fatal(err)
@@ -176,7 +187,9 @@ func TestDelegateRefusals(t *testing.T) {
 		{"not listed", delegateEnv(t, other), helperArgs(bin, "pass"), wire.CodeRefused, "not in the allow-list"},
 		{"empty list", delegateEnv(t), helperArgs(bin, "pass"), wire.CodeRefused, "not in the allow-list"},
 		{"relative path", delegateEnv(t, bin), []string{"test", "--delegate", "qemutest"}, wire.CodeUsage, "absolute"},
-		{"missing file", delegateEnv(t, bin), []string{"test", "--delegate", filepath.Join(t.TempDir(), "nope")}, wire.CodeRefused, "no such file"},
+		{"missing file", delegateEnv(t, bin), []string{"test", "--delegate", missing}, wire.CodeRefused, "--delegate " + missing + ":"},
+		{"host flag", delegateEnv(t, bin), []string{"test", "--delegate", bin, "--go", "go1.99"}, wire.CodeUsage, "incompatible with --go"},
+		{"env flag", delegateEnv(t, bin), []string{"test", "--env", "A=b", "--delegate", bin}, wire.CodeUsage, "incompatible with --env"},
 		{"a directory", delegateEnv(t, t.TempDir()), []string{"test", "--delegate", t.TempDir()}, wire.CodeRefused, "not a regular file"},
 		{"not for bench", delegateEnv(t, bin), []string{"bench", "--delegate", bin}, wire.CodeUsage, "offload test only"},
 		{"no config dir", func() (string, error) { return "", os.ErrNotExist }, helperArgs(bin, "pass"), wire.CodeRefused, "no config directory"},

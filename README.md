@@ -122,6 +122,15 @@ refused (74), as is a program that is not listed. The child gets
 `OFFLOAD_DELEGATE=<resolved path>` in its environment. Signing the delegates is
 left for later. `--delegate` is for `test` only.
 
+Delegate binaries MUST live in directories not writable by other users. The
+list of delegates validates the file permissions, not the parent directory.
+
+`--delegate` runs on this machine, so offload's own host flags (`--host`,
+`--cores`, `--wait`, `--max-load`, `--max-output-mb`, `--min-free-gb`,
+`--avoid`, `--go`, `--env`, `--pass`, `--agent-binary`) are refused with it
+(usage, 64) rather than dropped without a word. Give the delegate its own flags
+after its path.
+
 ## Start-up benchmark
 
 `offload startbench` measures the start-up wall time of several linux/amd64
