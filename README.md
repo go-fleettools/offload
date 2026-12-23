@@ -506,7 +506,9 @@ failure) is reported as 75.
   host at 002 runs at 022, a host at 077 stays at 077 (in-process runs keep the
   caller's umask). Before each run, and before the upload, the agent closes its
   state directory (`~/.cache/offload`) and `runs/` in it to every other user
-  (mode 0700; a setgid bit is kept), whatever an earlier umask left. The
+  (mode 0700; a setgid bit is kept when the user is in the directory's group:
+  otherwise Linux clears it, and a system that refuses the `chmod` refuses the
+  run), whatever an earlier umask left. The
   directories below (the installed agent, caches, locks) keep their modes: once
   it is closed, no other user can reach them by path. The state directory may be
   a symlink: its target is closed, even one shared on purpose (a group
