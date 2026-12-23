@@ -3,7 +3,9 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -236,6 +238,92 @@ func TestDelegateAllowListIsNotAFile(t *testing.T) {
 	_, _, err := runDelegateCLI(t, func() (string, error) { return cfg, nil }, cfg, helperArgs(bin, "pass")...)
 	if exitCode(err) != wire.CodeRefused || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("a directory as allow-list: %v", err)
+	}
+}
+
+func TestDelegateMissingAllowListIsEmpty(t *testing.T) {
+	bin := self(t)
+	cfg := t.TempDir()
+	_, _, err := runDelegateCLI(t, func() (string, error) { return cfg, nil }, cfg, helperArgs(bin, "pass")...)
+	if exitCode(err) != wire.CodeRefused || !strings.Contains(err.Error(), "not in the allow-list (0 entries)") {
+		t.Fatalf("no allow-list file: %v", err)
+	}
+}
+
+func TestDelegateUnreadableAllowList(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("mode bits are not enforced")
+	}
+	bin := self(t)
+	cfg := delegateEnv(t, bin)
+	base, _ := cfg()
+	list := filepath.Join(base, "offload", DelegatesFile)
+	if err := os.Chmod(list, 0); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := runDelegateCLI(t, cfg, base, helperArgs(bin, "pass")...)
+	if exitCode(err) != wire.CodeRefused || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("an unreadable allow-list: %v", err)
+	}
+}
+
+// TestDelegateFileSystemFailures forces each call the checks make to fail, one
+// at a time, the way a race on the file system would.
+func TestDelegateFileSystemFailures(t *testing.T) {
+	boom := errors.New("injected failure")
+	bin := self(t)
+	cases := []struct {
+		name string
+		set  func(t *testing.T)
+	}{
+		{"evalSymlinks", func(t *testing.T) {
+			old := evalSymlinks
+			t.Cleanup(func() { evalSymlinks = old })
+			evalSymlinks = func(string) (string, error) { return "", boom }
+		}},
+		{"statPath", func(t *testing.T) {
+			old := statPath
+			t.Cleanup(func() { statPath = old })
+			statPath = func(string) (os.FileInfo, error) { return nil, boom }
+		}},
+		{"openFile", func(t *testing.T) {
+			old := openFile
+			t.Cleanup(func() { openFile = old })
+			openFile = func(string) (*os.File, error) { return nil, boom }
+		}},
+		{"statOpen", func(t *testing.T) {
+			old := statOpen
+			t.Cleanup(func() { statOpen = old })
+			statOpen = func(*os.File) (os.FileInfo, error) { return nil, boom }
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			c.set(t)
+			_, _, err := runDelegateCLI(t, delegateEnv(t, bin), t.TempDir(), helperArgs(bin, "pass")...)
+			if exitCode(err) != wire.CodeRefused || !strings.Contains(err.Error(), "injected failure") {
+				t.Fatalf("%s failing: %v", c.name, err)
+			}
+		})
+	}
+}
+
+func TestDelegateNoWorkingDirectory(t *testing.T) {
+	defer crashAsFailure(t)
+	bin := self(t)
+	t.Setenv("DELEGATE_HELPER", "1")
+	root := NewRoot(Deps{
+		Getwd:     func() (string, error) { return "", errors.New("cwd gone") },
+		Getenv:    noenv,
+		Version:   "v0.0.0",
+		ConfigDir: delegateEnv(t, bin),
+	})
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	root.SetArgs(helperArgs(bin, "pass"))
+	err := root.ExecuteContext(context.Background())
+	if exitCode(err) != wire.CodeUsage || !strings.Contains(err.Error(), "cwd gone") {
+		t.Fatalf("no working directory: %v", err)
 	}
 }
 

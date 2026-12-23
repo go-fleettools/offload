@@ -89,14 +89,23 @@ func allowedDelegate(d Deps, delegate string) (string, error) {
 		delegate, len(list), DelegatesFile)
 }
 
+// The file-system calls the delegate checks make, as seams: a test forces the
+// failure that a real file system only gives in a race.
+var (
+	evalSymlinks = filepath.EvalSymlinks
+	statPath     = os.Stat
+	openFile     = func(name string) (*os.File, error) { return os.Open(name) }
+	statOpen     = func(f *os.File) (os.FileInfo, error) { return f.Stat() }
+)
+
 // regularFile returns p with its symlinks resolved, when it is a regular file
 // that others cannot rewrite.
 func regularFile(p string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(p)
+	resolved, err := evalSymlinks(p)
 	if err != nil {
 		return "", err
 	}
-	fi, err := os.Stat(resolved)
+	fi, err := statPath(resolved)
 	if err != nil {
 		return "", err
 	}
@@ -129,7 +138,7 @@ func readDelegates(d Deps) ([]string, error) {
 		return nil, fmt.Errorf("no config directory: %w", err)
 	}
 	name := filepath.Join(base, "offload", DelegatesFile)
-	f, err := os.Open(name)
+	f, err := openFile(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -137,7 +146,7 @@ func readDelegates(d Deps) ([]string, error) {
 		return nil, err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
+	fi, err := statOpen(f)
 	if err != nil {
 		return nil, err
 	}
