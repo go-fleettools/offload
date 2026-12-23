@@ -40,6 +40,8 @@ func TestJudge(t *testing.T) {
 		{"mutsweep -diff origin/main", "mutation sweep"},
 		{"~/.local/bin/mutsweep -timeout 15m -diff origin/main -- go test ./...", "mutation sweep"},
 		{"mutsweep -diff origin/main -unread-exit 71-77 -- offload test -failfast ./...", ""},
+		// a cross-target runner is reached through offload, whose allow-list holds it
+		{"mutsweep -diff origin/main -unread-exit 71-77,81 -- offload test --delegate /opt/qemutest -root . ./...", ""},
 		{"mutsweep -diff origin/main -- ~/.local/bin/offload test ./...", ""},
 		{"mutsweep -h", ""},
 		{"mutsweep -dir . -diff origin/main -tally", ""},

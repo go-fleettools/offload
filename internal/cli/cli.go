@@ -43,7 +43,8 @@ type Deps struct {
 	Getwd     func() (string, error)
 	Getenv    func(string) string
 	Version   string
-	Reserve   int // agent: physical cores never taken
+	Reserve   int                    // agent: physical cores never taken
+	ConfigDir func() (string, error) // nil = os.UserConfigDir (the --delegate allow-list)
 	// DriverPath, when set, is the program the startbench launcher runs on the
 	// host in place of the installed agent (tests).
 	DriverPath string
@@ -61,6 +62,7 @@ type Options struct {
 	Go          string
 	Env         map[string]string
 	AgentBinary string
+	Delegate    string // test only: an allow-listed program run locally in place of the host
 	Verbose     bool
 	Help        bool
 }
@@ -95,6 +97,10 @@ const flagHelp = `Flags of offload itself go BEFORE the go arguments:
   --env NAME=VALUE      forward a variable (repeatable; secret-looking names are refused)
   --pass NAME           forward NAME from the local environment (repeatable)
   --agent-binary PATH   install this linux/amd64 offload as the agent (development)
+  --delegate PATH       (test only) run PATH, an absolute path listed in <user config dir>/offload/delegates,
+                        on THIS machine instead of go test on the host, for code the host cannot run
+                        (another GOOS/GOARCH, an emulator); the arguments after the flags are its own.
+                        Its status 0 passes, 1 fails, any other is no verdict: 81
   -v, --verbose         report the cores, queueing and run time
 Exit status: go's own, or 64 usage, 71 host unreachable, 72 host over its load
 threshold or without idle cores, 73 all slots taken, 74 request refused, 75
@@ -196,7 +202,8 @@ func ParseOptions(args []string, getenv func(string) string) (*Options, []string
 		o.Host = h
 	}
 	valued := map[string]bool{"host": true, "cores": true, "wait": true, "max-load": true, "max-output-mb": true,
-		"min-free-gb": true, "avoid": true, "go": true, "env": true, "pass": true, "agent-binary": true}
+		"min-free-gb": true, "avoid": true, "go": true, "env": true, "pass": true, "agent-binary": true,
+		"delegate": true}
 	i := 0
 	for i < len(args) {
 		a := args[i]
@@ -273,6 +280,8 @@ func ParseOptions(args []string, getenv func(string) string) (*Options, []string
 			o.Go = val
 		case "agent-binary":
 			o.AgentBinary = val
+		case "delegate":
+			o.Delegate = val
 		case "env":
 			k, v, ok := strings.Cut(val, "=")
 			if !ok {
@@ -381,6 +390,12 @@ func runOp(cmd *cobra.Command, d Deps, op string, args []string) error {
 	}
 	if o.Help {
 		return cmd.Help()
+	}
+	if o.Delegate != "" {
+		if op != "test" {
+			return fail(wire.CodeUsage, "--delegate is for offload test only")
+		}
+		return runDelegate(cmd, d, o.Delegate, rest)
 	}
 	req := client.Request{
 		Op: op, Env: o.Env, Go: o.Go, Cores: o.Cores, WaitSec: int(o.Wait.Seconds()),
