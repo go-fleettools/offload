@@ -171,6 +171,11 @@ var allowedPathFuncs = map[string]string{
 	// named and in an output directory they chose. It is not the remote agent, so
 	// the user is not an adversary of their own files; every name below is the
 	// user's own, none arrives over the wire.
+	// test --delegate: runs a program of the user's own machine that the user's own
+	// allow-list under os.UserConfigDir names; nothing arrives over the wire.
+	"internal/cli os.Open":                         "opens read-only the allow-list under os.UserConfigDir (a regular file, refused when group- or world-writable, read through a 64 KiB limit)",
+	"internal/cli path/filepath.EvalSymlinks":      "resolves the delegate and each allow-list entry so a link and its target are the same file; the result is compared, never opened",
+	"internal/cli os/exec.CommandContext":          "runs the delegate: an absolute, allow-listed, regular file not writable by others; no shell, its arguments are the user's own",
 	"internal/cli os.MkdirAll":                     "the user's own output directory (--dir) and the launcher cache under os.UserCacheDir",
 	"internal/cli os.Stat":                         "metadata of a file the user named; nothing is opened",
 	"internal/cli os.Remove":                       "unlinks the launcher file this command created; acts on the name, never follows a link",

@@ -96,6 +96,41 @@ module only: a nested module with its own `go.mod` does not inherit it. It is
 looked up from the session's working directory (the event's `cwd`), not from
 a `cd` or `go -C` inside the command.
 
+## Cross-target code: `offload test --delegate`
+
+The host runs linux/amd64. Code for another target (tamago/arm64 under QEMU, a
+board) cannot run there, and `mutsweep` must still be given `offload` as its
+runner for the hook to allow it. `--delegate PATH` keeps that contract:
+
+    mutsweep ... -unread-exit 71-77,81 -- offload test --delegate /abs/qemutest -root . ./pkg
+
+`offload test --delegate PATH [args]` runs PATH **on this machine**, in the
+current directory, with `args` as its own arguments, and reads its status as
+`go test`'s: 0 every test passed, 1 at least one failed, anything else (another
+status, a signal, a program that cannot start) is **no verdict** and exits 81.
+`mutsweep` reads any status but its `-caught-exit` (1) as UNREAD, so a crashed
+runner is never a caught mutant. `offload hook` needs no change: the sweep's
+runner is still `offload test`.
+
+PATH must be absolute and listed, one absolute path per line (`#` comments), in
+`<os.UserConfigDir()>/offload/delegates` (`~/Library/Application Support/offload/delegates`
+on macOS, `~/.config/offload/delegates` on Linux). The file is read from the
+user's own configuration and there is no environment override, so a command
+line cannot name its own delegate. PATH and the list are resolved through
+symlinks; a delegate or a list that the group or the world can write is
+refused (74), as is a program that is not listed. The child gets
+`OFFLOAD_DELEGATE=<resolved path>` in its environment. Signing the delegates is
+left for later. `--delegate` is for `test` only.
+
+Delegate binaries MUST live in directories not writable by other users. The
+list of delegates validates the file permissions, not the parent directory.
+
+`--delegate` runs on this machine, so offload's own host flags (`--host`,
+`--cores`, `--wait`, `--max-load`, `--max-output-mb`, `--min-free-gb`,
+`--avoid`, `--go`, `--env`, `--pass`, `--agent-binary`) are refused with it
+(usage, 64) rather than dropped without a word. Give the delegate its own flags
+after its path.
+
 ## Start-up benchmark
 
 `offload startbench` measures the start-up wall time of several linux/amd64
@@ -292,8 +327,8 @@ read prints `free: unknown (...)` and the reason, never 0 bytes.
 `go`'s own status, or: 64 usage, 71 host unreachable, 72 host over its load
 threshold or without idle cores, 73 all slots taken, 74 request refused, 75
 protocol error, 76 output or run-directory limit, 77 agent install failed;
-80 host free disk under `--min-free-gb`; `startbench` adds 78 no A/A control
-and 79 end load over the gate.
+80 host free disk under `--min-free-gb`; 81 a `--delegate` gave no verdict;
+`startbench` adds 78 no A/A control and 79 end load over the gate.
 A `go` status outside 1..255 (the remote agent chooses it, and 0 would hide a
 failure) is reported as 75.
 
