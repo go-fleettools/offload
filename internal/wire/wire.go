@@ -56,6 +56,11 @@ const (
 	// are taken by offload startbench's own verdicts, so this one is 80: still
 	// below 128, which is where go's 128+signal statuses begin.
 	CodeDisk = 80
+	// CodeNoVerdict is a delegate (offload test --delegate) that exited with a
+	// status other than 0 or 1, was killed, or could not be started: it said
+	// nothing about the tests. mutsweep reads every status but its -caught-exit
+	// (1) as UNREAD.
+	CodeNoVerdict = 81
 )
 
 // Entry is one file of the tree to materialise.
