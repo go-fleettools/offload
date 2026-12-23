@@ -122,6 +122,41 @@ func openLockFile(path string) (*os.File, error) { return safeOpen(path, os.O_RD
 // the same conditions as openLockFile.
 func createLockFile(path string) (*os.File, error) { return safeOpen(path, os.O_RDWR, wantLockRW) }
 
+// closeState closes the state directory and, if it exists, runs/ in it to every
+// other user. MkdirAll gives 0700 only to what it creates: a directory left by
+// another umask keeps its mode, and whoever can write to it can swap the agent,
+// the caches or a run's files. What lies deeper keeps its own mode and is out of
+// reach once the base is closed. The base may be a link, the user's own layout,
+// so it is opened as "<base>/." and its target is closed; runs/ is only ever made
+// by the agent, so a link there is refused.
+func closeState(base string) error {
+	if err := closeDir(base + dirSelf); err != nil {
+		return fmt.Errorf("state directory: %w", err)
+	}
+	if err := closeDir(filepath.Join(base, "runs")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("run directory: %w", err)
+	}
+	return nil
+}
+
+// closeDir takes every permission on the directory at path away from group and
+// others, and keeps its other bits. It opens the directory without following a
+// link in the last component, and judges and changes it on that descriptor only.
+func closeDir(path string) error {
+	f, fi, err := safeOpenInfo(path, os.O_RDONLY, wantDir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if st, isStat := fi.Sys().(*syscall.Stat_t); !isStat || int(st.Uid) != geteuid() {
+		return fmt.Errorf("%s is not owned by the user the agent runs as: its owner or root has to fix that", path)
+	}
+	if err := f.Chmod(fi.Mode() &^ 0o077); err != nil {
+		return fmt.Errorf("%s cannot be closed to other users (%w): run chmod go-rwx %s", path, err, path)
+	}
+	return nil
+}
+
 // openDir opens a directory to list it, refusing anything else.
 func openDir(path string) (*os.File, error) { return safeOpen(path, os.O_RDONLY, wantDir) }
 

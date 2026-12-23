@@ -501,6 +501,25 @@ failure) is reported as 75.
   directory in batches, so its memory does not grow with the tree, and the sums
   saturate rather than wrap. After an agent crash, processes the run
   started in their own process groups may survive it.
+- The agent adds 022 to the host's umask for itself and the jobs it starts, so
+  what a test creates is never writable by group or others. It only tightens: a
+  host at 002 runs at 022, a host at 077 stays at 077 (in-process runs keep the
+  caller's umask). Before each run, and before the upload, the agent closes its
+  state directory (`~/.cache/offload`) and `runs/` in it to every other user
+  (mode 0700; a setgid bit is kept when the user is in the directory's group:
+  otherwise Linux clears it, and a system that refuses the `chmod` refuses the
+  run), whatever an earlier umask left. The
+  directories below (the installed agent, caches, locks) keep their modes: once
+  it is closed, no other user can reach them by path. The state directory may be
+  a symlink: its target is closed, even one shared on purpose (a group
+  directory loses its group access). The run is refused if either directory belongs
+  to another user, if `runs/` is a symlink, or if the `chmod` fails. Not covered:
+  the parents of the state directory (`~/.cache`), those of its target when it is
+  a symlink, and macOS ACLs are not examined; a process of another user that
+  already held a directory below open keeps that access; installing the agent
+  closes nothing, the first run does; and what another user planted while the
+  directory was writable is not undone. If that may have happened, remove the
+  state directory while no run or install is live.
 - Installing the agent on the host by building it (`offload setup`, and the
   automatic install on the first command that finds no agent) takes the
   agent's `install.lock` (needs `flock(1)` on the host; the install is refused
