@@ -509,7 +509,8 @@ failure) is reported as 75.
   (mode 0700; a setgid bit is kept), whatever an earlier umask left. The
   directories below (the installed agent, caches, locks) keep their modes: once
   it is closed, no other user can reach them by path. The state directory may be
-  a symlink: its target is closed. The run is refused if either directory belongs
+  a symlink: its target is closed, even one shared on purpose (a group
+  directory loses its group access). The run is refused if either directory belongs
   to another user, if `runs/` is a symlink, or if the `chmod` fails. Not covered:
   the parents of the state directory (`~/.cache`), those of its target when it is
   a symlink, and macOS ACLs are not examined; a process of another user that
