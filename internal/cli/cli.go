@@ -18,6 +18,7 @@ import (
 
 	"github.com/go-fleettools/offload/internal/agent"
 	"github.com/go-fleettools/offload/internal/client"
+	"github.com/go-fleettools/offload/internal/tree"
 	"github.com/go-fleettools/offload/internal/wire"
 	"github.com/go-hamadryad/hamadryad/cobra"
 )
@@ -25,9 +26,6 @@ import (
 // DefaultGo is the toolchain used on the host. The host's system Go is never
 // used: it is older than the fleet's.
 const DefaultGo = "1.27.5"
-
-// DefaultHost is the ssh host that runs the work.
-const DefaultHost = "fractal"
 
 // ExitError carries the process exit status.
 type ExitError struct {
@@ -44,7 +42,7 @@ type Deps struct {
 	Getenv    func(string) string
 	Version   string
 	Reserve   int                    // agent: physical cores never taken
-	ConfigDir func() (string, error) // nil = os.UserConfigDir (the --delegate allow-list)
+	ConfigDir func() (string, error) // nil = os.UserConfigDir (the hosts file and the --delegate allow-list)
 	// DriverPath, when set, is the program the startbench launcher runs on the
 	// host in place of the installed agent (tests).
 	DriverPath string
@@ -87,7 +85,10 @@ func versionOf(bi *debug.BuildInfo, ok bool) string {
 }
 
 const flagHelp = `Flags of offload itself go BEFORE the go arguments:
-  --host NAME           ssh host (default $OFFLOAD_HOST or "fractal")
+  --host NAME           ssh host (default $OFFLOAD_HOST; else a host picked from the pool: the
+                        offload-ccdps VMs, or the lines of <user config dir>/offload/hosts. Among those with
+                        idle cores, load under --max-load and disk over --min-free-gb, one of the least
+                        loaded, the same one for the same module. status and setup act on every host)
   --cores N             physical cores for the run (default 4; bench 1; exec 1)
   --wait DURATION       how long to queue for idle cores (default 2m)
   --max-load X          refuse when the host's 1-minute load is above X (default 28)
@@ -146,7 +147,7 @@ func NewRoot(d Deps) *cobra.Command {
 	}
 	root.AddCommand(&cobra.Command{
 		Use:                "status",
-		Short:              "Show the host's load, free disk and which cores offload holds",
+		Short:              "Show load, free disk and held cores of the host, or of every host of the pool",
 		DisableFlagParsing: true,
 		SilenceUsage:       true,
 		SilenceErrors:      true,
@@ -154,7 +155,7 @@ func NewRoot(d Deps) *cobra.Command {
 	})
 	root.AddCommand(&cobra.Command{
 		Use:                "setup",
-		Short:              "Install the agent on the host",
+		Short:              "Install the agent on the host, or on every host of the pool",
 		DisableFlagParsing: true,
 		SilenceUsage:       true,
 		SilenceErrors:      true,
@@ -197,7 +198,7 @@ func NewRoot(d Deps) *cobra.Command {
 // not offload's starts the rest, so go flags need no "--".
 func ParseOptions(args []string, getenv func(string) string) (*Options, []string, error) {
 	o := &Options{
-		Host: DefaultHost, Cores: 0, Wait: 2 * time.Minute, MaxLoad: 28, MaxOutputMB: 64,
+		Cores: 0, Wait: 2 * time.Minute, MaxLoad: 28, MaxOutputMB: 64,
 		MinFreeGB: float64(agent.DefaultMinFree) / (1 << 30),
 		Go:        DefaultGo, Env: map[string]string{}, Set: map[string]bool{},
 	}
@@ -349,6 +350,9 @@ func runSetup(cmd *cobra.Command, d Deps, args []string) error {
 	if len(rest) != 0 {
 		return fail(wire.CodeUsage, "setup takes only offload's own flags")
 	}
+	if pooled(o, d.Getenv) {
+		return setupAll(cmd, d, o)
+	}
 	tr, err := d.transport(o, cmd.ErrOrStderr())
 	if err != nil {
 		return err
@@ -454,7 +458,22 @@ func runOp(cmd *cobra.Command, d Deps, op string, args []string) error {
 			return fail(wire.CodeUsage, "status takes only offload's own flags")
 		}
 	}
-	tr, err := d.transport(o, cmd.ErrOrStderr())
+	if op == "status" {
+		if pooled(o, d.Getenv) {
+			return statusAll(cmd, d, o, req)
+		}
+	} else if pooled(o, d.Getenv) {
+		// Refuse what needs no host before probing any.
+		if _, err := tree.FindModuleRoot(req.Dir); err != nil {
+			return fail(wire.CodeUsage, "%v", err)
+		}
+	}
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Which host ran a benchmark is part of its result.
+	tr, err := d.target(ctx, o, cmd.ErrOrStderr(), req.Cores, req.Dir, op == "bench")
 	if err != nil {
 		return err
 	}

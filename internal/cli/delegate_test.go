@@ -89,7 +89,7 @@ func runDelegateCLI(t *testing.T, cfg func() (string, error), dir string, args .
 	t.Setenv("DELEGATE_HELPER", "1")
 	root := NewRoot(Deps{
 		Getwd:     func() (string, error) { return dir, nil },
-		Getenv:    noenv,
+		Getenv:    onHost,
 		Version:   "v0.0.0",
 		ConfigDir: cfg,
 	})
@@ -327,7 +327,7 @@ func TestDelegateNoWorkingDirectory(t *testing.T) {
 	t.Setenv("DELEGATE_HELPER", "1")
 	root := NewRoot(Deps{
 		Getwd:     func() (string, error) { return "", errors.New("cwd gone") },
-		Getenv:    noenv,
+		Getenv:    onHost,
 		Version:   "v0.0.0",
 		ConfigDir: delegateEnv(t, bin),
 	})

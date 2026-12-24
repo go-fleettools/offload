@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -118,7 +119,9 @@ func addStartbench(root *cobra.Command, d Deps) {
 					oa = append(oa, "--"+k, v)
 				}
 			}
-			add("host", host)
+			if cmd.Flags().Changed("host") {
+				oa = append(oa, "--host", host) // --host "" stays an error
+			}
 			add("go", goVer)
 			add("agent-binary", agentBin)
 			add("wait", wait)
@@ -148,7 +151,7 @@ func addStartbench(root *cobra.Command, d Deps) {
 		},
 	}
 	f := c.Flags()
-	f.StringVar(&host, "host", "", `ssh host (default $OFFLOAD_HOST or "fractal")`)
+	f.StringVar(&host, "host", "", `ssh host (default $OFFLOAD_HOST, else one picked from the pool, see offload test --help; --pmu-sudo needs one named)`)
 	f.StringVar(&maxLoad, "max-load", "", "refuse when the host's 1-minute load is above X, at the start and at the end (default 28)")
 	f.StringVar(&wait, "wait", "", "how long to queue for an idle core (default 2m)")
 	f.StringVar(&goVer, "go", "", "toolchain on the host")
@@ -365,7 +368,15 @@ func runStartbench(cmd *cobra.Command, d Deps, o *Options, a sbArgs) error {
 	}
 	args = append(args, driver...)
 
-	tr, err := d.transport(o, cmd.ErrOrStderr())
+	// The root wrapper and its sudo rule are set up host by host.
+	if a.pmuSudo && pooled(o, d.Getenv) {
+		return fail(wire.CodeUsage, "--pmu-sudo needs the host that has its sudo rule: name it with --host")
+	}
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tr, err := d.target(ctx, o, cmd.ErrOrStderr(), 1, a.dir, true)
 	if err != nil {
 		return err
 	}

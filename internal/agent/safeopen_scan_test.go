@@ -357,7 +357,7 @@ func importsTracked(files []*ast.File) bool {
 // ParseFiles, crypto/tls's LoadX509KeyPair, net/rpc, os/user) is caught by its
 // import, not by a list of its functions that someone has to complete.
 var inertStd = []string{
-	"bufio", "bytes", "context", "crypto/rand", "crypto/sha256", "encoding/binary",
+	"bufio", "bytes", "cmp", "context", "crypto/rand", "crypto/sha256", "encoding/binary",
 	"encoding/hex", "encoding/json", "errors", "fmt", "io", "math", "math/bits",
 	// path works on the text of a slash name and opens nothing; math/rand/v2 is a
 	// generator seeded by the runtime and reads no file

@@ -198,7 +198,7 @@ func validateHello(h *wire.Hello) error {
 		return fmt.Errorf("protocol version %d, agent speaks %d", h.Version, wire.Version)
 	}
 	switch h.Op {
-	case "test", "fuzz", "bench", "build", "exec", "status":
+	case "test", "fuzz", "bench", "build", "exec", "status", "probe":
 	default:
 		return fmt.Errorf("unknown operation %q", h.Op)
 	}
@@ -281,6 +281,15 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 	}
 	if h.Op == "status" {
 		return o.json(wire.TExit, wire.Exit{Status: statusText(cfg)})
+	}
+	if h.Op == "probe" {
+		err := o.json(wire.TExit, wire.Exit{Probe: probe(cfg, &h)})
+		// A host under the floor is passed over by the client, so it would get
+		// no run and never trim its cache: trim it here, after the answer.
+		if checkFree(cfg, &h) != nil && closeState(cfg.Base) == nil {
+			maybeGC(cfg.Base, func(trim func() error) error { return whileIdle(&cfg, trim) }, gcFreeBound(cfg, &h))
+		}
+		return err
 	}
 	if err := tree.ValidateManifest(h.Manifest); err != nil {
 		return o.refuse(wire.CodeRefused, "%v", err)

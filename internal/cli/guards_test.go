@@ -39,7 +39,7 @@ func crashAsFailure(t *testing.T) {
 }
 
 func TestSetupTransportFailure(t *testing.T) {
-	d := Deps{Getenv: noenv, Version: "(devel)"}
+	d := Deps{Getenv: onHost, Version: "(devel)"}
 	root := NewRoot(d)
 	root.SetOut(io.Discard)
 	root.SetErr(io.Discard)
@@ -91,7 +91,7 @@ func runT(t *testing.T, d Deps, tr client.Transport, args ...string) (so, se str
 		d.Transport = func(*Options) (client.Transport, error) { return tr, nil }
 	}
 	if d.Getenv == nil {
-		d.Getenv = noenv
+		d.Getenv = onHost
 	}
 	if d.Version == "" {
 		d.Version = "v0.0.0"

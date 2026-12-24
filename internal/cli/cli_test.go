@@ -22,6 +22,14 @@ var _ = elf.EM_X86_64
 
 func noenv(string) string { return "" }
 
+// onHost names a host, so that no pool is probed.
+func onHost(k string) string {
+	if k == "OFFLOAD_HOST" {
+		return "fractal"
+	}
+	return ""
+}
+
 func TestParseOptions(t *testing.T) {
 	defer crashAsFailure(t)
 	env := func(k string) string {
@@ -201,7 +209,7 @@ func runCLI(t *testing.T, dir string, tr *scripted, args ...string) (string, str
 	root := NewRoot(Deps{
 		Transport: func(*Options) (client.Transport, error) { return tr, nil },
 		Getwd:     func() (string, error) { return dir, nil },
-		Getenv:    noenv,
+		Getenv:    onHost, // the pool is tested in pool_test.go
 		Version:   "v0.0.0",
 	})
 	var so, se bytes.Buffer

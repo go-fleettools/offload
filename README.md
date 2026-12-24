@@ -1,15 +1,41 @@
 # offload
 
-Run Go tests, fuzzing, benchmarks and builds on a shared remote x86 host
-(`fractal`, a Ryzen 9 7950X), pinned to idle cores, so the workstation stays
-free. The run happens there and so does the build: nothing falls back to
-running locally.
+Run Go tests, fuzzing, benchmarks and builds on a shared remote x86 host,
+picked from a pool, pinned to idle cores, so the workstation stays free. The
+run happens there and so does the build: nothing falls back to running
+locally.
 
 ```
-GOBIN=~/.local/bin go install github.com/go-fleettools/offload/cmd/offload@v0.2.2
-offload setup            # installs the matching agent on the host (fetches ~/sdk/go<ver> through the host's go 1.21+ if absent)
-offload status           # cores, load, free disk, what is running
+GOBIN=~/.local/bin go install github.com/go-fleettools/offload/cmd/offload@latest
+offload setup            # installs the matching agent on every host of the pool (fetches ~/sdk/go<ver> through the host's go 1.21+ if absent)
+offload status           # cores, load, free disk, what is running, per host
 ```
+
+## Which host
+
+`--host NAME`, else `$OFFLOAD_HOST`, names the host, any `ssh` destination
+(`offload test --host fractal ./...`). With neither, offload picks one from the
+pool: `offload-ccdps`, `offload-ccdps-2`, `-4`, `-6`, `-8`, `-9` and `-10`
+(`ssh` aliases from `~/.ssh/config`). A file replaces that list, one host per
+line, `#` comments, at most 32: `<os.UserConfigDir()>/offload/hosts`
+(`~/Library/Application Support/offload/hosts` on macOS,
+`~/.config/offload/hosts` on Linux). A file rather than a variable, so that
+every session, hook and `mutsweep` reads the same pool. A file that is there
+but unusable (empty, a bad name, writable by others) exits 64.
+
+Every member is probed at once. Among those with `--cores` idle cores, load
+under `--max-load` and free disk over `--min-free-gb`, offload takes one whose
+load is close to the lowest, and the same one for the same module (the `go.mod`
+module path), so its caches stay warm. A member without the agent is installed
+when it is picked. A member that does not answer is skipped (named with `-v`);
+when none answers the exit is 71. When none can start the run at once, one is
+still chosen, and its agent queues or refuses it as usual (72, 73, 74, 80).
+There is no second attempt on another host after a refusal.
+
+`status` and `setup` act on every member. `--avoid` and `startbench --pmu-sudo`
+refer to one machine's cores and sudo rules, and need the host named (64
+otherwise). `bench` and `startbench` print the host they picked; the others do
+with `-v`.
 
 ## Use
 
@@ -34,7 +60,7 @@ GOOS=linux GOARCH=amd64 go test -p 4 -exec "offload exec --wait 30m" ./...
 
 Use `-p 4` or fewer with `-exec`: every test binary queues for its own cores.
 
-Offload flags: `--host` (default `$OFFLOAD_HOST` or `fractal`), `--cores N`
+Offload flags: `--host` (default `$OFFLOAD_HOST`, else [the pool](#which-host)), `--cores N`
 (default 4; 1 for bench and exec), `--wait` (queue time for idle cores, default
 2m), `--max-load X` (default 28), `--max-output-mb N` (default 64), `--avoid 9,13`,
 `--min-free-gb X` (default 5; 0 switches the check off), `--go VERSION`,
@@ -50,7 +76,7 @@ instead:
 - a benchmark (`-bench` other than `^$`) → `offload bench`;
 - a fuzz run (`-fuzz`) → `offload fuzz`;
 - `mutsweep` without an `offload` runner after `--` →
-  `mutsweep ... -unread-exit 71-77 -- offload test -failfast ./...`
+  `mutsweep ... -unread-exit 71-77,80 -- offload test -failfast ./...`
   (`mutsweep -tally` runs nothing and is allowed).
 
 `-h`, `-c`, `-list`, `-exec offload …` and a non-empty `-run` selection stay
@@ -102,7 +128,7 @@ The host runs linux/amd64. Code for another target (tamago/arm64 under QEMU, a
 board) cannot run there, and `mutsweep` must still be given `offload` as its
 runner for the hook to allow it. `--delegate PATH` keeps that contract:
 
-    mutsweep ... -unread-exit 71-77,81 -- offload test --delegate /abs/qemutest -root . ./pkg
+    mutsweep ... -unread-exit 71-77,80,81 -- offload test --delegate /abs/qemutest -root . ./pkg
 
 `offload test --delegate PATH [args]` runs PATH **on this machine**, in the
 current directory, with `args` as its own arguments, and reads its status as
