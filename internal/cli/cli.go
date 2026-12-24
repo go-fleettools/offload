@@ -104,7 +104,8 @@ const flagHelp = `Flags of offload itself go BEFORE the go arguments:
                         Its status 0 passes, 1 fails, any other is no verdict: 81
   -v, --verbose         report the cores, queueing and run time
 Exit status: go's own, or 64 usage, 71 host unreachable, 72 host over its load
-threshold or without idle cores, 73 all slots taken, 74 request refused, 75
+threshold or without idle cores, 73 all slots taken (or other admissions held
+the admission lock until the end of --wait), 74 request refused, 75
 protocol error, 76 output limit, 77 agent install failed, 80 host disk below --min-free-gb. Never a local fallback.`
 
 // NewRoot builds the command tree.

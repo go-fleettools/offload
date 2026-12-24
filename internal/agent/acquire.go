@@ -13,6 +13,14 @@ import (
 	"github.com/go-fleettools/offload/internal/wire"
 )
 
+// admissionLimit is how long one admission attempt waits for the admission
+// lock before it reports busy (a variable so tests can shorten it).
+var admissionLimit = 10 * time.Second
+
+// errLockWait is lockBlocking giving up on a lock somebody else holds: that is
+// contention, unlike a failure to open or lock the file.
+var errLockWait = errors.New("held for over")
+
 // lease holds the per-core locks of one run.
 type lease struct {
 	locks []*lock
@@ -120,7 +128,10 @@ func attempt(cfg Config, h *wire.Hello, topo [][]int, pool []int, locks string) 
 			return nil, wire.CodeOverloaded, fmt.Sprintf("load %.1f is above the threshold %.1f", load, h.MaxLoad), nil
 		}
 	}
-	adm, err := lockBlocking(filepath.Join(locks, "admission.lock"), 10*time.Second)
+	adm, err := lockBlocking(filepath.Join(locks, "admission.lock"), admissionLimit)
+	if errors.Is(err, errLockWait) {
+		return nil, wire.CodeBusy, fmt.Sprintf("admission lock held for over %s by other admissions", admissionLimit), nil
+	}
 	if err != nil {
 		return nil, 0, "", err
 	}
@@ -185,7 +196,7 @@ func lockBlocking(path string, limit time.Duration) (*lock, error) {
 			return k, nil
 		}
 		if time.Now().After(end) {
-			return nil, fmt.Errorf("admission lock %s held for over %s", path, limit)
+			return nil, fmt.Errorf("admission lock %s %w %s", path, errLockWait, limit)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

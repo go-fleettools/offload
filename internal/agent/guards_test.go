@@ -715,6 +715,55 @@ func TestAcquireWaitsForItsWait(t *testing.T) {
 	}
 }
 
+// holdAdmission takes the admission lock and shortens the wait of one attempt
+// for it.
+func holdAdmission(t *testing.T, cfg Config) *lock {
+	t.Helper()
+	locks := filepath.Join(cfg.Base, "locks")
+	if err := os.MkdirAll(locks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	adm, err := lockBlocking(filepath.Join(locks, "admission.lock"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := admissionLimit
+	admissionLimit = 30 * time.Millisecond
+	t.Cleanup(func() { admissionLimit = old })
+	return adm
+}
+
+func TestAcquireOutlastsHeldAdmissionLock(t *testing.T) {
+	cfg := fakeConfig(t)
+	adm := holdAdmission(t, cfg)
+	defer adm.release()
+	var notes []string
+	h := hello(1)
+	h.WaitSec = 30
+	l, code, err := acquire(bounded(t), cfg, h, func(m string) {
+		// The first attempt has already given up on the lock.
+		notes = append(notes, m)
+		adm.release()
+	})
+	if err != nil {
+		t.Fatalf("%d %v", code, err)
+	}
+	l.release()
+	if len(notes) != 1 || notes[0] != "waiting: admission lock held for over 30ms by other admissions" {
+		t.Errorf("notes %q", notes)
+	}
+}
+
+func TestAcquireAdmissionLockHeldPastDeadline(t *testing.T) {
+	cfg := fakeConfig(t)
+	adm := holdAdmission(t, cfg)
+	defer adm.release()
+	l, code, err := acquire(bounded(t), cfg, hello(1), func(string) {})
+	if l != nil || code != wire.CodeBusy || err == nil || err.Error() != "admission lock held for over 30ms by other admissions" {
+		t.Fatalf("%v %d %v", l, code, err)
+	}
+}
+
 func TestAcquireLoadBoundary(t *testing.T) {
 	cfg := fakeConfig(t)
 	cfg.LoadAvg = filepath.Join(t.TempDir(), "loadavg")
