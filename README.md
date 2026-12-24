@@ -325,7 +325,8 @@ read prints `free: unknown (...)` and the reason, never 0 bytes.
 ## Exit status
 
 `go`'s own status, or: 64 usage, 71 host unreachable, 72 host over its load
-threshold or without idle cores, 73 all slots taken, 74 request refused, 75
+threshold or without idle cores, 73 all slots taken (or other admissions held
+the admission lock until the end of `--wait`), 74 request refused, 75
 protocol error, 76 output or run-directory limit, 77 agent install failed;
 80 host free disk under `--min-free-gb`; 81 a `--delegate` gave no verdict;
 `startbench` adds 78 no A/A control and 79 end load over the gate.
