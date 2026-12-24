@@ -38,6 +38,17 @@ func TestGuardPoolConfigDir(t *testing.T) {
 	}
 }
 
+// openAndFail opens a readable file and reports an error with it, so that code
+// ignoring the error would read it. The file is closed with the test: Windows
+// does not remove an open file.
+func openAndFail(t *testing.T, name string) func(string) (*os.File, error) {
+	return func(string) (*os.File, error) {
+		f, _ := os.Open(name)
+		t.Cleanup(func() { _ = f.Close() })
+		return f, errors.New("cannot open")
+	}
+}
+
 // hostsDir is a config directory whose hosts file holds content.
 func hostsDir(t *testing.T, content string) (Deps, string) {
 	t.Helper()
@@ -74,10 +85,7 @@ func TestGuardPoolFile(t *testing.T) {
 	d, name = hostsDir(t, "a\n")
 	old := openFile
 	defer func() { openFile = old }()
-	openFile = func(string) (*os.File, error) {
-		f, _ := os.Open(name)
-		return f, errors.New("cannot open")
-	}
+	openFile = openAndFail(t, name)
 	refused("open", d, "cannot open")
 	dir := t.TempDir()
 	openFile = func(string) (*os.File, error) { return os.Open(dir) }
@@ -105,10 +113,7 @@ func TestGuardPoolKey(t *testing.T) {
 	}
 	old := openFile
 	defer func() { openFile = old }()
-	openFile = func(name string) (*os.File, error) {
-		f, _ := os.Open(name)
-		return f, errors.New("cannot open")
-	}
+	openFile = openAndFail(t, filepath.Join(mod, "go.mod"))
 	if got := poolKey(mod); got != mod {
 		t.Errorf("unreadable go.mod: %q", got)
 	}
@@ -158,6 +163,9 @@ func TestGuardPoolNeedsAModuleBeforeProbing(t *testing.T) {
 }
 
 func TestGuardPoolPMUSudoNeedsAHost(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("startbench is POSIX-only: refused on windows, see TestStartbenchRefusesWindows")
+	}
 	a := idle(0)
 	bin := fakeELF(t, uint16(elf.EM_X86_64), 2, 2)
 	_, _, err := runPool(t, map[string]*fakeHost{"a": a}, "a\n", "startbench", "--pmu-sudo", "x="+bin, "y="+bin)
