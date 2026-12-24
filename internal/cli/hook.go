@@ -187,8 +187,8 @@ func (d dialect) isDescriptor(n int, amp bool) bool {
 	return d == bash || n == 1
 }
 
-const tail = ` This machine is shared by ~25 sessions; heavy runs go to the offload hosts (fractal). ` +
-	`If offload status exits 71 (host unreachable), ask the user. A module that needs this OS commits ` + WaiverFile + ` with its reason.`
+const tail = ` This machine is shared by ~25 sessions; heavy runs go to the offload host pool (offload picks one). ` +
+	`If offload status exits 71 (no host reachable), ask the user. A module that needs this OS commits ` + WaiverFile + ` with its reason.`
 
 func judgeSegment(w []string, sh dialect, seen readings) string {
 	w = stripPrefix(w)
@@ -348,11 +348,11 @@ func judgeMutsweep(args []string) string {
 				return ""
 			}
 			return "offload hook: this mutation sweep runs its tests on this machine; give it offload as its runner: " +
-				"`mutsweep ... -unread-exit 71-77 -- offload test -failfast ./...`." + tail
+				"`mutsweep ... -unread-exit 71-77,80 -- offload test -failfast ./...`." + tail
 		}
 	}
 	return "offload hook: this mutation sweep runs `go test` on this machine for every mutant; give it offload as its runner: " +
-		"`mutsweep ... -unread-exit 71-77 -- offload test -failfast ./...`." + tail
+		"`mutsweep ... -unread-exit 71-77,80 -- offload test -failfast ./...`." + tail
 }
 
 // flagOf splits "-name=value" or "--name" into its name and value.

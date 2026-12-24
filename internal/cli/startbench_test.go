@@ -51,7 +51,7 @@ func TestStartbenchRefusesWindows(t *testing.T) {
 	root := NewRoot(Deps{
 		Transport:  func(*Options) (client.Transport, error) { return tr, nil },
 		Getwd:      func() (string, error) { return work, nil },
-		Getenv:     noenv,
+		Getenv:     onHost,
 		Version:    "v0.0.0",
 		DriverPath: "/stub/driver",
 	})
@@ -98,7 +98,7 @@ func runSB(t *testing.T, dir string, tr client.Transport, args ...string) (strin
 	root := NewRoot(Deps{
 		Transport:  func(*Options) (client.Transport, error) { return tr, nil },
 		Getwd:      func() (string, error) { return dir, nil },
-		Getenv:     noenv,
+		Getenv:     onHost,
 		Version:    "v0.0.0",
 		DriverPath: "/stub/driver",
 	})
@@ -328,7 +328,7 @@ func host(t *testing.T, load string) string {
 func runDriver(t *testing.T, args ...string) (string, string, error) {
 	t.Helper()
 	skipWindows(t)
-	root := NewRoot(Deps{Getwd: os.Getwd, Getenv: noenv, Version: "v0.0.0"})
+	root := NewRoot(Deps{Getwd: os.Getwd, Getenv: onHost, Version: "v0.0.0"})
 	var so, se bytes.Buffer
 	root.SetOut(&so)
 	root.SetErr(&se)
@@ -424,7 +424,7 @@ func TestStartbenchInProc(t *testing.T) {
 	root := NewRoot(Deps{
 		Transport: func(*Options) (client.Transport, error) { return tr, nil },
 		Getwd:     func() (string, error) { return d, nil },
-		Getenv:    noenv,
+		Getenv:    onHost,
 		Version:   "v0.0.0",
 		// the driver on the "host": prints what it was given, then fails with 5
 		DriverPath: sbScript(t, d, "driver", `echo "driver: $1 $2 $4 $5"

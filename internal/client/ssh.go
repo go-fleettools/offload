@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-fleettools/offload/internal/tree"
 	"github.com/go-fleettools/offload/internal/wire"
@@ -98,6 +99,8 @@ func (s *SSH) Start(ctx context.Context) (io.WriteCloser, io.Reader, func() erro
 	cmd := commandContext(ctx, s.prog(), args...)
 	var errBuf boundedBuf
 	cmd.Stderr = &errBuf
+	// A child of ssh (a ProxyCommand) can keep stderr open after ssh is gone.
+	cmd.WaitDelay = 5 * time.Second
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, nil, nil, err

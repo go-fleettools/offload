@@ -71,7 +71,7 @@ func TestStartbenchGetwdFails(t *testing.T) {
 	root := NewRoot(Deps{
 		Transport: func(*Options) (client.Transport, error) { return &scripted{}, nil },
 		Getwd:     func() (string, error) { return "", errors.New("gone") },
-		Getenv:    noenv, Version: "v0.0.0", DriverPath: "/stub/driver",
+		Getenv:    onHost, Version: "v0.0.0", DriverPath: "/stub/driver",
 	})
 	root.SetOut(&bytes.Buffer{})
 	root.SetErr(&bytes.Buffer{})
@@ -102,7 +102,7 @@ func TestStartbenchTransportAndDriverFail(t *testing.T) {
 	d := t.TempDir()
 	a := sbScript(t, d, "a", "echo a\n")
 	run := func(deps Deps) error {
-		deps.Getwd, deps.Getenv, deps.Version = func() (string, error) { return d, nil }, noenv, "v0.0.0"
+		deps.Getwd, deps.Getenv, deps.Version = func() (string, error) { return d, nil }, onHost, "v0.0.0"
 		root := NewRoot(deps)
 		root.SetOut(&bytes.Buffer{})
 		root.SetErr(&bytes.Buffer{})

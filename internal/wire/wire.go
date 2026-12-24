@@ -112,6 +112,18 @@ type Exit struct {
 	RunMs    int64  `json:"run_ms"`
 	Msg      string `json:"msg,omitempty"`
 	Status   string `json:"status,omitempty"` // op status: human text
+	Probe    *Probe `json:"probe,omitempty"`  // op probe
+}
+
+// Probe is what a client needs to choose among hosts.
+type Probe struct {
+	Load1   float64 `json:"load1"`
+	Cores   int     `json:"cores"`   // physical cores
+	Reserve int     `json:"reserve"` // of which never handed out
+	Held    int     `json:"held"`    // cores locked by offload runs
+	Idle    int     `json:"idle"`    // cores neither locked nor busy
+	Free    int64   `json:"free"`    // bytes free for the cache; -1 = unreadable
+	Go      bool    `json:"go"`      // the requested toolchain is there
 }
 
 // Refuse is a refusal with one of the Code constants.
