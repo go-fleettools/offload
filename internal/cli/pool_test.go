@@ -283,6 +283,59 @@ func TestPoolStatusAndSetupCoverEveryHost(t *testing.T) {
 	}
 }
 
+// A host whose admission lock is held reports no held core: its low load must
+// not make it the one that queues the run.
+func TestChooseDoesNotQueueOnALockedHost(t *testing.T) {
+	o := &Options{MaxLoad: 24, MinFreeGB: 5}
+	m := func(host string, p wire.Probe) *member { return &member{host: host, p: &p} }
+	locked := wire.Probe{Load1: 1, Cores: 32, Reserve: 4, Free: 50 << 30, Go: true, Locked: true}
+	queued := wire.Probe{Load1: 20, Cores: 32, Reserve: 4, Held: 28, Free: 50 << 30, Go: true}
+	for _, ms := range [][]*member{
+		{m("locked", locked), m("queued", queued)},
+		{m("queued", queued), m("locked", locked)},
+	} {
+		if h := choose(ms, o, 4, "k").host; h != "queued" {
+			t.Errorf("queued on %s", h)
+		}
+	}
+	// a locked host still beats one short of disk, which would refuse
+	full := queued
+	full.Free = 1 << 30
+	if h := choose([]*member{m("full", full), m("locked", locked)}, o, 4, "k").host; h != "locked" {
+		t.Errorf("queued on %s", h)
+	}
+}
+
+// slowInstall is a host whose install outlasts the status limit.
+type slowInstall struct {
+	*fakeHost
+	cut bool
+}
+
+func (s *slowInstall) Install(ctx context.Context, v, b string) error {
+	select {
+	case <-ctx.Done():
+		s.cut = true
+		return ctx.Err()
+	case <-time.After(4 * statusLimit):
+	}
+	return s.fakeHost.Install(ctx, v, b)
+}
+
+func TestPoolStatusLimitLeavesTheInstallAlone(t *testing.T) {
+	old := statusLimit
+	statusLimit = 500 * time.Millisecond
+	defer func() { statusLimit = old }()
+	a := &slowInstall{fakeHost: idle(0)}
+	a.missing = true
+	so, _, err := runPoolDeps(t, nil, "a\n", func(d *Deps) {
+		d.Transport = func(*Options) (client.Transport, error) { return a, nil }
+	}, "status")
+	if err != nil || a.cut || !strings.Contains(so, "load 0") {
+		t.Fatalf("%v, install cut: %t\n%s", err, a.cut, so)
+	}
+}
+
 func TestPoolRefusesWhatNeedsOneHost(t *testing.T) {
 	a := idle(0)
 	hosts := map[string]*fakeHost{"a": a}

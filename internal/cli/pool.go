@@ -254,6 +254,14 @@ func choose(ms []*member, o *Options, cores int, key string) *member {
 		if rank(a) == 1 {
 			return cmp.Compare(b.p.Free, a.p.Free)
 		}
+		// A host whose admission lock is held has no core count: its load alone
+		// would put it first, and a run queued there can time out.
+		if a.p.Locked != b.p.Locked {
+			if a.p.Locked {
+				return 1
+			}
+			return -1
+		}
 		return cmp.Compare(a.load(), b.load())
 	})
 }
@@ -272,7 +280,8 @@ func poolKey(dir string) string {
 	defer f.Close()
 	sc := bufio.NewScanner(io.LimitReader(f, maxHostsBytes))
 	for sc.Scan() {
-		if w := strings.Fields(sc.Text()); len(w) == 2 && w[0] == "module" {
+		line, _, _ := strings.Cut(sc.Text(), "//") // no module path holds "//"
+		if w := strings.Fields(line); len(w) == 2 && w[0] == "module" {
 			return w[1]
 		}
 	}
@@ -394,13 +403,11 @@ func statusAll(cmd *cobra.Command, d Deps, o *Options, req client.Request) error
 		if parent == nil {
 			parent = context.Background()
 		}
-		ctx, cancel := context.WithTimeout(parent, statusLimit)
-		defer cancel()
-		c.SetContext(ctx)
+		c.SetContext(parent)
 		c.SetErr(&errs[i])
 		r := req
 		r.Stdout, r.Stderr = &out[i], &errs[i]
-		m.err = runRequest(c, m.tr, &m.o, r)
+		m.err = runLimited(c, m.tr, &m.o, r, statusLimit)
 	})
 	answered := 0
 	var first error
