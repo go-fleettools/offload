@@ -15,7 +15,7 @@ offload status           # cores, load, free disk, what is running, per host
 
 `--host NAME`, else `$OFFLOAD_HOST`, names the host, any `ssh` destination
 (`offload test --host fractal ./...`). With neither, offload picks one from the
-pool: `offload-ccdps`, `offload-ccdps-2`, `-4`, `-6`, `-8`, `-9` and `-10`
+pool: `offload-ccdps`, `offload-ccdps-2`, `-4`, `-6`, `-7`, `-8`, `-9` and `-10`
 (`ssh` aliases from `~/.ssh/config`). A file replaces that list, one host per
 line, `#` comments, at most 32: `<os.UserConfigDir()>/offload/hosts`
 (`~/Library/Application Support/offload/hosts` on macOS,

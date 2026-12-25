@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -373,9 +374,12 @@ func TestPoolFile(t *testing.T) {
 		t.Fatalf("%v %v", got, err)
 	}
 	for _, h := range got {
-		if h == "fractal" || h == "offload-ccdps-7" || !client.ValidHost(h) {
+		if h == "fractal" || !client.ValidHost(h) {
 			t.Errorf("default pool has %q", h)
 		}
+	}
+	if !slices.Contains(got, "offload-ccdps-7") {
+		t.Errorf("default pool lacks offload-ccdps-7: %v", got)
 	}
 	// a directory in its place is an error, not the default
 	if err := os.MkdirAll(filepath.Join(cfg, "offload", HostsFile), 0o700); err != nil {

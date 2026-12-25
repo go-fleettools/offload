@@ -27,7 +27,7 @@ import (
 // OFFLOAD_HOST names one. The HostsFile replaces it.
 var DefaultHosts = []string{
 	"offload-ccdps", "offload-ccdps-2", "offload-ccdps-4", "offload-ccdps-6",
-	"offload-ccdps-8", "offload-ccdps-9", "offload-ccdps-10",
+	"offload-ccdps-7", "offload-ccdps-8", "offload-ccdps-9", "offload-ccdps-10",
 }
 
 // HostsFile is the name, in <user config dir>/offload, of the file that
