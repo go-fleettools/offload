@@ -21,7 +21,7 @@ func TestProbe(t *testing.T) {
 	}
 	defer l.release()
 	p := probe(cfg, hello(1))
-	if p.Cores != 4 || p.Reserve != 1 || p.Held != 2 || p.Idle != 2 || p.Free != 1<<40 || !p.Go {
+	if p.Cores != 4 || p.Reserve != 1 || p.Held != 2 || p.Idle != 2 || p.Free != 1<<40 || !p.Go || p.Locked {
 		t.Errorf("probe: %+v", *p)
 	}
 	cfg.GoRoot = func(string) (string, error) { return "", errors.New("none") }
@@ -80,7 +80,7 @@ func TestProbeCannotReadTheCores(t *testing.T) {
 		t.Fatal(held, err)
 	}
 	defer held.release()
-	if p := probed(t, cfg); p.Idle != 0 {
+	if p := probed(t, cfg); p.Idle != 0 || !p.Locked {
 		t.Errorf("admission lock held: %+v", p)
 	}
 }

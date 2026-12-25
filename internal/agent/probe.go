@@ -11,7 +11,7 @@ import (
 )
 
 // probeLockWait bounds the wait for the admission lock. A host whose lock is
-// held longer counts as having no idle core.
+// held longer counts as having no idle core, and says so with Probe.Locked.
 var probeLockWait = time.Second
 
 // probe measures what a client needs to choose a host. What cannot be read
@@ -35,11 +35,13 @@ func probe(cfg Config, h *wire.Hello) *wire.Probe {
 		return p
 	}
 	busy, serr := cfg.sample() // outside the lock: it takes a while
+	p.Locked = true            // until the admission lock is taken
 	adm, err := lockBlocking(filepath.Join(locks, "admission.lock"), probeLockWait)
 	if err != nil {
 		return p
 	}
 	defer adm.release()
+	p.Locked = false
 	var free []int
 	for i := range topo {
 		k, err := tryLock(filepath.Join(locks, fmt.Sprintf("core-%d.lock", i)))

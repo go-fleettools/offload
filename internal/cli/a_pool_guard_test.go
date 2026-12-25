@@ -104,6 +104,13 @@ func TestGuardPoolKey(t *testing.T) {
 	if got := poolKey(mod); got != "example.org/x" {
 		t.Errorf("module path: %q", got)
 	}
+	for _, line := range []string{"module example.org/c // why", "module example.org/c//why"} {
+		c := t.TempDir()
+		write(c, line+"\n")
+		if got := poolKey(c); got != "example.org/c" {
+			t.Errorf("%q: %q", line, got)
+		}
+	}
 	// without a module, the go.mod of the working directory is not read
 	cwd, none := t.TempDir(), t.TempDir()
 	write(cwd, "module example.org/cwd\n")

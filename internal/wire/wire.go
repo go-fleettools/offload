@@ -124,6 +124,9 @@ type Probe struct {
 	Idle    int     `json:"idle"`    // cores neither locked nor busy
 	Free    int64   `json:"free"`    // bytes free for the cache; -1 = unreadable
 	Go      bool    `json:"go"`      // the requested toolchain is there
+	// Locked reports that the admission lock could not be taken: Held and Idle
+	// were not counted.
+	Locked bool `json:"locked,omitempty"`
 }
 
 // Refuse is a refusal with one of the Code constants.

@@ -483,11 +483,25 @@ func runOp(cmd *cobra.Command, d Deps, op string, args []string) error {
 // runRequest sends req to the host, installing the agent once when it is
 // missing, and turns the outcome into an error carrying the exit status.
 func runRequest(cmd *cobra.Command, tr client.Transport, o *Options, req client.Request) error {
+	return runLimited(cmd, tr, o, req, 0)
+}
+
+// runLimited is runRequest with each exchange with the host bounded by limit,
+// when it is positive. The install is not: it can take minutes.
+func runLimited(cmd *cobra.Command, tr client.Transport, o *Options, req client.Request, limit time.Duration) error {
 	ctx := cmd.Context()
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	res, err := client.Run(ctx, tr, req)
+	exchange := func() (*client.Result, error) {
+		if limit <= 0 {
+			return client.Run(ctx, tr, req)
+		}
+		lctx, cancel := context.WithTimeout(ctx, limit)
+		defer cancel()
+		return client.Run(lctx, tr, req)
+	}
+	res, err := exchange()
 	var te *client.TransportError
 	if errors.As(err, &te) && errors.Is(te.Kind, client.ErrNotInstalled) {
 		in, ok := tr.(installer)
@@ -498,7 +512,7 @@ func runRequest(cmd *cobra.Command, tr client.Transport, o *Options, req client.
 		if ierr := in.Install(ctx, o.Go, o.AgentBinary); ierr != nil {
 			return asExit(ierr)
 		}
-		res, err = client.Run(ctx, tr, req)
+		res, err = exchange()
 	}
 	if err != nil {
 		return asExit(err)
