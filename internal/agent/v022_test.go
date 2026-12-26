@@ -159,8 +159,11 @@ func TestWatchGrowthStopsOnlyAboveTheCap(t *testing.T) {
 			if grew.Load() != c.stop || (ctx.Err() != nil) != c.stop {
 				t.Errorf("max %d, size %d: stopped=%v, want %v", c.max, size, grew.Load(), c.stop)
 			}
-			if want := map[bool]int64{true: size, false: 0}[c.stop]; seen != want {
-				t.Errorf("max %d: stop returned %d, want %d", c.max, seen, want)
+			if c.stop && seen != size {
+				t.Errorf("max %d: stop returned %d, want the size %d that stopped the run", c.max, seen, size)
+			}
+			if !c.stop && seen != 0 && seen != size {
+				t.Errorf("max %d: stop returned %d, want 0 or the last size %d", c.max, seen, size)
 			}
 		})
 	}

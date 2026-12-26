@@ -165,13 +165,19 @@ func (s *streamWriter) Write(p []byte) (int, error) {
 
 // watchGrowth stops a run whose directory outgrows max bytes, the way the
 // limiter stops one that prints too much: it sets grew and cancels the run.
-// The returned stop ends the watcher, waits for it and returns the size that
-// stopped the run (0 if none did); math.MaxInt64 is a tree treeSize could not
-// measure, which counts as over any cap (see growthMessage).
+// The returned stop ends the watcher, waits for it and returns the last size
+// it measured (0 if none), which is the size that stopped the run when grew is
+// set; math.MaxInt64 is a tree treeSize could not measure, which counts as over
+// any cap (see growthMessage).
 func watchGrowth(dir string, max int64, every time.Duration, grew *atomic.Bool, cancel context.CancelFunc) (stop func() int64) {
 	quit := make(chan struct{})
 	done := make(chan struct{})
 	var seen int64 // written by the watcher only, read after done is closed
+	measure := func(dir string) (int64, time.Time) {
+		size, newest := treeSize(dir)
+		seen = size
+		return size, newest
+	}
 	go func() {
 		defer close(done)
 		t := time.NewTicker(every)
@@ -181,8 +187,7 @@ func watchGrowth(dir string, max int64, every time.Duration, grew *atomic.Bool, 
 			case <-quit:
 				return
 			case <-t.C:
-				if size, _ := treeSize(dir); size > max {
-					seen = size
+				if size, _ := measure(dir); size > max {
 					grew.Store(true)
 					cancel()
 					return
