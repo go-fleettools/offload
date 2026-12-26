@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -164,10 +165,13 @@ func (s *streamWriter) Write(p []byte) (int, error) {
 
 // watchGrowth stops a run whose directory outgrows max bytes, the way the
 // limiter stops one that prints too much: it sets grew and cancels the run.
-// The returned stop ends the watcher and waits for it.
-func watchGrowth(dir string, max int64, every time.Duration, grew *atomic.Bool, cancel context.CancelFunc) (stop func()) {
+// The returned stop ends the watcher, waits for it and returns the size that
+// stopped the run (0 if none did); math.MaxInt64 is a tree treeSize could not
+// measure, which counts as over any cap (see growthMessage).
+func watchGrowth(dir string, max int64, every time.Duration, grew *atomic.Bool, cancel context.CancelFunc) (stop func() int64) {
 	quit := make(chan struct{})
 	done := make(chan struct{})
+	var seen int64 // written by the watcher only, read after done is closed
 	go func() {
 		defer close(done)
 		t := time.NewTicker(every)
@@ -178,6 +182,7 @@ func watchGrowth(dir string, max int64, every time.Duration, grew *atomic.Bool, 
 				return
 			case <-t.C:
 				if size, _ := treeSize(dir); size > max {
+					seen = size
 					grew.Store(true)
 					cancel()
 					return
@@ -185,10 +190,22 @@ func watchGrowth(dir string, max int64, every time.Duration, grew *atomic.Bool, 
 			}
 		}
 	}()
-	return func() {
+	return func() int64 {
 		close(quit)
 		<-done
+		return seen
 	}
+}
+
+// growthMessage is the exit message of a run its directory watcher stopped.
+// A saturated size was never measured: saying the directory "grew past 4 GiB"
+// then sends the caller looking for gigabytes when the tree is only deep (a
+// test that nests 450 directories) or has too many entries.
+func growthMessage(seen, max int64) string {
+	if seen == math.MaxInt64 {
+		return fmt.Sprintf("the run directory could not be measured (more than %d entries, %d or more nested directory levels, or an entry the system cannot measure), so it counts as over the %d-byte cap; the run was stopped", maxTreeEntries, maxTreeDepth, max)
+	}
+	return fmt.Sprintf("the run directory grew past %d bytes (%d measured); the run was stopped", max, seen)
 }
 
 var goVersion = regexp.MustCompile(`^[0-9]{1,2}\.[0-9]{1,3}(\.[0-9]{1,3})?$`)
@@ -418,12 +435,13 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 	start := time.Now()
 	res := wire.Exit{Cores: cpus, QueuedMs: queuedMs}
 	var grew atomic.Bool
+	var seen int64
 	if err := cmd.Start(); err != nil {
 		res.Code, res.Msg = 127, err.Error()
 	} else {
 		stopWatch := watchGrowth(runDir, cfg.RunDirMax, cfg.GrowthPoll, &grew, cancel)
 		werr := cmd.Wait()
-		stopWatch()
+		seen = stopWatch()
 		_ = killGroup(cmd.Process.Pid) // stragglers of the group
 		res.Code, res.Signal = exitStatus(cmd.ProcessState, werr)
 	}
@@ -431,7 +449,7 @@ func Serve(ctx context.Context, in io.Reader, w io.Writer, cfg Config) error {
 	if lim.over.Load() {
 		res.Code, res.Msg = wire.CodeOutput, fmt.Sprintf("output exceeded %d bytes; the run was stopped", h.MaxOutput)
 	} else if grew.Load() {
-		res.Code, res.Msg = wire.CodeOutput, fmt.Sprintf("the run directory grew past %d bytes; the run was stopped", cfg.RunDirMax)
+		res.Code, res.Msg = wire.CodeOutput, growthMessage(seen, cfg.RunDirMax)
 	}
 
 	if err := sendArtifacts(o, &h, tr, outDir); err != nil {

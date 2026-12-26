@@ -7,9 +7,11 @@ package agent
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -153,9 +155,12 @@ func TestWatchGrowthStopsOnlyAboveTheCap(t *testing.T) {
 			case <-ctx.Done():
 			case <-time.After(300 * time.Millisecond):
 			}
-			stop()
+			seen := stop()
 			if grew.Load() != c.stop || (ctx.Err() != nil) != c.stop {
 				t.Errorf("max %d, size %d: stopped=%v, want %v", c.max, size, grew.Load(), c.stop)
+			}
+			if want := map[bool]int64{true: size, false: 0}[c.stop]; seen != want {
+				t.Errorf("max %d: stop returned %d, want %d", c.max, seen, want)
 			}
 		})
 	}
@@ -178,7 +183,48 @@ func TestServeStopsARunThatGrowsItsDirectory(t *testing.T) {
 	if e.Code != wire.CodeOutput {
 		t.Fatalf("exit %+v, want code %d", e, wire.CodeOutput)
 	}
-	if !strings.Contains(e.Msg, "run directory grew past 65536 bytes") {
+	if !strings.Contains(e.Msg, "run directory grew past 65536 bytes (") {
 		t.Errorf("message %q", e.Msg)
+	}
+}
+
+// A run directory treeSize cannot measure (here: deeper than maxTreeDepth) is
+// stopped like one that is too large, but the message says it was not
+// measured: "grew past 4294967296 bytes" sent a caller looking for gigabytes
+// in a test that only nested 450 directories.
+func TestServeNamesAnUnmeasuredRunDirectory(t *testing.T) {
+	old := maxTreeDepth
+	maxTreeDepth = 4
+	t.Cleanup(func() { maxTreeDepth = old })
+	cfg := serveCfg(t, "echo go")
+	cfg.GrowthPoll = 10 * time.Millisecond
+	f := script(`mkdir -p "$TMPDIR/a/b/c/d/e/f"; sleep 60`)
+	h := execHello(f)
+	r := serveLiveUpload(t, cfg, h, f)
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	e := r.exit(t)
+	if e.Code != wire.CodeOutput {
+		t.Fatalf("exit %+v, want code %d", e, wire.CodeOutput)
+	}
+	if !strings.Contains(e.Msg, "could not be measured") || !strings.Contains(e.Msg, "4 or more nested directory levels") || strings.Contains(e.Msg, "grew past") {
+		t.Errorf("message %q", e.Msg)
+	}
+}
+
+// The two messages, pinned: a measured size is reported beside the cap, a
+// saturated one never as a size.
+func TestGrowthMessage(t *testing.T) {
+	if got, want := growthMessage(70000, 65536), "the run directory grew past 65536 bytes (70000 measured); the run was stopped"; got != want {
+		t.Errorf("measured: %q, want %q", got, want)
+	}
+	got := growthMessage(math.MaxInt64, 65536)
+	if strings.Contains(got, "grew past") || strings.Contains(got, strconv.FormatInt(math.MaxInt64, 10)) || !strings.Contains(got, "over the 65536-byte cap") {
+		t.Errorf("unmeasured: %q", got)
+	}
+	// One below saturation is a real, measured size.
+	if got := growthMessage(math.MaxInt64-1, 65536); !strings.Contains(got, "grew past 65536 bytes") {
+		t.Errorf("MaxInt64-1: %q", got)
 	}
 }

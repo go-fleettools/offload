@@ -508,12 +508,14 @@ failure) is reported as 75.
 - One run directory is capped too, softly: the agent checks its size every 5
   seconds, and a run whose directory passes 4 GiB (half the `runs/` cap) is
   stopped with exit status 76 and the message `the run directory grew past N
-  bytes; the run was stopped`. A run can overshoot the cap by what it writes
-  between two checks (about 10 seconds with the walk itself). Sizes are disk
-  blocks (directories included), a hard-linked file counts once, and a tree of
-  more than four million entries, or 128 or more nested directory levels,
-  counts as over any cap, and so does an entry the system cannot measure (a
-  path longer than it accepts). A directory removed during the walk counts
+  bytes (M measured); the run was stopped`. A run can overshoot the cap by what
+  it writes between two checks (about 10 seconds with the walk itself). Sizes
+  are disk blocks (directories included), a hard-linked file counts once, and a
+  tree of more than four million entries, or 128 or more nested directory
+  levels, counts as over any cap, and so does an entry the system cannot
+  measure (a path longer than it accepts). Such a run is stopped the same way,
+  but its message says `the run directory could not be measured (…)` and gives
+  no size: none was measured. A directory removed during the walk counts
   nothing, and a directory is opened without following a symlink in its last
   path component and without blocking on a FIFO swapped in for it. Limit: a
   symlink swapped in for a parent directory while the walk is under way is
