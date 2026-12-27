@@ -61,7 +61,8 @@ type Options struct {
 	Env         map[string]string
 	AgentBinary string
 	Delegate    string          // test only: an allow-listed program run locally in place of the host
-	Set         map[string]bool // the valued flags given on the command line
+	Set         map[string]bool // the flags given on the command line
+	WithGit     bool
 	Verbose     bool
 	Help        bool
 }
@@ -98,6 +99,10 @@ const flagHelp = `Flags of offload itself go BEFORE the go arguments:
   --go VERSION          toolchain on the host (default ` + DefaultGo + `)
   --env NAME=VALUE      forward a variable (repeatable; secret-looking names are refused)
   --pass NAME           forward NAME from the local environment (repeatable)
+  --with-git            also ship a minimal .git (the real index, an unborn HEAD, no object and no
+                        config), so a test may ask git which files the checkout TRACKS. No history
+                        travels: on the host git rev-parse HEAD fails and git status reads every
+                        tracked file as added
   --agent-binary PATH   install this linux/amd64 offload as the agent (development)
   --delegate PATH       (test only) run PATH, an absolute path listed in <user config dir>/offload/delegates,
                         on THIS machine instead of go test on the host, for code the host cannot run
@@ -222,6 +227,12 @@ func ParseOptions(args []string, getenv func(string) string) (*Options, []string
 		}
 		if a == "-v" || a == "--verbose" {
 			o.Verbose = true
+			i++
+			continue
+		}
+		if a == "--with-git" {
+			o.WithGit = true
+			o.Set["with-git"] = true
 			i++
 			continue
 		}
@@ -399,6 +410,15 @@ func runOp(cmd *cobra.Command, d Deps, op string, args []string) error {
 	if o.Help {
 		return cmd.Help()
 	}
+	// Both of these would otherwise be dropped without a word: a delegate runs
+	// in this very checkout, where .git is already there, and status ships no
+	// tree at all.
+	if o.WithGit && o.Delegate != "" {
+		return fail(wire.CodeUsage, "--with-git is pointless with --delegate: the delegate runs in this checkout, which has its .git")
+	}
+	if o.WithGit && op == "status" {
+		return fail(wire.CodeUsage, "--with-git is for a run that ships the tree; status ships none")
+	}
 	if o.Delegate != "" {
 		if op != "test" {
 			return fail(wire.CodeUsage, "--delegate is for offload test only")
@@ -417,6 +437,7 @@ func runOp(cmd *cobra.Command, d Deps, op string, args []string) error {
 		Op: op, Env: o.Env, Go: o.Go, Cores: o.Cores, WaitSec: int(o.Wait.Seconds()),
 		MaxLoad: o.MaxLoad, MaxOutput: o.MaxOutputMB << 20, Avoid: o.Avoid, MinFree: minFreeBytes(o.MinFreeGB),
 		Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr(), Verbose: o.Verbose,
+		WithGit: o.WithGit,
 	}
 	if req.Dir, err = d.Getwd(); err != nil {
 		return fail(wire.CodeUsage, "%v", err)

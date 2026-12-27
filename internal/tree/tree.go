@@ -134,10 +134,14 @@ func ParseHash(h string) ([32]byte, error) {
 	return out, nil
 }
 
-// Source is a file to send: its manifest entry and where to read it.
+// Source is a file to send: its manifest entry and where to read it. Abs is
+// the file on disk; when it is empty the bytes are Data, already read and
+// already hashed, for a file whose content is built here or must not be read
+// twice (see CollectGit).
 type Source struct {
 	Entry wire.Entry
 	Abs   string
+	Data  []byte
 }
 
 // Collect lists the tracked and untracked-but-not-ignored regular files under
