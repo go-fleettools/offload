@@ -64,7 +64,52 @@ Offload flags: `--host` (default `$OFFLOAD_HOST`, else [the pool](#which-host)),
 (default 4; 1 for bench and exec), `--wait` (queue time for idle cores, default
 2m), `--max-load X` (default 28), `--max-output-mb N` (default 64), `--avoid 9,13`,
 `--min-free-gb X` (default 5; 0 switches the check off), `--go VERSION`,
-`--env NAME=VALUE`, `--pass NAME`, `--agent-binary PATH`, `-v`.
+`--env NAME=VALUE`, `--pass NAME`, `--agent-binary PATH`, [`--with-git`](#a-test-that-asks-git-about-the-checkout-with-git), `-v`.
+
+## A test that asks git about the checkout: `--with-git`
+
+The tree offload ships is what `git ls-files` names, so `.git` itself never
+travels: git does not list it. A test that asks git which files the checkout
+**tracks** — a repository-hygiene test, say, checking that no generated file is
+committed — therefore reads `fatal: not a git repository` on the host and fails
+there while passing at home. That is a false red, and a false red about the
+repository's own rules is the worst kind: it trains you to ignore the lane.
+
+`--with-git` ships the smallest thing that answers the question:
+
+```
+offload test --with-git -run TestNoGeneratedFileIsCommitted ./internal/repo
+```
+
+What travels is the real `.git/index` — the staging area, which is where git
+keeps the list of tracked paths — an unborn `.git/HEAD`, and an empty
+placeholder in `.git/objects/` and `.git/refs/` so that git accepts the
+directory at all. Nothing else:
+
+- **No object and no ref**, so no history reaches the host. `git ls-files`,
+  `git ls-files --error-unmatch PATH` and `git check-ignore` answer exactly as
+  they do at home, but `git rev-parse HEAD` **fails** (the branch is unborn),
+  `git log` finds nothing, and `git status` reads every tracked file as *added*,
+  because it compares the index against an empty HEAD.
+- **No `.git/config`**, which can carry remote URLs, `insteadOf` rewrites and
+  credential helpers. The measurement says git does not need it for any of the
+  above, so it stays home.
+- `HEAD` points at `refs/heads/offload-no-history`, a name no repository of
+  yours uses: a run that writes to it cannot be mistaken for work on a branch.
+
+The index travels as bytes read and hashed when the manifest was built, not as
+a path read again at send time: git rewrites its index whenever it refreshes a
+stat, and a second read would be a different file, which the client would
+rightly report as *changed while it was being sent*.
+
+Rebuilding a repository on the host instead (`git init && git add -A`) was
+rejected on purpose: it would make the files offload ships but git does **not**
+track read as tracked, turning the very distinction the test measures into a
+false green.
+
+`--with-git` is refused with `--delegate` (which runs in this checkout, `.git`
+and all) and on `status` (which ships no tree); both would otherwise be dropped
+without a word.
 
 ## Hook: keep heavy runs off the workstation
 

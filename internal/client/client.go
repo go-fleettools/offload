@@ -51,6 +51,7 @@ type Request struct {
 	Binary    *Extra  // exec: the test binary
 	Extras    []Extra // more files shipped under .offload-bin/, no argument added
 	NoTree    bool    // ship no module tree (and need no module)
+	WithGit   bool    // also ship a minimal .git so git can name the tracked files (see tree.CollectGit)
 	BuildOut  string  // build: where to put the binaries ("" = discard)
 	Stdout    io.Writer
 	Stderr    io.Writer
@@ -65,6 +66,11 @@ type Result struct {
 
 // absPath is filepath.Abs; tests replace it to reach its failure.
 var absPath = filepath.Abs
+
+// collectGit is tree.CollectGit; tests replace it to reach its failure, which
+// a real checkout reaches only with an index that is over the limit or is not a
+// regular file (those are asserted in internal/tree).
+var collectGit = tree.CollectGit
 
 // Run executes req and returns the remote exit status.
 func Run(ctx context.Context, tr Transport, req Request) (*Result, error) {
@@ -87,15 +93,28 @@ func Run(ctx context.Context, tr Transport, req Request) (*Result, error) {
 		if srcs, warns, err = tree.Collect(root); err != nil {
 			return nil, &Error{wire.CodeRefused, err.Error()}
 		}
+		if req.WithGit {
+			gitSrcs, err := collectGit(root)
+			if err != nil {
+				return nil, &Error{wire.CodeRefused, err.Error()}
+			}
+			srcs = append(srcs, gitSrcs...)
+		}
 	}
 	for _, w := range warns {
 		fmt.Fprintf(req.Stderr, "offload: %s\n", w)
 	}
-	byHash := map[string]string{}
+	byHash := map[string]blob{}
 	manifest := make([]wire.Entry, 0, len(srcs)+1)
 	for _, s := range srcs {
 		manifest = append(manifest, s.Entry)
-		byHash[s.Entry.Hash] = s.Abs
+		// A file still on disk is named by its absolute path, as every message
+		// about it was before; only a carried one is named by its tree path.
+		name := s.Abs
+		if name == "" {
+			name = s.Entry.Path
+		}
+		byHash[s.Entry.Hash] = blob{name: name, abs: s.Abs, data: s.Data}
 	}
 	h := wire.Hello{
 		Version: wire.Version, Op: req.Op, Args: req.Args, Env: req.Env, Cwd: cwd, Go: req.Go,
@@ -110,7 +129,7 @@ func Run(ctx context.Context, tr Transport, req Request) (*Result, error) {
 		// ValidateManifest below refuses a Name that makes a bad path.
 		p := ".offload-bin/" + req.Binary.Name
 		manifest = append(manifest, wire.Entry{Path: p, Mode: 0o755, Size: size, Hash: hash})
-		byHash[hash] = req.Binary.Abs
+		byHash[hash] = blob{name: req.Binary.Abs, abs: req.Binary.Abs}
 		h.Args = append([]string{p}, req.Args...)
 	}
 	for _, x := range req.Extras {
@@ -119,7 +138,7 @@ func Run(ctx context.Context, tr Transport, req Request) (*Result, error) {
 			return nil, &Error{wire.CodeUsage, err.Error()}
 		}
 		manifest = append(manifest, wire.Entry{Path: ".offload-bin/" + x.Name, Mode: 0o755, Size: size, Hash: hash})
-		byHash[hash] = x.Abs
+		byHash[hash] = blob{name: x.Abs, abs: x.Abs}
 	}
 	h.Manifest = manifest
 	if err := tree.ValidateManifest(manifest); err != nil {
@@ -154,7 +173,26 @@ func waitBounded(wait func() error, d time.Duration) {
 	}
 }
 
-func converse(ctx context.Context, stdin io.Writer, stdout io.Reader, h *wire.Hello, byHash map[string]string, root string, req *Request) (*Result, error) {
+// blob is where one manifest entry's bytes come from: a file still on disk
+// (abs), or bytes read and hashed when the manifest was built (data), for an
+// entry whose source cannot be read twice. name is what a message calls it.
+type blob struct {
+	name string
+	abs  string
+	data []byte
+}
+
+// read returns the bytes to send. An inline blob was hashed over these very
+// bytes, so the check at the call site can only pass for it; that is the point
+// of carrying them.
+func (b blob) read() ([]byte, error) {
+	if b.abs == "" {
+		return b.data, nil
+	}
+	return os.ReadFile(b.abs)
+}
+
+func converse(ctx context.Context, stdin io.Writer, stdout io.Reader, h *wire.Hello, byHash map[string]blob, root string, req *Request) (*Result, error) {
 	proto := func(format string, a ...any) error {
 		return &Error{wire.CodeProtocol, fmt.Sprintf(format, a...)}
 	}
@@ -218,11 +256,15 @@ func converse(ctx context.Context, stdin io.Writer, stdout io.Reader, h *wire.He
 			return nil, proto("agent asked for the same blob twice")
 		}
 		sent[hash] = true
-		abs, ok := byHash[hash]
+		b, ok := byHash[hash]
 		if !ok {
 			return nil, proto("agent asked for a blob we never listed")
 		}
-		data, err := os.ReadFile(abs)
+		// abs is what a message calls this blob: the file's absolute path while
+		// it is still on disk, as every message here said before. A carried blob
+		// has no path on disk, so its path in the tree stands in.
+		abs := b.name
+		data, err := b.read()
 		if err != nil {
 			return nil, &Error{wire.CodeRefused, err.Error()}
 		}
